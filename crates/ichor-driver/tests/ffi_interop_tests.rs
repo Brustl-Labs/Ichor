@@ -144,14 +144,19 @@ fn main() {
         Result::Err(_) => -999,
     };
 
-    let buf = mem_alloc(32, 8);
-    mem_write_i64(buf, 0, 10);
-    mem_write_i64(buf, 1, 20);
-    mem_write_i64(buf, 2, 30);
-    mem_write_i64(buf, 3, 40);
+    // SAFETY: Allocates 4 `i64` elements (32 bytes, 8-byte aligned) for FFI slice test.
+    let buf = unsafe { mem_alloc(32, 8) };
+    // SAFETY: `buf` has 4 writable `i64` slots.
+    unsafe {
+        mem_write_i64(buf, 0, 10);
+        mem_write_i64(buf, 1, 20);
+        mem_write_i64(buf, 2, 30);
+        mem_write_i64(buf, 3, 40);
+    }
     // SAFETY: `buf` points to 4 initialized `i64` elements (32 bytes, 8-byte aligned).
     let slice_sum = unsafe { ffi_sum_i64_slice(buf as *const i64, 4) };
-    mem_dealloc(buf, 32, 8);
+    // SAFETY: `buf` was allocated with layout `(32, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(buf, 32, 8); }
 
     println_i64(s1);
     println_i64(s2);
@@ -267,14 +272,19 @@ fn main() {
         Result::Err(_) => -999,
     };
 
-    let buf = mem_alloc(32, 8);
-    mem_write_i64(buf, 0, 10);
-    mem_write_i64(buf, 1, 20);
-    mem_write_i64(buf, 2, 30);
-    mem_write_i64(buf, 3, 40);
+    // SAFETY: Allocates 4 `i64` elements (32 bytes, 8-byte aligned) for FFI slice ASan test.
+    let buf = unsafe { mem_alloc(32, 8) };
+    // SAFETY: `buf` has 4 writable `i64` slots.
+    unsafe {
+        mem_write_i64(buf, 0, 10);
+        mem_write_i64(buf, 1, 20);
+        mem_write_i64(buf, 2, 30);
+        mem_write_i64(buf, 3, 40);
+    }
     // SAFETY: `buf` points to 4 initialized `i64` elements (32 bytes, 8-byte aligned).
     let slice_sum = unsafe { ffi_sum_i64_slice(buf as *const i64, 4) };
-    mem_dealloc(buf, 32, 8);
+    // SAFETY: `buf` was allocated with layout `(32, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(buf, 32, 8); }
 
     println_i64(s1);
     println_i64(s2);

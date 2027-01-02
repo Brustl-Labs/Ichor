@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Borrowing a qualified static mut path outside an unsafe block
+// expect-error: E0404
+// expect-substring: COUNTER
+
+mod state {
+    static mut COUNTER: i64 = 10;
+}
+
+fn main() -> i64 {
+    let r = &mut state::COUNTER;
+    return *r;
+}

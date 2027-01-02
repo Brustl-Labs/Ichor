@@ -128,13 +128,16 @@ fn slot_map_try_reserve(sm: &mut SlotMap, additional: i64) -> i64 {
     }
     let r_gens = alloc_allocate_zeroed(&mut sm.alloc, layout_array_i64(new_cap));
     if r_gens.err != 0 {
-        alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap)); }
         return r_gens.err;
     }
     let r_next = alloc_allocate(&mut sm.alloc, layout_array_i64(new_cap));
     if r_next.err != 0 {
-        alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap));
-        alloc_deallocate(&mut sm.alloc, r_gens.ptr, layout_array_i64(new_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, r_gens.ptr, layout_array_i64(new_cap)); }
         return r_next.err;
     }
 
@@ -143,12 +146,18 @@ fn slot_map_try_reserve(sm: &mut SlotMap, additional: i64) -> i64 {
     let old_next = sm.next_free;
     if old_cap > 0 {
         let copy_bytes = sm.slots_len * 8;
-        buf_copy_bytes(r_vals.ptr, old_vals, copy_bytes);
-        buf_copy_bytes(r_gens.ptr, old_gens, copy_bytes);
-        buf_copy_bytes(r_next.ptr, old_next, copy_bytes);
-        alloc_deallocate(&mut sm.alloc, old_vals, old_lay);
-        alloc_deallocate(&mut sm.alloc, old_gens, layout_array_i64(old_cap));
-        alloc_deallocate(&mut sm.alloc, old_next, layout_array_i64(old_cap));
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r_vals.ptr, old_vals, copy_bytes); }
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r_gens.ptr, old_gens, copy_bytes); }
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r_next.ptr, old_next, copy_bytes); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, old_vals, old_lay); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, old_gens, layout_array_i64(old_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, old_next, layout_array_i64(old_cap)); }
     }
 
     sm.values = r_vals.ptr;
@@ -162,13 +171,17 @@ fn slot_map_try_insert(sm: &mut SlotMap, value: i64) -> SlotInsertResult {
     // Reuse a vacant slot from the O(1) free list if available
     if sm.free_head >= 0 {
         let idx = sm.free_head;
-        let next = buf_read_i64(sm.next_free, idx);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let next = unsafe { buf_read_i64(sm.next_free, idx) };
         sm.free_head = next;
 
-        let old_gen = buf_read_i64(sm.gens, idx);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let old_gen = unsafe { buf_read_i64(sm.gens, idx) };
         let new_gen = old_gen + 1;
-        buf_write_i64(sm.gens, idx, new_gen);
-        buf_write_i64(sm.values, idx, value);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(sm.gens, idx, new_gen); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(sm.values, idx, value); }
         sm.len = sm.len + 1;
         return SlotInsertResult {
             key: SlotKey { index: idx, generation: new_gen },
@@ -186,9 +199,12 @@ fn slot_map_try_insert(sm: &mut SlotMap, value: i64) -> SlotInsertResult {
     let idx = sm.slots_len;
     sm.slots_len = idx + 1;
     // Generation 1 (odd = occupied)
-    buf_write_i64(sm.gens, idx, 1);
-    buf_write_i64(sm.values, idx, value);
-    buf_write_i64(sm.next_free, idx, -1);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(sm.gens, idx, 1); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(sm.values, idx, value); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(sm.next_free, idx, -1); }
     sm.len = sm.len + 1;
     return SlotInsertResult {
         key: SlotKey { index: idx, generation: 1 },
@@ -203,21 +219,24 @@ fn slot_map_contains_key(sm: &SlotMap, key: &SlotKey) -> bool {
     if (key.generation & 1) == 0 {
         return false;
     }
-    return buf_read_i64(sm.gens, key.index) == key.generation;
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return (unsafe { buf_read_i64(sm.gens, key.index) }) == key.generation;
 }
 
 fn slot_map_get(sm: &SlotMap, key: &SlotKey) -> OptionI64 {
     if !slot_map_contains_key(sm, key) {
         return none_i64();
     }
-    return some_i64(buf_read_i64(sm.values, key.index));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(sm.values, key.index) });
 }
 
 fn slot_map_set(sm: &mut SlotMap, key: &SlotKey, value: i64) -> bool {
     if !slot_map_contains_key(&*sm, key) {
         return false;
     }
-    buf_write_i64(sm.values, key.index, value);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(sm.values, key.index, value); }
     return true;
 }
 
@@ -226,14 +245,17 @@ fn slot_map_remove(sm: &mut SlotMap, key: &SlotKey) -> OptionI64 {
         return none_i64();
     }
     let idx = key.index;
-    let val = buf_read_i64(sm.values, idx);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let val = unsafe { buf_read_i64(sm.values, idx) };
     let next_gen = key.generation + 1; // even = vacant
-    buf_write_i64(sm.gens, idx, next_gen);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(sm.gens, idx, next_gen); }
     sm.len = sm.len - 1;
 
     // Retire slot if generation approaches i64::MAX to prevent wraparound collisions
     if next_gen < 9_223_372_036_854_775_800 {
-        buf_write_i64(sm.next_free, idx, sm.free_head);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(sm.next_free, idx, sm.free_head); }
         sm.free_head = idx;
     }
     return some_i64(val);
@@ -242,12 +264,15 @@ fn slot_map_remove(sm: &mut SlotMap, key: &SlotKey) -> OptionI64 {
 fn slot_map_clear(sm: &mut SlotMap) {
     let mut i = 0;
     while i < sm.slots_len {
-        let g = buf_read_i64(sm.gens, i);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let g = unsafe { buf_read_i64(sm.gens, i) };
         if (g & 1) == 1 {
             let next_gen = g + 1;
-            buf_write_i64(sm.gens, i, next_gen);
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(sm.gens, i, next_gen); }
             if next_gen < 9_223_372_036_854_775_800 {
-                buf_write_i64(sm.next_free, i, sm.free_head);
+                // SAFETY: Writes an `i64` element within validated writable container bounds.
+                unsafe { buf_write_i64(sm.next_free, i, sm.free_head); }
                 sm.free_head = i;
             }
         }
@@ -264,9 +289,11 @@ fn slot_map_iter_next(sm: &SlotMap, it: &mut SlotMapIter) -> SlotEntryOption {
     while it.index < sm.slots_len {
         let idx = it.index;
         it.index = idx + 1;
-        let g = buf_read_i64(sm.gens, idx);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let g = unsafe { buf_read_i64(sm.gens, idx) };
         if (g & 1) == 1 {
-            let v = buf_read_i64(sm.values, idx);
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            let v = unsafe { buf_read_i64(sm.values, idx) };
             return SlotEntryOption {
                 found: true,
                 key: SlotKey { index: idx, generation: g },
@@ -287,9 +314,12 @@ fn slot_map_free(mut sm: SlotMap) -> Allocator {
     let gens = sm.gens;
     let next = sm.next_free;
     if cap > 0 {
-        alloc_deallocate(&mut sm.alloc, vals, layout_array_i64(cap));
-        alloc_deallocate(&mut sm.alloc, gens, layout_array_i64(cap));
-        alloc_deallocate(&mut sm.alloc, next, layout_array_i64(cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, vals, layout_array_i64(cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, gens, layout_array_i64(cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut sm.alloc, next, layout_array_i64(cap)); }
     }
     return sm.alloc;
 }

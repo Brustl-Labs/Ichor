@@ -13,28 +13,33 @@ fn test_system_allocator() -> i64 {
     }
     let mut i = 0;
     while i < 8 {
-        if buf_read_i64(r.ptr, i) != 0 {
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        if (unsafe { buf_read_i64(r.ptr, i) }) != 0 {
             return 2;
         }
-        buf_write_i64(r.ptr, i, (i + 1) * 10);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(r.ptr, i, (i + 1) * 10); }
         i += 1;
     }
 
     // Reallocate to 16 elements and verify existing data preserved
     let lay2 = layout_array_i64(16);
-    let r2 = alloc_reallocate(&mut alloc, r.ptr, layout_array_i64(8), lay2);
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let r2 = unsafe { alloc_reallocate(&mut alloc, r.ptr, layout_array_i64(8), lay2) };
     if !alloc_result_is_ok(&r2) {
         return 3;
     }
     i = 0;
     while i < 8 {
-        if buf_read_i64(r2.ptr, i) != (i + 1) * 10 {
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        if (unsafe { buf_read_i64(r2.ptr, i) }) != (i + 1) * 10 {
             return 4;
         }
         i += 1;
     }
 
-    alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(16));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(16)); }
     if allocator_has_leaks(&alloc) {
         return 5;
     }
@@ -58,7 +63,8 @@ fn test_tracking_allocator() -> i64 {
         return 13;
     }
 
-    alloc_deallocate(&mut alloc, r1.ptr, layout_array_i64(4));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, r1.ptr, layout_array_i64(4)); }
     if allocator_live_bytes(&alloc) != 64 {
         return 14;
     }
@@ -66,7 +72,8 @@ fn test_tracking_allocator() -> i64 {
         return 15;
     }
 
-    alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(8));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(8)); }
     if allocator_has_leaks(&alloc) {
         return 16;
     }
@@ -86,11 +93,13 @@ fn test_budget_and_failing_allocators() -> i64 {
         return 21;
     }
     // Realloc grow exceeds budget, leaving original allocation intact
-    let r3 = alloc_reallocate(&mut budget, r1.ptr, layout_array_i64(8), layout_array_i64(16));
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let r3 = unsafe { alloc_reallocate(&mut budget, r1.ptr, layout_array_i64(8), layout_array_i64(16)) };
     if r3.err != alloc_err_budget_exceeded() {
         return 22;
     }
-    alloc_deallocate(&mut budget, r1.ptr, layout_array_i64(8));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut budget, r1.ptr, layout_array_i64(8)); }
     if allocator_has_leaks(&budget) {
         return 23;
     }

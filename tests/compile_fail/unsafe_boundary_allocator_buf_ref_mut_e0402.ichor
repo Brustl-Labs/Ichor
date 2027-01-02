@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Calling unsafe std::alloc::allocator::buf_ref_mut wrapper outside an unsafe block
+// expect-error: E0402
+// expect-substring: buf_ref_mut
+
+import std::alloc::allocator;
+
+fn main() -> i64 {
+    let mut a = system_allocator();
+    let res = alloc_allocate(&mut a, layout_from_size_align(8, 8));
+    let r = buf_ref_mut::<i64>(res.ptr, 0);
+    return *r;
+}

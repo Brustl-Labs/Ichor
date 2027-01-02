@@ -178,7 +178,8 @@ fn tls_stream_peer_sni(s: &TlsStream, dst: &mut BytesMut) -> i64 {
 
 fn tls_drain_to_tcp_sync(tcp: &TcpStream, sess: u64) -> i64 {
     let mut total = 0;
-    let buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let buf = unsafe { mem_alloc(4096, 8) };
     if buf == (0 as u64) {
         return -12;
     }
@@ -190,27 +191,32 @@ fn tls_drain_to_tcp_sync(tcp: &TcpStream, sess: u64) -> i64 {
         let s = slice_from_raw(buf, n);
         let sent = tcp_write_all(tcp, &s);
         if sent != n {
-            mem_dealloc(buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(buf, 4096, 8); }
             return -5;
         }
         total += sent;
     }
-    mem_dealloc(buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(buf, 4096, 8); }
     return total;
 }
 
 fn tls_feed_from_tcp_sync(tcp: &TcpStream, sess: u64) -> i64 {
-    let buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let buf = unsafe { mem_alloc(4096, 8) };
     if buf == (0 as u64) {
         return -12;
     }
     let n = eco_tcp_recv(tcp.fd, buf, 4096);
     if n <= 0 {
-        mem_dealloc(buf, 4096, 8);
+        // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+        unsafe { mem_dealloc(buf, 4096, 8); }
         return n;
     }
     let fed = eco_tls_feed_cipher(sess, buf, n);
-    mem_dealloc(buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(buf, 4096, 8); }
     return fed;
 }
 
@@ -255,7 +261,8 @@ async fn tls_tcp_write_all_async(tcp: &TcpStream, buf_ptr: u64, len: i64) -> i64
 
 async fn tls_drain_to_tcp_async(tcp: &TcpStream, sess: u64) -> i64 {
     let mut total = 0;
-    let buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let buf = unsafe { mem_alloc(4096, 8) };
     if buf == (0 as u64) {
         return -12;
     }
@@ -268,29 +275,34 @@ async fn tls_drain_to_tcp_async(tcp: &TcpStream, sess: u64) -> i64 {
         while sent < n {
             let w = await tcp_write_async(tcp, buf + (sent as u64), n - sent);
             if w <= 0 {
-                mem_dealloc(buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(buf, 4096, 8); }
                 return -5;
             }
             sent += w;
         }
         total += sent;
     }
-    mem_dealloc(buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(buf, 4096, 8); }
     return total;
 }
 
 async fn tls_feed_from_tcp_async(tcp: &TcpStream, sess: u64) -> i64 {
-    let buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let buf = unsafe { mem_alloc(4096, 8) };
     if buf == (0 as u64) {
         return -12;
     }
     let n = await tcp_read_async(tcp, buf, 4096);
     if n <= 0 {
-        mem_dealloc(buf, 4096, 8);
+        // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+        unsafe { mem_dealloc(buf, 4096, 8); }
         return n;
     }
     let fed = eco_tls_feed_cipher(sess, buf, n);
-    mem_dealloc(buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(buf, 4096, 8); }
     return fed;
 }
 
@@ -521,7 +533,8 @@ async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_
     }
     let cur_len = bytes_mut_len(&*dst);
     let wptr = bytes_mut_write_ptr(&*dst);
-    let io_buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let io_buf = unsafe { mem_alloc(4096, 8) };
     if io_buf == (0 as u64) {
         return -12;
     }
@@ -537,46 +550,54 @@ async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_
             while sent < dn {
                 let w = await tcp_write_async(tcp, io_buf + (sent as u64), dn - sent);
                 if w <= 0 {
-                    mem_dealloc(io_buf, 4096, 8);
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
                     return -5;
                 }
                 sent += w;
             }
         }
         if n > 0 {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             bytes_mut_set_len(&mut *dst, cur_len + n);
             return n;
         }
         if n == 0 {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return 0;
         }
         if n == -11 {
             let rn = await tcp_read_async(tcp, io_buf, 4096);
             if rn == 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 // Underlying TCP EOF while TLS still expects record bytes (missing close_notify).
                 return -104;
             }
             if rn < 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return rn;
             }
             let fed = eco_tls_feed_cipher(sess, io_buf, rn);
             if fed <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return fed;
             }
         } else if n == -12 {
             // Drained above; retry.
         } else {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return n;
         }
         guard += 1;
     }
-    mem_dealloc(io_buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(io_buf, 4096, 8); }
     return -5;
 }
 
@@ -615,7 +636,8 @@ async fn tls_write_async_raw(tcp: &TcpStream, sess: u64, data: &Slice) -> i64 {
     if sess == (0 as u64) {
         return -22;
     }
-    let io_buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let io_buf = unsafe { mem_alloc(4096, 8) };
     if io_buf == (0 as u64) {
         return -12;
     }
@@ -632,7 +654,8 @@ async fn tls_write_async_raw(tcp: &TcpStream, sess: u64, data: &Slice) -> i64 {
             while wsent < dn {
                 let w = await tcp_write_async(tcp, io_buf + (wsent as u64), dn - wsent);
                 if w <= 0 {
-                    mem_dealloc(io_buf, 4096, 8);
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
                     return -5;
                 }
                 wsent += w;
@@ -643,22 +666,26 @@ async fn tls_write_async_raw(tcp: &TcpStream, sess: u64, data: &Slice) -> i64 {
         } else if n == -11 {
             let rn = await tcp_read_async(tcp, io_buf, 4096);
             if rn <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return -5;
             }
             if eco_tls_feed_cipher(sess, io_buf, rn) <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return -5;
             }
         } else if n == -12 {
             // Drained above; retry.
         } else {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return n;
         }
         guard += 1;
     }
-    mem_dealloc(io_buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(io_buf, 4096, 8); }
     if sent < data.len {
         return -5;
     }
@@ -832,7 +859,8 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
     if s.tls_sess == (0 as u64) {
         return -22;
     }
-    let io_buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let io_buf = unsafe { mem_alloc(4096, 8) };
     if io_buf == (0 as u64) {
         return -12;
     }
@@ -851,7 +879,8 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
             while wsent < dn {
                 let w = await tcp_write_async(&s.tcp, io_buf + (wsent as u64), dn - wsent);
                 if w <= 0 {
-                    mem_dealloc(io_buf, 4096, 8);
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
                     return -5;
                 }
                 wsent += w;
@@ -861,30 +890,35 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
             bytes_mut_set_len(&mut *dst, cur_len + n);
             remaining -= n;
         } else if n == 0 {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return -1;
         } else if n == -11 {
             let rn = await tcp_read_async(&s.tcp, io_buf, 4096);
             if rn <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 if rn == 0 {
                     return -1;
                 }
                 return rn;
             }
             if eco_tls_feed_cipher(s.tls_sess, io_buf, rn) <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return -5;
             }
         } else if n == -12 {
             // Drained above; retry.
         } else {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return n;
         }
         guard += 1;
     }
-    mem_dealloc(io_buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(io_buf, 4096, 8); }
     if remaining > 0 {
         return -5;
     }
@@ -909,7 +943,8 @@ async fn net_stream_write_all_async(s: &NetStream, data: &Slice) -> i64 {
     if s.tls_sess == (0 as u64) {
         return -22;
     }
-    let io_buf = mem_alloc(4096, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let io_buf = unsafe { mem_alloc(4096, 8) };
     if io_buf == (0 as u64) {
         return -12;
     }
@@ -926,7 +961,8 @@ async fn net_stream_write_all_async(s: &NetStream, data: &Slice) -> i64 {
             while wsent < dn {
                 let w = await tcp_write_async(&s.tcp, io_buf + (wsent as u64), dn - wsent);
                 if w <= 0 {
-                    mem_dealloc(io_buf, 4096, 8);
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
                     return -5;
                 }
                 wsent += w;
@@ -937,22 +973,26 @@ async fn net_stream_write_all_async(s: &NetStream, data: &Slice) -> i64 {
         } else if n == -11 {
             let rn = await tcp_read_async(&s.tcp, io_buf, 4096);
             if rn <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return -5;
             }
             if eco_tls_feed_cipher(s.tls_sess, io_buf, rn) <= 0 {
-                mem_dealloc(io_buf, 4096, 8);
+                // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                unsafe { mem_dealloc(io_buf, 4096, 8); }
                 return -5;
             }
         } else if n == -12 {
             // Drained above; retry.
         } else {
-            mem_dealloc(io_buf, 4096, 8);
+            // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+            unsafe { mem_dealloc(io_buf, 4096, 8); }
             return n;
         }
         guard += 1;
     }
-    mem_dealloc(io_buf, 4096, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(io_buf, 4096, 8); }
     if sent < data.len {
         return -5;
     }

@@ -19,15 +19,23 @@ struct TimeoutResult {
 // the losing branch is immediately signalled via the shared CancelToken and
 // cleanly awaited before returning (zero orphan tasks, zero busy-spin).
 fn race_two(exec: &Executor, fn_a: u64, arg_a: u64, fn_b: u64, arg_b: u64) -> RaceResult {
-    let out = mem_alloc(3 * 8, 8);
-    mem_write_i64(out, 0, -1);
-    mem_write_i64(out, 1, 0);
-    mem_write_i64(out, 2, 0);
+    // SAFETY: Allocates a 3-slot 8-byte-aligned output buffer owned exclusively by this call.
+    let out = unsafe { mem_alloc(3 * 8, 8) };
+    // SAFETY: `out` has 3 valid `i64` slots for initialization before `task_rt_race_two`.
+    unsafe {
+        mem_write_i64(out, 0, -1);
+        mem_write_i64(out, 1, 0);
+        mem_write_i64(out, 2, 0);
+    }
     task_rt_race_two(exec.handle, fn_a, arg_a, fn_b, arg_b, out);
-    let winner_idx = mem_read_i64(out, 0);
-    let win_val = mem_read_i64(out, 1);
-    let loser_cancelled = mem_read_i64(out, 2) != 0;
-    mem_dealloc(out, 3 * 8, 8);
+    // SAFETY: `task_rt_race_two` has completed and populated slots 0..3; `out` is freed immediately after.
+    let winner_idx = unsafe { mem_read_i64(out, 0) };
+    // SAFETY: Slot 1 is within the 3-slot `out` buffer.
+    let win_val = unsafe { mem_read_i64(out, 1) };
+    // SAFETY: Slot 2 is within the 3-slot `out` buffer.
+    let loser_cancelled = (unsafe { mem_read_i64(out, 2) }) != 0;
+    // SAFETY: `out` was allocated with layout `(3 * 8, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(out, 3 * 8, 8); }
 
     return RaceResult {
         winner_idx: winner_idx,
@@ -40,13 +48,20 @@ fn race_two(exec: &Executor, fn_a: u64, arg_a: u64, fn_b: u64, arg_b: u64) -> Ra
 // cancels the task cleanly and awaits wind-down before returning `timed_out = true`
 // (event-driven kernel wait / reactor timer, zero busy-spin).
 fn with_timeout(exec: &Executor, task_fn: u64, arg: u64, timeout_ns: i64) -> TimeoutResult {
-    let out = mem_alloc(2 * 8, 8);
-    mem_write_i64(out, 0, 0);
-    mem_write_i64(out, 1, 0);
+    // SAFETY: Allocates a 2-slot 8-byte-aligned output buffer owned exclusively by this call.
+    let out = unsafe { mem_alloc(2 * 8, 8) };
+    // SAFETY: `out` has 2 valid `i64` slots for initialization before `task_rt_with_timeout`.
+    unsafe {
+        mem_write_i64(out, 0, 0);
+        mem_write_i64(out, 1, 0);
+    }
     task_rt_with_timeout(exec.handle, task_fn, arg, timeout_ns, out);
-    let timed_out = mem_read_i64(out, 0) != 0;
-    let val = mem_read_i64(out, 1);
-    mem_dealloc(out, 2 * 8, 8);
+    // SAFETY: `task_rt_with_timeout` has completed and populated slots 0..2.
+    let timed_out = (unsafe { mem_read_i64(out, 0) }) != 0;
+    // SAFETY: Slot 1 is within the 2-slot `out` buffer.
+    let val = unsafe { mem_read_i64(out, 1) };
+    // SAFETY: `out` was allocated with layout `(2 * 8, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(out, 2 * 8, 8); }
 
     return TimeoutResult {
         timed_out: timed_out,

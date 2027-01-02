@@ -37,8 +37,10 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     let wmem = alloc_allocate(&mut alloc, layout_new(alloc_size, 4096));
     let rmem = alloc_allocate(&mut alloc, layout_new(alloc_size, 4096));
     if wmem.err != 0 || rmem.err != 0 {
-        if wmem.err == 0 { alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096)); }
-        if rmem.err == 0 { alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if wmem.err == 0 { unsafe { alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if rmem.err == 0 { unsafe { alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096)) }; }
         os_close(fd);
         io_engine_destroy(eng);
         return -3;
@@ -47,7 +49,8 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     let rptr = align_up_4096(rmem.ptr);
     let mut i = 0;
     while i < block_size {
-        buf_write_u8(wptr, i, (i * 7 + 1) & 255);
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(wptr, i, (i * 7 + 1) & 255); }
         i += 1;
     }
 
@@ -60,7 +63,8 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     let fds_mem = alloc_allocate(&mut alloc, layout_array_i64(1));
     let mut use_fixed_file = false;
     if fds_mem.err == 0 && io_engine_active_backend(&eng) == io_backend_uring() {
-        buf_write_i64(fds_mem.ptr, 0, fd);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(fds_mem.ptr, 0, fd); }
         if io_register_files(&mut eng, fds_mem.ptr, 1) == 0 {
             use_fixed_file = true;
         }
@@ -71,11 +75,14 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     let cqe_batch_mem = alloc_allocate(&mut alloc, layout_array_i64(batch * 3));
     if cqe_batch_mem.err != 0 {
         if use_fixed_file { io_unregister_files(&mut eng); }
-        if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if fds_mem.err == 0 { unsafe { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)) }; }
         io_unregister_buffers(&mut eng);
         iovec_list_free(iovs);
-        alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096));
-        alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096)); }
         os_close(fd);
         io_engine_destroy(eng);
         return -3;
@@ -132,13 +139,17 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     }
     let elapsed = os_monotonic_ns() - t0;
 
-    alloc_deallocate(&mut alloc, cqe_batch_mem.ptr, layout_array_i64(batch * 3));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, cqe_batch_mem.ptr, layout_array_i64(batch * 3)); }
     if use_fixed_file { io_unregister_files(&mut eng); }
-    if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if fds_mem.err == 0 { unsafe { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)) }; }
     io_unregister_buffers(&mut eng);
     iovec_list_free(iovs);
-    alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096));
-    alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096)); }
     os_close(fd);
     io_engine_destroy(eng);
     return elapsed;
@@ -203,13 +214,15 @@ fn bench_splice_and_mmap(total_bytes: i64) -> i64 {
     }
     let cptr = align_up_4096(cm.ptr);
     let mut i = 0;
-    while i < chunk { buf_write_u8(cptr, i, (i * 13) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < chunk { unsafe { buf_write_u8(cptr, i, (i * 13) & 255) }; i += 1; }
     let mut off = 0;
     while off < total_bytes {
         os_pwrite(src_fd, cptr, chunk, off);
         off = off + chunk;
     }
-    alloc_deallocate(&mut alloc, cm.ptr, layout_new(chunk_alloc, 4096));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut alloc, cm.ptr, layout_new(chunk_alloc, 4096)); }
 
     let t0 = os_monotonic_ns();
     let sr = splice_fd_to_fd(src_fd, 0, dst_fd, 0, total_bytes);

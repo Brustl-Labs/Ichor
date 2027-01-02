@@ -88,15 +88,24 @@ fn tcp_connect_loopback(port: i64) -> TcpStream {
 
 fn tcp_connect_loopback_timeout_ms(port: i64, timeout_ms: i64) -> TcpStream {
     let mut lo = bytes_mut_with_capacity(16);
-    buf_write_u8(lo.buf.ptr, 0, 49);
-    buf_write_u8(lo.buf.ptr, 1, 50);
-    buf_write_u8(lo.buf.ptr, 2, 55);
-    buf_write_u8(lo.buf.ptr, 3, 46);
-    buf_write_u8(lo.buf.ptr, 4, 48);
-    buf_write_u8(lo.buf.ptr, 5, 46);
-    buf_write_u8(lo.buf.ptr, 6, 48);
-    buf_write_u8(lo.buf.ptr, 7, 46);
-    buf_write_u8(lo.buf.ptr, 8, 49);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 0, 49); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 1, 50); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 2, 55); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 3, 46); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 4, 48); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 5, 46); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 6, 48); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 7, 46); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(lo.buf.ptr, 8, 49); }
     bytes_mut_set_len(&mut lo.buf, 9);
     let lo_s = bytes_mut_as_slice(&lo.buf);
     let stream = tcp_connect_timeout_ms(&lo_s, port, timeout_ms);

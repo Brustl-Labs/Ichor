@@ -132,8 +132,10 @@ fn uring_create_with_config(entries: i64, config_flags: i64, sq_thread_idle_ms: 
     let cqe_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(4));
     let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(slot_cap * 16));
     if cqe_mem.err != 0 || bs_mem.err != 0 {
-        if cqe_mem.err == 0 { alloc_deallocate(&mut a, cqe_mem.ptr, layout_array_i64(4)); }
-        if bs_mem.err == 0 { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(slot_cap * 16)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if cqe_mem.err == 0 { unsafe { alloc_deallocate(&mut a, cqe_mem.ptr, layout_array_i64(4)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if bs_mem.err == 0 { unsafe { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(slot_cap * 16)) }; }
         sys_uring_destroy(h);
         return UringCreateResult {
             ring: Uring {
@@ -183,10 +185,12 @@ fn uring_set_next_sqe_flags(r: &mut Uring, sqe_flags: i64) -> i64 {
 fn uring_destroy(r: Uring) -> i64 {
     let mut a = r.alloc;
     if r.cqe_scratch != (0 as u64) {
-        alloc_deallocate(&mut a, r.cqe_scratch, layout_array_i64(4));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a, r.cqe_scratch, layout_array_i64(4)); }
     }
     if r.buf_slots != (0 as u64) {
-        alloc_deallocate(&mut a, r.buf_slots, layout_array_i64(r.buf_slot_cap * 16));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a, r.buf_slots, layout_array_i64(r.buf_slot_cap * 16)); }
     }
     if r.handle != (0 as u64) {
         return sys_uring_destroy(r.handle);
@@ -507,9 +511,12 @@ fn uring_peek_cqe(r: &mut Uring) -> UringCqe {
     }
     if r.in_flight > 0 { r.in_flight = r.in_flight - 1; }
     return UringCqe {
-        user_data: buf_read_i64(r.cqe_scratch, 0) as u64,
-        res: buf_read_i64(r.cqe_scratch, 1),
-        flags: buf_read_i64(r.cqe_scratch, 2),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        user_data: (unsafe { buf_read_i64(r.cqe_scratch, 0) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        res: unsafe { buf_read_i64(r.cqe_scratch, 1) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        flags: unsafe { buf_read_i64(r.cqe_scratch, 2) },
         valid: true,
     };
 }
@@ -529,9 +536,12 @@ fn uring_peek_batch_cqe(r: &mut Uring, out_buf: u64, max_count: i64) -> i64 {
 fn uring_cqe_batch_get(out_buf: u64, idx: i64) -> UringCqe {
     let base = idx * 3;
     return UringCqe {
-        user_data: buf_read_i64(out_buf, base + 0) as u64,
-        res: buf_read_i64(out_buf, base + 1),
-        flags: buf_read_i64(out_buf, base + 2),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        user_data: (unsafe { buf_read_i64(out_buf, base + 0) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        res: unsafe { buf_read_i64(out_buf, base + 1) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        flags: unsafe { buf_read_i64(out_buf, base + 2) },
         valid: true,
     };
 }
@@ -543,9 +553,12 @@ fn uring_wait_cqe(r: &mut Uring) -> UringCqe {
     }
     if r.in_flight > 0 { r.in_flight = r.in_flight - 1; }
     return UringCqe {
-        user_data: buf_read_i64(r.cqe_scratch, 0) as u64,
-        res: buf_read_i64(r.cqe_scratch, 1),
-        flags: buf_read_i64(r.cqe_scratch, 2),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        user_data: (unsafe { buf_read_i64(r.cqe_scratch, 0) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        res: unsafe { buf_read_i64(r.cqe_scratch, 1) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        flags: unsafe { buf_read_i64(r.cqe_scratch, 2) },
         valid: true,
     };
 }
@@ -562,23 +575,40 @@ fn uring_store_buf_slot(r: &mut Uring, op_kind: i64, user_data: u64, buf: BytesM
     let mut i = 0;
     while i < r.buf_slot_cap {
         let base = i * 16;
-        if buf_read_i64(r.buf_slots, base) == 0 {
-            buf_write_i64(r.buf_slots, base + 0, 1);
-            buf_write_i64(r.buf_slots, base + 1, op_kind);
-            buf_write_i64(r.buf_slots, base + 2, user_data as i64);
-            buf_write_i64(r.buf_slots, base + 3, buf.shared_ptr as i64);
-            buf_write_i64(r.buf_slots, base + 4, buf.shared_cap);
-            buf_write_i64(r.buf_slots, base + 5, buf.ptr as i64);
-            buf_write_i64(r.buf_slots, base + 6, buf.len);
-            buf_write_i64(r.buf_slots, base + 7, buf.cap);
-            buf_write_i64(r.buf_slots, base + 8, buf.alloc.kind);
-            buf_write_i64(r.buf_slots, base + 9, buf.alloc.max_bytes);
-            buf_write_i64(r.buf_slots, base + 10, buf.alloc.live_bytes);
-            buf_write_i64(r.buf_slots, base + 11, buf.alloc.peak_bytes);
-            buf_write_i64(r.buf_slots, base + 12, buf.alloc.alloc_count);
-            buf_write_i64(r.buf_slots, base + 13, buf.alloc.dealloc_count);
-            buf_write_i64(r.buf_slots, base + 14, 0);
-            buf_write_i64(r.buf_slots, base + 15, 0);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        if (unsafe { buf_read_i64(r.buf_slots, base) }) == 0 {
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 0, 1); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 1, op_kind); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 2, user_data as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 3, buf.shared_ptr as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 4, buf.shared_cap); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 5, buf.ptr as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 6, buf.len); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 7, buf.cap); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 8, buf.alloc.kind); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 9, buf.alloc.max_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 10, buf.alloc.live_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 11, buf.alloc.peak_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 12, buf.alloc.alloc_count); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 13, buf.alloc.dealloc_count); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 14, 0); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(r.buf_slots, base + 15, 0); }
             return i;
         }
         i += 1;
@@ -592,25 +622,38 @@ fn uring_release_buf_slot(r: &mut Uring, slot: i64) {
         return;
     }
     let base = slot * 16;
-    if buf_read_i64(r.buf_slots, base + 0) == 0 {
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    if (unsafe { buf_read_i64(r.buf_slots, base + 0) }) == 0 {
         return;
     }
     let restored = BytesMut {
-        shared_ptr: buf_read_i64(r.buf_slots, base + 3) as u64,
-        shared_cap: buf_read_i64(r.buf_slots, base + 4),
-        ptr: buf_read_i64(r.buf_slots, base + 5) as u64,
-        len: buf_read_i64(r.buf_slots, base + 6),
-        cap: buf_read_i64(r.buf_slots, base + 7),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        shared_ptr: (unsafe { buf_read_i64(r.buf_slots, base + 3) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        shared_cap: unsafe { buf_read_i64(r.buf_slots, base + 4) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        ptr: (unsafe { buf_read_i64(r.buf_slots, base + 5) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        len: unsafe { buf_read_i64(r.buf_slots, base + 6) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        cap: unsafe { buf_read_i64(r.buf_slots, base + 7) },
         alloc: Allocator {
-            kind: buf_read_i64(r.buf_slots, base + 8),
-            max_bytes: buf_read_i64(r.buf_slots, base + 9),
-            live_bytes: buf_read_i64(r.buf_slots, base + 10),
-            peak_bytes: buf_read_i64(r.buf_slots, base + 11),
-            alloc_count: buf_read_i64(r.buf_slots, base + 12),
-            dealloc_count: buf_read_i64(r.buf_slots, base + 13),
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            kind: unsafe { buf_read_i64(r.buf_slots, base + 8) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            max_bytes: unsafe { buf_read_i64(r.buf_slots, base + 9) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            live_bytes: unsafe { buf_read_i64(r.buf_slots, base + 10) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            peak_bytes: unsafe { buf_read_i64(r.buf_slots, base + 11) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            alloc_count: unsafe { buf_read_i64(r.buf_slots, base + 12) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            dealloc_count: unsafe { buf_read_i64(r.buf_slots, base + 13) },
         },
     };
-    buf_write_i64(r.buf_slots, base + 0, 0);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(r.buf_slots, base + 0, 0); }
     bytes_mut_free(restored);
 }
 
@@ -618,7 +661,8 @@ fn uring_buf_slots_in_use(r: &Uring) -> i64 {
     let mut cnt = 0;
     let mut i = 0;
     while i < r.buf_slot_cap {
-        if buf_read_i64(r.buf_slots, i * 16) != 0 {
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        if (unsafe { buf_read_i64(r.buf_slots, i * 16) }) != 0 {
             cnt = cnt + 1;
         }
         i += 1;
@@ -718,26 +762,33 @@ fn uring_wait_buf_completion(r: &mut Uring) -> UringBufCompletion {
             };
         }
         let base = slot * 16;
-        let op_kind = buf_read_i64(r.buf_slots, base + 1);
-        let orig_ud = buf_read_i64(r.buf_slots, base + 2) as u64;
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let op_kind = unsafe { buf_read_i64(r.buf_slots, base + 1) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let orig_ud = (unsafe { buf_read_i64(r.buf_slots, base + 2) }) as u64;
         let mut res_val = cqe.res;
 
         if op_kind == 4 {
             // SEND_ZC: hold buffer ownership until the kernel emits the IORING_CQE_F_NOTIF CQE
             if !uring_cqe_is_notif(cqe.flags) {
-                buf_write_i64(r.buf_slots, base + 14, cqe.res);
-                buf_write_i64(r.buf_slots, base + 15, 1);
+                // SAFETY: Writes an `i64` element within validated writable container bounds.
+                unsafe { buf_write_i64(r.buf_slots, base + 14, cqe.res); }
+                // SAFETY: Writes an `i64` element within validated writable container bounds.
+                unsafe { buf_write_i64(r.buf_slots, base + 15, 1); }
                 if uring_cqe_has_more(cqe.flags) {
                     continue;
                 }
             } else {
-                if buf_read_i64(r.buf_slots, base + 15) != 0 {
-                    res_val = buf_read_i64(r.buf_slots, base + 14);
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                if (unsafe { buf_read_i64(r.buf_slots, base + 15) }) != 0 {
+                    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                    res_val = unsafe { buf_read_i64(r.buf_slots, base + 14) };
                 }
             }
         }
 
-        let mut new_len = buf_read_i64(r.buf_slots, base + 6);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let mut new_len = unsafe { buf_read_i64(r.buf_slots, base + 6) };
         let mut err = 0;
         let mut xfer = res_val;
         if res_val < 0 {
@@ -747,21 +798,32 @@ fn uring_wait_buf_completion(r: &mut Uring) -> UringBufCompletion {
             new_len = new_len + res_val;
         }
         let restored = BytesMut {
-            shared_ptr: buf_read_i64(r.buf_slots, base + 3) as u64,
-            shared_cap: buf_read_i64(r.buf_slots, base + 4),
-            ptr: buf_read_i64(r.buf_slots, base + 5) as u64,
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            shared_ptr: (unsafe { buf_read_i64(r.buf_slots, base + 3) }) as u64,
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            shared_cap: unsafe { buf_read_i64(r.buf_slots, base + 4) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            ptr: (unsafe { buf_read_i64(r.buf_slots, base + 5) }) as u64,
             len: new_len,
-            cap: buf_read_i64(r.buf_slots, base + 7),
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            cap: unsafe { buf_read_i64(r.buf_slots, base + 7) },
             alloc: Allocator {
-                kind: buf_read_i64(r.buf_slots, base + 8),
-                max_bytes: buf_read_i64(r.buf_slots, base + 9),
-                live_bytes: buf_read_i64(r.buf_slots, base + 10),
-                peak_bytes: buf_read_i64(r.buf_slots, base + 11),
-                alloc_count: buf_read_i64(r.buf_slots, base + 12),
-                dealloc_count: buf_read_i64(r.buf_slots, base + 13),
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                kind: unsafe { buf_read_i64(r.buf_slots, base + 8) },
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                max_bytes: unsafe { buf_read_i64(r.buf_slots, base + 9) },
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                live_bytes: unsafe { buf_read_i64(r.buf_slots, base + 10) },
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                peak_bytes: unsafe { buf_read_i64(r.buf_slots, base + 11) },
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                alloc_count: unsafe { buf_read_i64(r.buf_slots, base + 12) },
+                // SAFETY: Reads an initialized `i64` element within validated container bounds.
+                dealloc_count: unsafe { buf_read_i64(r.buf_slots, base + 13) },
             },
         };
-        buf_write_i64(r.buf_slots, base + 0, 0);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(r.buf_slots, base + 0, 0); }
         return UringBufCompletion {
             user_data: orig_ud,
             bytes_transferred: xfer,

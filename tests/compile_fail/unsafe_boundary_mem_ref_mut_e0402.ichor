@@ -1,0 +1,9 @@
+// category: unsafe-boundary
+// description: Calling raw mem_ref_mut intrinsic outside an unsafe block
+// expect-error: E0402
+// expect-substring: mem_ref_mut
+
+fn main() -> i64 {
+    let r = mem_ref_mut::<i64>(0 as u64, 0);
+    return *r;
+}

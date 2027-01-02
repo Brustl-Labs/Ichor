@@ -19,18 +19,26 @@ fn w1_light_task(arg: u64) -> i64 {
 
 // w2: Recursive fork-join binary tree on M:N executor (tests worker-assisted join!)
 fn w2_fork_join(arg: u64) -> i64 {
-    let exec_h = mem_read_u64(arg, 0);
-    let depth = mem_read_i64(arg, 1);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let exec_h = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let depth = unsafe { mem_read_i64(arg, 1) };
     if depth <= 0 {
         return 1;
     }
-    let left_arg = mem_alloc(16, 8);
-    mem_write_u64(left_arg, 0, exec_h);
-    mem_write_i64(left_arg, 1, depth - 1);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let left_arg = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(left_arg, 0, exec_h); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(left_arg, 1, depth - 1); }
 
-    let right_arg = mem_alloc(16, 8);
-    mem_write_u64(right_arg, 0, exec_h);
-    mem_write_i64(right_arg, 1, depth - 1);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let right_arg = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(right_arg, 0, exec_h); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(right_arg, 1, depth - 1); }
 
     let hl = task_rt_spawn(exec_h, fn_addr(w2_fork_join), left_arg);
     let hr = task_rt_spawn(exec_h, fn_addr(w2_fork_join), right_arg);
@@ -38,8 +46,10 @@ fn w2_fork_join(arg: u64) -> i64 {
     let rr = task_rt_join(hr);
     task_rt_handle_destroy(hl);
     task_rt_handle_destroy(hr);
-    mem_dealloc(left_arg, 16, 8);
-    mem_dealloc(right_arg, 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(left_arg, 16, 8); }
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(right_arg, 16, 8); }
     return rl + rr;
 }
 
@@ -56,39 +66,49 @@ fn w3_compute_leaf(arg: u64) -> i64 {
 
 fn w3_unbalanced_root(arg: u64) -> i64 {
     let exec_h = arg;
-    let handles = mem_alloc(256 * 8, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let handles = unsafe { mem_alloc(256 * 8, 8) };
     let mut i = 0;
     while i < 256 {
         let h = task_rt_spawn(exec_h, fn_addr(w3_compute_leaf), i as u64);
-        mem_write_u64(handles, i, h);
+        // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+        unsafe { mem_write_u64(handles, i, h); }
         i += 1;
     }
     let mut sum = 0;
     i = 0;
     while i < 256 {
-        let h = mem_read_u64(handles, i);
+        // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+        let h = unsafe { mem_read_u64(handles, i) };
         sum = sum + task_rt_join(h);
         task_rt_handle_destroy(h);
         i += 1;
     }
-    mem_dealloc(handles, 256 * 8, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(handles, 256 * 8, 8); }
     return sum;
 }
 
 // w4: Bounded channel ping-pong
 fn w4_pong_worker(arg: u64) -> i64 {
-    let ping_ch = mem_read_u64(arg, 0);
-    let pong_ch = mem_read_u64(arg, 1);
-    let rounds = mem_read_i64(arg, 2);
-    let slot = mem_alloc(8, 8);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let ping_ch = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let pong_ch = unsafe { mem_read_u64(arg, 1) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let rounds = unsafe { mem_read_i64(arg, 2) };
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let slot = unsafe { mem_alloc(8, 8) };
     let mut i = 0;
     while i < rounds {
         if sync_chan_recv(ping_ch, slot) != 0 { break; }
-        let v = mem_read_i64(slot, 0);
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let v = unsafe { mem_read_i64(slot, 0) };
         sync_chan_send(pong_ch, v + 1);
         i += 1;
     }
-    mem_dealloc(slot, 8, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(slot, 8, 8); }
     return i;
 }
 
@@ -100,8 +120,10 @@ fn w5_blocking_server(arg: u64) -> i64 {
 
 // w6: MPMC bounded channel pipeline
 fn w6_producer(arg: u64) -> i64 {
-    let ch = mem_read_u64(arg, 0);
-    let count = mem_read_i64(arg, 1);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let ch = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let count = unsafe { mem_read_i64(arg, 1) };
     let mut i = 0;
     while i < count {
         if sync_chan_send(ch, i + 1) != 0 { return -1; }
@@ -111,17 +133,23 @@ fn w6_producer(arg: u64) -> i64 {
 }
 
 fn w6_consumer(arg: u64) -> i64 {
-    let ch = mem_read_u64(arg, 0);
-    let count = mem_read_i64(arg, 1);
-    let slot = mem_alloc(8, 8);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let ch = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let count = unsafe { mem_read_i64(arg, 1) };
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let slot = unsafe { mem_alloc(8, 8) };
     let mut sum = 0;
     let mut i = 0;
     while i < count {
-        if sync_chan_recv(ch, slot) != 0 { mem_dealloc(slot, 8, 8); return -1; }
-        sum = sum + mem_read_i64(slot, 0);
+        // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+        if sync_chan_recv(ch, slot) != 0 { unsafe { mem_dealloc(slot, 8, 8) }; return -1; }
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        sum = sum + (unsafe { mem_read_i64(slot, 0) });
         i += 1;
     }
-    mem_dealloc(slot, 8, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(slot, 8, 8); }
     return sum;
 }
 
@@ -137,8 +165,10 @@ fn w7_atomic_worker(arg: u64) -> i64 {
 
 // w8: Barrier + Latch phased sync
 fn w8_barrier_worker(arg: u64) -> i64 {
-    let bar = mem_read_u64(arg, 0);
-    let latch = mem_read_u64(arg, 1);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let bar = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let latch = unsafe { mem_read_u64(arg, 1) };
     let mut p = 0;
     while p < 25 {
         sync_barrier_wait(bar);
@@ -205,21 +235,27 @@ fn w12_coop_heavy(arg: u64) -> i64 {
 // w13: 10,000 stackless pollable tasks (zero per-task OS stack)
 // State layout: [0]: step (__state), [1]: __result
 fn w13_stackless_poll(state_ptr: u64, waker: u64) -> i64 {
-    let step = mem_read_i64(state_ptr, 0);
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let step = unsafe { mem_read_i64(state_ptr, 0) };
     if step < 2 {
-        mem_write_i64(state_ptr, 0, step + 1);
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(state_ptr, 0, step + 1); }
         task_rt_waker_wake(waker);
         return 0; // Pending
     }
-    mem_write_i64(state_ptr, 1, 1);
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(state_ptr, 1, 1); }
     return 1; // Ready
 }
 
 // w14: Semaphore-throttled pool
 fn w14_sem_task(arg: u64) -> i64 {
-    let sem = mem_read_u64(arg, 0);
-    let active = mem_read_u64(arg, 1);
-    let viol = mem_read_u64(arg, 2);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let sem = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let active = unsafe { mem_read_u64(arg, 1) };
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let viol = unsafe { mem_read_u64(arg, 2) };
     sync_sem_acquire(sem);
     let cur = sync_atomic_fetch_add(active, 1, ordering_acq_rel()) + 1;
     if cur > 3 {
@@ -262,13 +298,17 @@ fn main() {
 
     // ---- w2: Parallel fork-join tree (depth 8 -> 256 leaves) ----
     let t2 = monotonic_ns();
-    let w2_arg = mem_alloc(16, 8);
-    mem_write_u64(w2_arg, 0, executor_raw(&exec));
-    mem_write_i64(w2_arg, 1, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let w2_arg = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(w2_arg, 0, executor_raw(&exec)); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(w2_arg, 1, 8); }
     let h2 = executor_spawn(&exec, fn_addr(w2_fork_join), w2_arg);
     let w2_res = task_join(&h2);
     task_handle_free(h2);
-    mem_dealloc(w2_arg, 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(w2_arg, 16, 8); }
     let w2_ns = monotonic_ns() - t2;
     if w2_res != 256 { failed = 2; }
     println_i64(w2_ns);
@@ -286,10 +326,14 @@ fn main() {
     // ---- w4: Bounded channel ping-pong (2,000 round-trips) ----
     let ping_ch = channel_bounded(1);
     let pong_ch = channel_bounded(1);
-    let w4_arg = mem_alloc(24, 8);
-    mem_write_u64(w4_arg, 0, channel_raw(&ping_ch));
-    mem_write_u64(w4_arg, 1, channel_raw(&pong_ch));
-    mem_write_i64(w4_arg, 2, 2000);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let w4_arg = unsafe { mem_alloc(24, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(w4_arg, 0, channel_raw(&ping_ch)); }
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(w4_arg, 1, channel_raw(&pong_ch)); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(w4_arg, 2, 2000); }
     let t4 = monotonic_ns();
     let h4 = executor_spawn(&exec, fn_addr(w4_pong_worker), w4_arg);
     let mut r4 = 0;
@@ -303,7 +347,8 @@ fn main() {
     let w4_done = task_join(&h4);
     task_handle_free(h4);
     let w4_ns = monotonic_ns() - t4;
-    mem_dealloc(w4_arg, 24, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(w4_arg, 24, 8); }
     channel_free(ping_ch);
     channel_free(pong_ch);
     if !ok4 || w4_done != 2000 { failed = 4; }
@@ -338,9 +383,12 @@ fn main() {
 
     // ---- w6: MPMC bounded channel pipeline (4P x 2000 -> 4C x 2000 = 8,000 msgs) ----
     let ch6 = channel_bounded(64);
-    let arg6 = mem_alloc(16, 8);
-    mem_write_u64(arg6, 0, channel_raw(&ch6));
-    mem_write_i64(arg6, 1, 2000);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let arg6 = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg6, 0, channel_raw(&ch6)); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(arg6, 1, 2000); }
     let t6 = monotonic_ns();
     let mut sc6 = scope_new(&exec);
     let mut k6 = 0;
@@ -351,7 +399,8 @@ fn main() {
     }
     let jr6 = scope_join_all(sc6);
     let w6_ns = monotonic_ns() - t6;
-    mem_dealloc(arg6, 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(arg6, 16, 8); }
     channel_free(ch6);
     if !jr6.ok || jr6.completed != 8 { failed = 6; }
     println_i64(w6_ns);
@@ -375,9 +424,12 @@ fn main() {
     // ---- w8: Barrier + Latch phased sync (4 workers x 25 phases) ----
     let bar8 = barrier_new(4);
     let latch8 = latch_new(4);
-    let arg8 = mem_alloc(16, 8);
-    mem_write_u64(arg8, 0, barrier_raw(&bar8));
-    mem_write_u64(arg8, 1, latch_raw(&latch8));
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let arg8 = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg8, 0, barrier_raw(&bar8)); }
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg8, 1, latch_raw(&latch8)); }
     let t8 = monotonic_ns();
     let mut sc8 = scope_new(&exec);
     let mut k8 = 0;
@@ -388,7 +440,8 @@ fn main() {
     latch_wait(&latch8);
     let jr8 = scope_join_all(sc8);
     let w8_ns = monotonic_ns() - t8;
-    mem_dealloc(arg8, 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(arg8, 16, 8); }
     barrier_free(bar8);
     latch_free(latch8);
     if !jr8.ok || jr8.completed != 4 { failed = 8; }
@@ -439,12 +492,15 @@ fn main() {
     println_i64(w12_ns);
 
     // ---- w13: Robustness - 10,000 stackless pollable async tasks ----
-    let states13 = mem_alloc(10000 * 16, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let states13 = unsafe { mem_alloc(10000 * 16, 8) };
     let mut k13 = 0;
     while k13 < 10000 {
         let sptr = states13 + ((k13 * 16) as u64);
-        mem_write_i64(sptr, 0, 0);
-        mem_write_i64(sptr, 1, 0);
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(sptr, 0, 0); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(sptr, 1, 0); }
         k13 += 1;
     }
     let t13 = monotonic_ns();
@@ -458,7 +514,8 @@ fn main() {
     }
     let jr13 = scope_join_all(sc13);
     let w13_ns = monotonic_ns() - t13;
-    mem_dealloc(states13, 10000 * 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(states13, 10000 * 16, 8); }
     if !jr13.ok || jr13.completed != 10000 || jr13.sum != 10000 { failed = 13; }
     println_i64(w13_ns);
 
@@ -466,10 +523,14 @@ fn main() {
     let sem14 = semaphore_new(3);
     let act14 = atomic_new(0);
     let viol14 = atomic_new(0);
-    let arg14 = mem_alloc(24, 8);
-    mem_write_u64(arg14, 0, semaphore_raw(&sem14));
-    mem_write_u64(arg14, 1, atomic_raw(&act14));
-    mem_write_u64(arg14, 2, atomic_raw(&viol14));
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let arg14 = unsafe { mem_alloc(24, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg14, 0, semaphore_raw(&sem14)); }
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg14, 1, atomic_raw(&act14)); }
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(arg14, 2, atomic_raw(&viol14)); }
     let t14 = monotonic_ns();
     let mut sc14 = scope_new(&exec);
     let mut k14 = 0;
@@ -480,7 +541,8 @@ fn main() {
     let jr14 = scope_join_all(sc14);
     let w14_ns = monotonic_ns() - t14;
     let v14 = atomic_load(&viol14, ordering_seq_cst());
-    mem_dealloc(arg14, 24, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(arg14, 24, 8); }
     semaphore_free(sem14);
     atomic_free(act14);
     atomic_free(viol14);

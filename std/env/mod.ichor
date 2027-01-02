@@ -54,7 +54,8 @@ pub fn env_arg(index: i64) -> Option<str> {
     if p == (0 as u64) || n < 0 {
         return Option::None;
     }
-    Option::Some(str_from_raw(p, n))
+    // SAFETY: `p` and `n` come from validated `argv[index]` storage valid for the process lifetime.
+    Option::Some(unsafe { str_from_raw(p, n) })
 }
 
 pub fn env_var(key: str) -> Option<String> {

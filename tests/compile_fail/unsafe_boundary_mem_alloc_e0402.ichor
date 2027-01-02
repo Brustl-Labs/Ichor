@@ -1,0 +1,9 @@
+// category: unsafe-boundary
+// description: Calling raw mem_alloc intrinsic outside an unsafe block
+// expect-error: E0402
+// expect-substring: mem_alloc
+
+fn main() -> i64 {
+    let p = mem_alloc(8, 8);
+    return p as i64;
+}

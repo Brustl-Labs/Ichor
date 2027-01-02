@@ -60,7 +60,8 @@ struct HttpResponseView {
 fn http_has_crlf(s: &Slice) -> bool {
     let mut i = 0;
     while i < s.len {
-        let ch = buf_read_u8(s.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(s.ptr, i) };
         if ch == 13 || ch == 10 || ch == 0 {
             return true;
         }
@@ -75,7 +76,8 @@ fn http_is_valid_target(s: &Slice) -> bool {
     }
     let mut i = 0;
     while i < s.len {
-        let ch = buf_read_u8(s.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(s.ptr, i) };
         if ch <= 32 || ch == 127 {
             return false;
         }
@@ -90,7 +92,8 @@ fn http_is_valid_header_name(s: &Slice) -> bool {
     }
     let mut i = 0;
     while i < s.len {
-        let ch = buf_read_u8(s.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(s.ptr, i) };
         if ch <= 32 || ch == 58 || ch == 127 {
             return false;
         }
@@ -136,9 +139,12 @@ fn http_parse_method(tok: &Slice) -> i64 {
         return http_method_unknown();
     }
     if tok.len == 3 {
-        let b0 = buf_read_u8(tok.ptr, 0);
-        let b1 = buf_read_u8(tok.ptr, 1);
-        let b2 = buf_read_u8(tok.ptr, 2);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b0 = unsafe { buf_read_u8(tok.ptr, 0) };
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b1 = unsafe { buf_read_u8(tok.ptr, 1) };
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b2 = unsafe { buf_read_u8(tok.ptr, 2) };
         if b0 == 71 && b1 == 69 && b2 == 84 {
             return http_method_get();
         }
@@ -148,10 +154,14 @@ fn http_parse_method(tok: &Slice) -> i64 {
         return http_method_unknown();
     }
     if tok.len == 4 {
-        let b0 = buf_read_u8(tok.ptr, 0);
-        let b1 = buf_read_u8(tok.ptr, 1);
-        let b2 = buf_read_u8(tok.ptr, 2);
-        let b3 = buf_read_u8(tok.ptr, 3);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b0 = unsafe { buf_read_u8(tok.ptr, 0) };
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b1 = unsafe { buf_read_u8(tok.ptr, 1) };
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b2 = unsafe { buf_read_u8(tok.ptr, 2) };
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b3 = unsafe { buf_read_u8(tok.ptr, 3) };
         if b0 == 80 && b1 == 79 && b2 == 83 && b3 == 84 {
             return http_method_post();
         }
@@ -161,36 +171,54 @@ fn http_parse_method(tok: &Slice) -> i64 {
         return http_method_unknown();
     }
     if tok.len == 5 {
-        if buf_read_u8(tok.ptr, 0) == 80
-            && buf_read_u8(tok.ptr, 1) == 65
-            && buf_read_u8(tok.ptr, 2) == 84
-            && buf_read_u8(tok.ptr, 3) == 67
-            && buf_read_u8(tok.ptr, 4) == 72
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(tok.ptr, 0) }) == 80
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 1) }) == 65
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 2) }) == 84
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 3) }) == 67
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 4) }) == 72
         {
             return http_method_patch();
         }
         return http_method_unknown();
     }
     if tok.len == 6 {
-        if buf_read_u8(tok.ptr, 0) == 68
-            && buf_read_u8(tok.ptr, 1) == 69
-            && buf_read_u8(tok.ptr, 2) == 76
-            && buf_read_u8(tok.ptr, 3) == 69
-            && buf_read_u8(tok.ptr, 4) == 84
-            && buf_read_u8(tok.ptr, 5) == 69
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(tok.ptr, 0) }) == 68
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 1) }) == 69
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 2) }) == 76
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 3) }) == 69
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 4) }) == 84
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 5) }) == 69
         {
             return http_method_delete();
         }
         return http_method_unknown();
     }
     if tok.len == 7 {
-        if buf_read_u8(tok.ptr, 0) == 79
-            && buf_read_u8(tok.ptr, 1) == 80
-            && buf_read_u8(tok.ptr, 2) == 84
-            && buf_read_u8(tok.ptr, 3) == 73
-            && buf_read_u8(tok.ptr, 4) == 79
-            && buf_read_u8(tok.ptr, 5) == 78
-            && buf_read_u8(tok.ptr, 6) == 83
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(tok.ptr, 0) }) == 79
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 1) }) == 80
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 2) }) == 84
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 3) }) == 73
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 4) }) == 79
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 5) }) == 78
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(tok.ptr, 6) }) == 83
         {
             return http_method_options();
         }
@@ -511,7 +539,8 @@ fn http_parse_hex_size(line: &Slice) -> OptionI64 {
     let mut acc = 0;
     let mut i = 0;
     while i < trimmed.len {
-        let ch = buf_read_u8(trimmed.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(trimmed.ptr, i) };
         let mut digit = -1;
         if ch >= 48 && ch <= 57 {
             digit = ch - 48;
@@ -574,8 +603,10 @@ fn http_scan_chunked_body(raw_body: &Slice, max_body_bytes: i64) -> i64 {
         if pos + chunk_sz + 2 > raw_body.len {
             return 0;
         }
-        if buf_read_u8(raw_body.ptr, pos + chunk_sz) != 13
-            || buf_read_u8(raw_body.ptr, pos + chunk_sz + 1) != 10
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz) }) != 13
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            || (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz + 1) }) != 10
         {
             return -1;
         }
@@ -619,8 +650,10 @@ fn http_decode_chunked(raw_body: &Slice, dst: &mut BytesMut) -> i64 {
         if pos + chunk_sz + 2 > raw_body.len {
             return -1;
         }
-        if buf_read_u8(raw_body.ptr, pos + chunk_sz) != 13
-            || buf_read_u8(raw_body.ptr, pos + chunk_sz + 1) != 10
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz) }) != 13
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            || (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz + 1) }) != 10
         {
             return -1;
         }
@@ -645,10 +678,14 @@ fn http_find_header_end_from(raw: &Slice, start_pos: i64) -> i64 {
         i = 0;
     }
     while i + 3 < raw.len {
-        if buf_read_u8(raw.ptr, i) == 13
-            && buf_read_u8(raw.ptr, i + 1) == 10
-            && buf_read_u8(raw.ptr, i + 2) == 13
-            && buf_read_u8(raw.ptr, i + 3) == 10
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(raw.ptr, i) }) == 13
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(raw.ptr, i + 1) }) == 10
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(raw.ptr, i + 2) }) == 13
+        // SAFETY: Reads an initialized byte within validated container bounds.
+            && (unsafe { buf_read_u8(raw.ptr, i + 3) }) == 10
         {
             return i;
         }
@@ -694,7 +731,8 @@ fn http_parse_strict_nonneg_dec(val: &Slice) -> OptionI64 {
     let mut acc = 0;
     let mut i = 0;
     while i < t.len {
-        let ch = buf_read_u8(t.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(t.ptr, i) };
         if ch < 48 || ch > 57 {
             return none_i64();
         }
@@ -707,57 +745,98 @@ fn http_parse_strict_nonneg_dec(val: &Slice) -> OptionI64 {
 fn http_is_cl_name(k: &Slice) -> bool {
     if k.len != 14 { return false; }
     // "content-length"
-    return ascii_to_lower(buf_read_u8(k.ptr, 0)) == 99
-        && ascii_to_lower(buf_read_u8(k.ptr, 1)) == 111
-        && ascii_to_lower(buf_read_u8(k.ptr, 2)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 3)) == 116
-        && ascii_to_lower(buf_read_u8(k.ptr, 4)) == 101
-        && ascii_to_lower(buf_read_u8(k.ptr, 5)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 6)) == 116
-        && buf_read_u8(k.ptr, 7) == 45
-        && ascii_to_lower(buf_read_u8(k.ptr, 8)) == 108
-        && ascii_to_lower(buf_read_u8(k.ptr, 9)) == 101
-        && ascii_to_lower(buf_read_u8(k.ptr, 10)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 11)) == 103
-        && ascii_to_lower(buf_read_u8(k.ptr, 12)) == 116
-        && ascii_to_lower(buf_read_u8(k.ptr, 13)) == 104;
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return ascii_to_lower(unsafe { buf_read_u8(k.ptr, 0) }) == 99
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 1) }) == 111
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 2) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 3) }) == 116
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 4) }) == 101
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 5) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 6) }) == 116
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && (unsafe { buf_read_u8(k.ptr, 7) }) == 45
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 8) }) == 108
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 9) }) == 101
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 10) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 11) }) == 103
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 12) }) == 116
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 13) }) == 104;
 }
 
 fn http_is_te_name(k: &Slice) -> bool {
     if k.len != 17 { return false; }
     // "transfer-encoding"
-    return ascii_to_lower(buf_read_u8(k.ptr, 0)) == 116
-        && ascii_to_lower(buf_read_u8(k.ptr, 1)) == 114
-        && ascii_to_lower(buf_read_u8(k.ptr, 2)) == 97
-        && ascii_to_lower(buf_read_u8(k.ptr, 3)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 4)) == 115
-        && ascii_to_lower(buf_read_u8(k.ptr, 5)) == 102
-        && ascii_to_lower(buf_read_u8(k.ptr, 6)) == 101
-        && ascii_to_lower(buf_read_u8(k.ptr, 7)) == 114
-        && buf_read_u8(k.ptr, 8) == 45
-        && ascii_to_lower(buf_read_u8(k.ptr, 9)) == 101
-        && ascii_to_lower(buf_read_u8(k.ptr, 10)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 11)) == 99
-        && ascii_to_lower(buf_read_u8(k.ptr, 12)) == 111
-        && ascii_to_lower(buf_read_u8(k.ptr, 13)) == 100
-        && ascii_to_lower(buf_read_u8(k.ptr, 14)) == 105
-        && ascii_to_lower(buf_read_u8(k.ptr, 15)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 16)) == 103;
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return ascii_to_lower(unsafe { buf_read_u8(k.ptr, 0) }) == 116
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 1) }) == 114
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 2) }) == 97
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 3) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 4) }) == 115
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 5) }) == 102
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 6) }) == 101
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 7) }) == 114
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && (unsafe { buf_read_u8(k.ptr, 8) }) == 45
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 9) }) == 101
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 10) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 11) }) == 99
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 12) }) == 111
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 13) }) == 100
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 14) }) == 105
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 15) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 16) }) == 103;
 }
 
 fn http_is_connection_name(k: &Slice) -> bool {
     if k.len != 10 { return false; }
     // "connection"
-    return ascii_to_lower(buf_read_u8(k.ptr, 0)) == 99
-        && ascii_to_lower(buf_read_u8(k.ptr, 1)) == 111
-        && ascii_to_lower(buf_read_u8(k.ptr, 2)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 3)) == 110
-        && ascii_to_lower(buf_read_u8(k.ptr, 4)) == 101
-        && ascii_to_lower(buf_read_u8(k.ptr, 5)) == 99
-        && ascii_to_lower(buf_read_u8(k.ptr, 6)) == 116
-        && ascii_to_lower(buf_read_u8(k.ptr, 7)) == 105
-        && ascii_to_lower(buf_read_u8(k.ptr, 8)) == 111
-        && ascii_to_lower(buf_read_u8(k.ptr, 9)) == 110;
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return ascii_to_lower(unsafe { buf_read_u8(k.ptr, 0) }) == 99
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 1) }) == 111
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 2) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 3) }) == 110
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 4) }) == 101
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 5) }) == 99
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 6) }) == 116
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 7) }) == 105
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 8) }) == 111
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 9) }) == 110;
 }
 
 fn http_slice_contains_token_ci(haystack: &Slice, token: &Slice) -> bool {
@@ -771,7 +850,8 @@ fn http_slice_contains_token_ci(haystack: &Slice, token: &Slice) -> bool {
         if i == haystack.len {
             at_sep = true;
         } else {
-            if buf_read_u8(haystack.ptr, i) == 44 { // ','
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(haystack.ptr, i) }) == 44 { // ','
                 at_sep = true;
             }
         }
@@ -791,10 +871,14 @@ fn http_slice_contains_token_ci(haystack: &Slice, token: &Slice) -> bool {
 fn http_is_host_name(k: &Slice) -> bool {
     if k.len != 4 { return false; }
     // "host"
-    return ascii_to_lower(buf_read_u8(k.ptr, 0)) == 104
-        && ascii_to_lower(buf_read_u8(k.ptr, 1)) == 111
-        && ascii_to_lower(buf_read_u8(k.ptr, 2)) == 115
-        && ascii_to_lower(buf_read_u8(k.ptr, 3)) == 116;
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return ascii_to_lower(unsafe { buf_read_u8(k.ptr, 0) }) == 104
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 1) }) == 111
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 2) }) == 115
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        && ascii_to_lower(unsafe { buf_read_u8(k.ptr, 3) }) == 116;
 }
 
 fn http_is_valid_host_value(v: &Slice) -> bool {
@@ -804,7 +888,8 @@ fn http_is_valid_host_value(v: &Slice) -> bool {
     }
     let mut i = 0;
     while i < t.len {
-        let ch = buf_read_u8(t.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(t.ptr, i) };
         // Reject CTLs, whitespace, DEL, and userinfo '@' or path '/'
         if ch <= 32 || ch == 127 || ch == 64 || ch == 47 {
             return false;
@@ -833,7 +918,8 @@ fn http_validate_headers(headers_raw: &Slice) -> bool {
             // An empty line ends headers; no trailing bytes should remain inside headers_raw.
             return !cursor_has_remaining(&cur);
         }
-        let first_ch = buf_read_u8(line.ptr, 0);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let first_ch = unsafe { buf_read_u8(line.ptr, 0) };
         // Reject obs-fold (leading SP or HTAB)
         if first_ch == 32 || first_ch == 9 {
             return false;
@@ -935,7 +1021,8 @@ fn http_analyze_transfer_encoding(headers_raw: &Slice) -> i64 {
                 let mut at_sep = false;
                 if i == raw_val.len {
                     at_sep = true;
-                } else if buf_read_u8(raw_val.ptr, i) == 44 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                } else if (unsafe { buf_read_u8(raw_val.ptr, i) }) == 44 {
                     at_sep = true;
                 }
                 if at_sep {
@@ -1116,17 +1203,25 @@ fn http_is_valid_version(ver: &Slice) -> i64 {
     if ver.len != 8 {
         return 0;
     }
-    if buf_read_u8(ver.ptr, 0) != 72
-        || buf_read_u8(ver.ptr, 1) != 84
-        || buf_read_u8(ver.ptr, 2) != 84
-        || buf_read_u8(ver.ptr, 3) != 80
-        || buf_read_u8(ver.ptr, 4) != 47
-        || buf_read_u8(ver.ptr, 5) != 49
-        || buf_read_u8(ver.ptr, 6) != 46
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(ver.ptr, 0) }) != 72
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 1) }) != 84
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 2) }) != 84
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 3) }) != 80
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 4) }) != 47
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 5) }) != 49
+    // SAFETY: Reads an initialized byte within validated container bounds.
+        || (unsafe { buf_read_u8(ver.ptr, 6) }) != 46
     {
         return 0;
     }
-    let minor = buf_read_u8(ver.ptr, 7);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let minor = unsafe { buf_read_u8(ver.ptr, 7) };
     if minor == 49 {
         return 11;
     }
@@ -1437,7 +1532,8 @@ fn http_read_message_core(
                 if fl.len >= 12 {
                     let head8 = slice_subslice(&fl, 0, 8);
                     resp_ver = http_is_valid_version(&head8);
-                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                    if resp_ver != 0 && (unsafe { buf_read_u8(fl.ptr, 8) }) == 32 {
                         is_response = true;
                     }
                 }
@@ -1781,7 +1877,8 @@ fn http_conn_read_response(
     // Compact remaining bytes (for pipelined/next keep-alive messages)
     let rem_len = full.len - msg_len;
     if rem_len > 0 {
-        buf_copy_bytes(conn.rx_buf.ptr, conn.rx_buf.ptr + (msg_len as u64), rem_len);
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(conn.rx_buf.ptr, conn.rx_buf.ptr + (msg_len as u64), rem_len); }
     }
     bytes_mut_set_len(&mut conn.rx_buf, rem_len);
     conn.messages_read += 1;
@@ -1882,7 +1979,8 @@ fn http_read_message_core_net(
                 if fl.len >= 12 {
                     let head8 = slice_subslice(&fl, 0, 8);
                     resp_ver = http_is_valid_version(&head8);
-                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                    if resp_ver != 0 && (unsafe { buf_read_u8(fl.ptr, 8) }) == 32 {
                         is_response = true;
                     }
                 }
@@ -2093,7 +2191,8 @@ async fn http_read_message_core_async(
                 if fl.len >= 12 {
                     let head8 = slice_subslice(&fl, 0, 8);
                     resp_ver = http_is_valid_version(&head8);
-                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                    if resp_ver != 0 && (unsafe { buf_read_u8(fl.ptr, 8) }) == 32 {
                         is_response = true;
                     }
                 }
@@ -2296,7 +2395,8 @@ async fn http_conn_read_response_async(
     }
     let rem_len = full.len - msg_len;
     if rem_len > 0 {
-        buf_copy_bytes(conn.rx_buf.ptr, conn.rx_buf.ptr + (msg_len as u64), rem_len);
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(conn.rx_buf.ptr, conn.rx_buf.ptr + (msg_len as u64), rem_len); }
     }
     bytes_mut_set_len(&mut conn.rx_buf, rem_len);
     conn.messages_read += 1;

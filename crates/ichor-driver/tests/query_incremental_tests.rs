@@ -2861,12 +2861,14 @@ fn cold_mem_alloc_in_library_module_uses_uniform_c_abi_across_struct_boundary() 
          \tb: i64,\n\
          }\n\
          fn make_pair(x: i64, y: i64) -> Pair {\n\
-         \tlet buf = mem_alloc(16, 8);\n\
-         \tmem_write_i64(buf, 0, x);\n\
-         \tmem_write_i64(buf, 8, y);\n\
-         \tlet a = mem_read_i64(buf, 0);\n\
-         \tlet b = mem_read_i64(buf, 8);\n\
-         \tmem_dealloc(buf, 16, 8);\n\
+         \t// SAFETY: Test allocates 16 bytes for two i64 values and frees them before returning.\n\
+         \tlet buf = unsafe { mem_alloc(16, 8) };\n\
+         \t// SAFETY: Writes and reads within the allocated buffer.\n\
+         \tlet a = unsafe { mem_write_i64(buf, 0, x); mem_read_i64(buf, 0) };\n\
+         \t// SAFETY: Writes and reads within the allocated buffer.\n\
+         \tlet b = unsafe { mem_write_i64(buf, 8, y); mem_read_i64(buf, 8) };\n\
+         \t// SAFETY: Frees `buf` with matching layout `(16, 8)`.\n\
+         \tunsafe { mem_dealloc(buf, 16, 8); }\n\
          \treturn Pair { a: a, b: b };\n\
          }\n\
          fn sum_pair(p: Pair) -> i64 {\n\

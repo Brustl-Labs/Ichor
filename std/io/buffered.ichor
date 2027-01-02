@@ -147,14 +147,16 @@ fn buf_writer_flush(w: &mut BufWriter) -> i64 {
         let n = os_write(w.fd, ptr, rem);
         if n < 0 {
             if written > 0 {
-                buf_copy_bytes(w.buf.ptr, w.buf.ptr + (written as u64), rem);
+                // SAFETY: Copies bytes between validated container buffer ranges.
+                unsafe { buf_copy_bytes(w.buf.ptr, w.buf.ptr + (written as u64), rem); }
                 bytes_mut_set_len(&mut w.buf, rem);
             }
             return n;
         }
         if n == 0 {
             if written > 0 {
-                buf_copy_bytes(w.buf.ptr, w.buf.ptr + (written as u64), rem);
+                // SAFETY: Copies bytes between validated container buffer ranges.
+                unsafe { buf_copy_bytes(w.buf.ptr, w.buf.ptr + (written as u64), rem); }
                 bytes_mut_set_len(&mut w.buf, rem);
             }
             return -32;

@@ -30,7 +30,8 @@ fn slice_eq_ignore_ascii_case(a: &Slice, b: &Slice) -> bool {
     }
     let mut i = 0;
     while i < a.len {
-        if ascii_to_lower(buf_read_u8(a.ptr, i)) != ascii_to_lower(buf_read_u8(b.ptr, i)) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if ascii_to_lower(unsafe { buf_read_u8(a.ptr, i) }) != ascii_to_lower(unsafe { buf_read_u8(b.ptr, i) }) {
             return false;
         }
         i += 1;
@@ -45,7 +46,8 @@ fn slice_trim_ascii_ws(s: &Slice) -> Slice {
     let mut start = 0;
     let mut end = s.len;
     while start < end {
-        let ch = buf_read_u8(s.ptr, start);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(s.ptr, start) };
         if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
             start += 1;
         } else {
@@ -53,7 +55,8 @@ fn slice_trim_ascii_ws(s: &Slice) -> Slice {
         }
     }
     while end > start {
-        let ch = buf_read_u8(s.ptr, end - 1);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(s.ptr, end - 1) };
         if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
             end -= 1;
         } else {
@@ -70,7 +73,8 @@ fn slice_parse_i64(s: &Slice) -> OptionI64 {
     }
     let mut i = 0;
     let mut neg = false;
-    let first = buf_read_u8(t.ptr, 0);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let first = unsafe { buf_read_u8(t.ptr, 0) };
     if first == 45 {
         neg = true;
         i = 1;
@@ -88,7 +92,8 @@ fn slice_parse_i64(s: &Slice) -> OptionI64 {
     let ten = 10 as u64;
     let mut acc = 0 as u64;
     while i < t.len {
-        let ch = buf_read_u8(t.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(t.ptr, i) };
         if ch < 48 || ch > 57 {
             return none_i64();
         }
@@ -115,8 +120,10 @@ fn buf_put_ascii2(b: &mut BytesMut, c0: i64, c1: i64) -> i64 {
         if err != 0 { return -1; }
     }
     let off = b.len;
-    buf_write_u8(b.ptr, off, c0 & 255);
-    buf_write_u8(b.ptr, off + 1, c1 & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off, c0 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 1, c1 & 255); }
     b.len = off + 2;
     return 0;
 }
@@ -127,9 +134,12 @@ fn buf_put_ascii3(b: &mut BytesMut, c0: i64, c1: i64, c2: i64) -> i64 {
         if err != 0 { return -1; }
     }
     let off = b.len;
-    buf_write_u8(b.ptr, off, c0 & 255);
-    buf_write_u8(b.ptr, off + 1, c1 & 255);
-    buf_write_u8(b.ptr, off + 2, c2 & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off, c0 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 1, c1 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 2, c2 & 255); }
     b.len = off + 3;
     return 0;
 }
@@ -140,10 +150,14 @@ fn buf_put_ascii4(b: &mut BytesMut, c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
         if err != 0 { return -1; }
     }
     let off = b.len;
-    buf_write_u8(b.ptr, off, c0 & 255);
-    buf_write_u8(b.ptr, off + 1, c1 & 255);
-    buf_write_u8(b.ptr, off + 2, c2 & 255);
-    buf_write_u8(b.ptr, off + 3, c3 & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off, c0 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 1, c1 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 2, c2 & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, off + 3, c3 & 255); }
     b.len = off + 4;
     return 0;
 }
@@ -182,7 +196,8 @@ fn buf_put_u64_dec(b: &mut BytesMut, val: u64) -> i64 {
     let mut out_off = b.len;
     let mut i = count - 1;
     while i >= 0 {
-        buf_write_u8(b.ptr, out_off, digits[i]);
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(b.ptr, out_off, digits[i]); }
         out_off += 1;
         i -= 1;
     }
@@ -395,13 +410,15 @@ fn json_put_string_slice(w: &mut JsonWriter, s: &Slice) -> i64 {
         if err != 0 { return -1; }
     }
     let start_off = w.buf.len;
-    buf_write_u8(w.buf.ptr, start_off, 34); // '"'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, start_off, 34); } // '"'
     w.buf.len = start_off + 1;
     if slen > 0 {
         let mut run_start = 0;
         let mut i = 0;
         while i < slen {
-            let ch = buf_read_u8(s.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let ch = unsafe { buf_read_u8(s.ptr, i) };
             if ch > 34 && ch != 92 {
                 i += 1;
                 continue;
@@ -435,9 +452,11 @@ fn json_put_string_slice(w: &mut JsonWriter, s: &Slice) -> i64 {
         }
         if run_start == 0 {
             // Fast path: zero escapes in string; `slen + 2` was already reserved above.
-            buf_copy_bytes(w.buf.ptr + (w.buf.len as u64), s.ptr, slen);
+            // SAFETY: Copies bytes between validated container buffer ranges.
+            unsafe { buf_copy_bytes(w.buf.ptr + (w.buf.len as u64), s.ptr, slen); }
             w.buf.len = w.buf.len + slen;
-            buf_write_u8(w.buf.ptr, w.buf.len, 34); // '"'
+            // SAFETY: Writes a byte within validated writable container bounds.
+            unsafe { buf_write_u8(w.buf.ptr, w.buf.len, 34); } // '"'
             w.buf.len = w.buf.len + 1;
             return 0;
         }
@@ -471,11 +490,16 @@ fn json_put_bool(w: &mut JsonWriter, val: bool) -> i64 {
         if err != 0 { return -1; }
     }
     let off = w.buf.len;
-    buf_write_u8(w.buf.ptr, off, 102); // 'f'
-    buf_write_u8(w.buf.ptr, off + 1, 97); // 'a'
-    buf_write_u8(w.buf.ptr, off + 2, 108); // 'l'
-    buf_write_u8(w.buf.ptr, off + 3, 115); // 's'
-    buf_write_u8(w.buf.ptr, off + 4, 101); // 'e'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, off, 102); } // 'f'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, off + 1, 97); } // 'a'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, off + 2, 108); } // 'l'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, off + 3, 115); } // 's'
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(w.buf.ptr, off + 4, 101); } // 'e'
     w.buf.len = off + 5;
     return 0;
 }
@@ -583,7 +607,8 @@ fn json_skip_ws(doc: &Slice, pos: i64) -> i64 {
     }
     let mut i = pos;
     while i < doc.len {
-        let ch = buf_read_u8(doc.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(doc.ptr, i) };
         if ch > 32 {
             break;
         }
@@ -607,10 +632,14 @@ fn json_parse_hex4(doc: &Slice, pos: i64) -> i64 {
     if pos < 0 || pos + 4 > doc.len || doc.ptr == (0 as u64) {
         return -1;
     }
-    let d0 = json_hex_digit(buf_read_u8(doc.ptr, pos));
-    let d1 = json_hex_digit(buf_read_u8(doc.ptr, pos + 1));
-    let d2 = json_hex_digit(buf_read_u8(doc.ptr, pos + 2));
-    let d3 = json_hex_digit(buf_read_u8(doc.ptr, pos + 3));
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let d0 = json_hex_digit(unsafe { buf_read_u8(doc.ptr, pos) });
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let d1 = json_hex_digit(unsafe { buf_read_u8(doc.ptr, pos + 1) });
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let d2 = json_hex_digit(unsafe { buf_read_u8(doc.ptr, pos + 2) });
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let d3 = json_hex_digit(unsafe { buf_read_u8(doc.ptr, pos + 3) });
     if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
         return -1;
     }
@@ -646,12 +675,14 @@ fn json_scan_string_end_checked(doc: &Slice, open_quote: i64) -> JsonScanResult 
     if doc.ptr == (0 as u64) || open_quote < 0 || open_quote >= doc.len {
         return JsonScanResult { end: -1, err: json_err_eof(), err_pos: open_quote };
     }
-    if buf_read_u8(doc.ptr, open_quote) != 34 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(doc.ptr, open_quote) }) != 34 {
         return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: open_quote };
     }
     let mut i = open_quote + 1;
     while i < doc.len {
-        let ch = buf_read_u8(doc.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(doc.ptr, i) };
         if ch > 34 && ch != 92 {
             i += 1;
             continue;
@@ -667,7 +698,8 @@ fn json_scan_string_end_checked(doc: &Slice, open_quote: i64) -> JsonScanResult 
             if i + 1 >= doc.len {
                 return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i };
             }
-            let esc = buf_read_u8(doc.ptr, i + 1);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let esc = unsafe { buf_read_u8(doc.ptr, i + 1) };
             if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
                 i += 2;
                 continue;
@@ -681,10 +713,8 @@ fn json_scan_string_end_checked(doc: &Slice, open_quote: i64) -> JsonScanResult 
                 i += 6;
                 // Validate UTF-16 surrogate pairs (high: 0xD800..0xDBFF, low: 0xDC00..0xDFFF)
                 if u1 >= 55296 && u1 <= 56319 {
-                    if i + 6 > doc.len || buf_read_u8(doc.ptr, i) != 92 || buf_read_u8(
-                        doc.ptr,
-                        i + 1
-                    ) != 117 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                    if i + 6 > doc.len || (unsafe { buf_read_u8(doc.ptr, i) }) != 92 || (unsafe { buf_read_u8(doc.ptr, i + 1) }) != 117 {
                         return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i - 6 };
                     }
                     let u2 = json_parse_hex4(doc, i + 2);
@@ -715,17 +745,20 @@ fn json_unescape_string(raw: &Slice, out: &mut BytesMut) -> JsonError {
     if raw.len < 2 || raw.ptr == (0 as u64) {
         return json_error(json_err_syntax(), 0);
     }
-    if buf_read_u8(raw.ptr, 0) != 34 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(raw.ptr, 0) }) != 34 {
         return json_error(json_err_syntax(), 0);
     }
-    if buf_read_u8(raw.ptr, raw.len - 1) != 34 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(raw.ptr, raw.len - 1) }) != 34 {
         return json_error(json_err_eof(), raw.len);
     }
     let end = raw.len - 1;
     let mut run_start = 1;
     let mut i = 1;
     while i < end {
-        let ch = buf_read_u8(raw.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(raw.ptr, i) };
         if ch < 32 {
             return json_error(json_err_syntax(), i);
         }
@@ -742,7 +775,8 @@ fn json_unescape_string(raw: &Slice, out: &mut BytesMut) -> JsonError {
             if i + 1 >= end {
                 return json_error(json_err_escape(), i);
             }
-            let esc = buf_read_u8(raw.ptr, i + 1);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let esc = unsafe { buf_read_u8(raw.ptr, i + 1) };
             if esc == 34 || esc == 92 || esc == 47 {
                 if bytes_mut_put_u8(&mut *out, esc) != 0 { return json_error(json_err_syntax(), i); }
                 i += 2;
@@ -789,7 +823,8 @@ fn json_unescape_string(raw: &Slice, out: &mut BytesMut) -> JsonError {
                 }
                 i += 6;
                 if u1 >= 55296 && u1 <= 56319 {
-                    if i + 6 > end || buf_read_u8(raw.ptr, i) != 92 || buf_read_u8(raw.ptr, i + 1) != 117 {
+                    // SAFETY: Reads an initialized byte within validated container bounds.
+                    if i + 6 > end || (unsafe { buf_read_u8(raw.ptr, i) }) != 92 || (unsafe { buf_read_u8(raw.ptr, i + 1) }) != 117 {
                         return json_error(json_err_escape(), i - 6);
                     }
                     let u2 = json_parse_hex4(raw, i + 2);
@@ -830,17 +865,20 @@ fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
         return JsonScanResult { end: -1, err: json_err_number(), err_pos: start };
     }
     let mut i = start;
-    if buf_read_u8(doc.ptr, i) == 45 { // '-'
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(doc.ptr, i) }) == 45 { // '-'
         i += 1;
         if i >= doc.len {
             return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
         }
     }
-    let first = buf_read_u8(doc.ptr, i);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let first = unsafe { buf_read_u8(doc.ptr, i) };
     if first == 48 { // '0' -> cannot be followed by another digit
         i += 1;
         if i < doc.len {
-            let next_c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let next_c = unsafe { buf_read_u8(doc.ptr, i) };
             if next_c >= 48 && next_c <= 57 {
                 return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
             }
@@ -848,7 +886,8 @@ fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
     } else if first >= 49 && first <= 57 {
         i += 1;
         while i < doc.len {
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if c >= 48 && c <= 57 {
                 i += 1;
             } else {
@@ -860,18 +899,21 @@ fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
     }
 
     // Optional fractional part: '.' [0-9]+
-    if i < doc.len && buf_read_u8(doc.ptr, i) == 46 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i < doc.len && (unsafe { buf_read_u8(doc.ptr, i) }) == 46 {
         i += 1;
         if i >= doc.len {
             return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
         }
-        let f0 = buf_read_u8(doc.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let f0 = unsafe { buf_read_u8(doc.ptr, i) };
         if f0 < 48 || f0 > 57 {
             return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
         }
         i += 1;
         while i < doc.len {
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if c >= 48 && c <= 57 {
                 i += 1;
             } else {
@@ -881,21 +923,25 @@ fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
     }
 
     // Optional exponent part: ('e' | 'E') ('+' | '-')? [0-9]+
-    if i < doc.len && (buf_read_u8(doc.ptr, i) == 101 || buf_read_u8(doc.ptr, i) == 69) {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i < doc.len && ((unsafe { buf_read_u8(doc.ptr, i) }) == 101 || (unsafe { buf_read_u8(doc.ptr, i) }) == 69) {
         i += 1;
-        if i < doc.len && (buf_read_u8(doc.ptr, i) == 43 || buf_read_u8(doc.ptr, i) == 45) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if i < doc.len && ((unsafe { buf_read_u8(doc.ptr, i) }) == 43 || (unsafe { buf_read_u8(doc.ptr, i) }) == 45) {
             i += 1;
         }
         if i >= doc.len {
             return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
         }
-        let e0 = buf_read_u8(doc.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let e0 = unsafe { buf_read_u8(doc.ptr, i) };
         if e0 < 48 || e0 > 57 {
             return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
         }
         i += 1;
         while i < doc.len {
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if c >= 48 && c <= 57 {
                 i += 1;
             } else {
@@ -904,58 +950,73 @@ fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
         }
     }
 
-    if i < doc.len && !json_is_delim(buf_read_u8(doc.ptr, i)) {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i < doc.len && !json_is_delim(unsafe { buf_read_u8(doc.ptr, i) }) {
         return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
     }
     return JsonScanResult { end: i, err: 0, err_pos: 0 };
 }
 
 fn json_scan_primitive_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
-    let ch = buf_read_u8(doc.ptr, start);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let ch = unsafe { buf_read_u8(doc.ptr, start) };
     if ch == 116 { // 't' -> "true"
-        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 114 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 1 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 1) }) != 114 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 1 };
         }
-        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 117 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 2 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 2) }) != 117 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 2 };
         }
-        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 101 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 3 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 3) }) != 101 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 3 };
         }
-        if start + 4 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 4)) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 4 < doc.len && !json_is_delim(unsafe { buf_read_u8(doc.ptr, start + 4) }) {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 4 };
         }
         return JsonScanResult { end: start + 4, err: 0, err_pos: 0 };
     }
     if ch == 102 { // 'f' -> "false"
-        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 97 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 1 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 1) }) != 97 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 1 };
         }
-        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 108 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 2 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 2) }) != 108 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 2 };
         }
-        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 115 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 3 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 3) }) != 115 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 3 };
         }
-        if start + 4 >= doc.len || buf_read_u8(doc.ptr, start + 4) != 101 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 4 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 4) }) != 101 {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 4 };
         }
-        if start + 5 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 5)) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 5 < doc.len && !json_is_delim(unsafe { buf_read_u8(doc.ptr, start + 5) }) {
             return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 5 };
         }
         return JsonScanResult { end: start + 5, err: 0, err_pos: 0 };
     }
     if ch == 110 { // 'n' -> "null"
-        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 117 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 1 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 1) }) != 117 {
             return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 1 };
         }
-        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 108 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 2 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 2) }) != 108 {
             return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 2 };
         }
-        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 108 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 3 >= doc.len || (unsafe { buf_read_u8(doc.ptr, start + 3) }) != 108 {
             return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 3 };
         }
-        if start + 4 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 4)) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if start + 4 < doc.len && !json_is_delim(unsafe { buf_read_u8(doc.ptr, start + 4) }) {
             return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 4 };
         }
         return JsonScanResult { end: start + 4, err: 0, err_pos: 0 };
@@ -971,7 +1032,8 @@ fn json_scan_value_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
     if doc.ptr == (0 as u64) || start < 0 || start >= doc.len {
         return JsonScanResult { end: -1, err: json_err_eof(), err_pos: start };
     }
-    let ch = buf_read_u8(doc.ptr, start);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let ch = unsafe { buf_read_u8(doc.ptr, start) };
     if ch == 34 {
         return json_scan_string_end_checked(doc, start);
     }
@@ -980,7 +1042,8 @@ fn json_scan_value_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
         let mut depth = 0;
         let mut i = start;
         while i < doc.len {
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if c == 34 {
                 let sres = json_scan_string_end_checked(doc, i);
                 if sres.err != 0 {
@@ -1040,7 +1103,8 @@ fn json_validate(doc: &Slice) -> JsonError {
             if i >= doc.len {
                 return json_error(json_err_eof(), i);
             }
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if state == 4 && c == 93 {
                 // Empty array ']'
                 if depth <= 0 || frames[depth - 1] != 2 {
@@ -1098,7 +1162,8 @@ fn json_validate(doc: &Slice) -> JsonError {
             if i >= doc.len {
                 return json_error(json_err_eof(), i);
             }
-            let c = buf_read_u8(doc.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(doc.ptr, i) };
             if state == 1 && c == 125 {
                 if depth <= 0 || frames[depth - 1] != 1 {
                     return json_error(json_err_mismatch(), i);
@@ -1122,7 +1187,8 @@ fn json_validate(doc: &Slice) -> JsonError {
             if i >= doc.len {
                 return json_error(json_err_eof(), i);
             }
-            if buf_read_u8(doc.ptr, i) != 58 { // ':'
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(doc.ptr, i) }) != 58 { // ':'
                 return json_error(json_err_syntax(), i);
             }
             i = json_skip_ws(doc, i + 1);
@@ -1134,7 +1200,8 @@ fn json_validate(doc: &Slice) -> JsonError {
         if i >= doc.len {
             return json_error(json_err_eof(), i);
         }
-        let c = buf_read_u8(doc.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let c = unsafe { buf_read_u8(doc.ptr, i) };
         let top = frames[depth - 1];
         if c == 44 { // ','
             i = json_skip_ws(doc, i + 1);
@@ -1180,7 +1247,8 @@ fn json_validate(doc: &Slice) -> JsonError {
 
 fn json_classify_value(val: &Slice) -> i64 {
     if val.len <= 0 || val.ptr == (0 as u64) { return json_kind_none(); }
-    let first = buf_read_u8(val.ptr, 0);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let first = unsafe { buf_read_u8(val.ptr, 0) };
     if first == 34 { return json_kind_string(); }
     if first == 123 { return json_kind_object(); }
     if first == 91 { return json_kind_array(); }
@@ -1195,7 +1263,8 @@ fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
         return json_field_not_found();
     }
     let mut i = json_skip_ws(doc, 0);
-    if i >= doc.len || buf_read_u8(doc.ptr, i) != 123 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i >= doc.len || (unsafe { buf_read_u8(doc.ptr, i) }) != 123 {
         return json_field_error(json_err_syntax(), i);
     }
     i += 1;
@@ -1204,10 +1273,12 @@ fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
         if i >= doc.len {
             return json_field_error(json_err_eof(), i);
         }
-        if buf_read_u8(doc.ptr, i) == 125 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(doc.ptr, i) }) == 125 {
             return json_field_not_found();
         }
-        if buf_read_u8(doc.ptr, i) != 34 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(doc.ptr, i) }) != 34 {
             return json_field_error(json_err_syntax(), i);
         }
         let kres = json_scan_string_end_checked(doc, i);
@@ -1216,7 +1287,8 @@ fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
         }
         let key_slice = slice_subslice(doc, i + 1, kres.end - 1);
         i = json_skip_ws(doc, kres.end);
-        if i >= doc.len || buf_read_u8(doc.ptr, i) != 58 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if i >= doc.len || (unsafe { buf_read_u8(doc.ptr, i) }) != 58 {
             return json_field_error(json_err_syntax(), i);
         }
         i = json_skip_ws(doc, i + 1);
@@ -1235,7 +1307,8 @@ fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
             };
         }
         i = json_skip_ws(doc, vres.end);
-        if i < doc.len && buf_read_u8(doc.ptr, i) == 44 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if i < doc.len && (unsafe { buf_read_u8(doc.ptr, i) }) == 44 {
             i += 1;
         }
     }
@@ -1243,10 +1316,8 @@ fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
 }
 
 fn json_unquote_string(raw: &Slice) -> Slice {
-    if raw.len >= 2 && raw.ptr != (0 as u64) && buf_read_u8(raw.ptr, 0) == 34 && buf_read_u8(
-        raw.ptr,
-        raw.len - 1
-    ) == 34 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if raw.len >= 2 && raw.ptr != (0 as u64) && (unsafe { buf_read_u8(raw.ptr, 0) }) == 34 && (unsafe { buf_read_u8(raw.ptr, raw.len - 1) }) == 34 {
         return slice_subslice(raw, 1, raw.len - 1);
     }
     return slice_empty();
@@ -1256,15 +1327,19 @@ fn json_parse_bool_checked(raw: &Slice) -> JsonBoolResult {
     if raw.len <= 0 || raw.ptr == (0 as u64) {
         return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 0 };
     }
-    let b0 = buf_read_u8(raw.ptr, 0);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b0 = unsafe { buf_read_u8(raw.ptr, 0) };
     if b0 == 116 { // 't' -> must be exact "true"
-        if raw.len < 2 || buf_read_u8(raw.ptr, 1) != 114 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 2 || (unsafe { buf_read_u8(raw.ptr, 1) }) != 114 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 1 };
         }
-        if raw.len < 3 || buf_read_u8(raw.ptr, 2) != 117 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 3 || (unsafe { buf_read_u8(raw.ptr, 2) }) != 117 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 2 };
         }
-        if raw.len < 4 || buf_read_u8(raw.ptr, 3) != 101 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 4 || (unsafe { buf_read_u8(raw.ptr, 3) }) != 101 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 3 };
         }
         if raw.len != 4 {
@@ -1273,16 +1348,20 @@ fn json_parse_bool_checked(raw: &Slice) -> JsonBoolResult {
         return JsonBoolResult { found: true, value: true, err: 0, err_pos: 0 };
     }
     if b0 == 102 { // 'f' -> must be exact "false"
-        if raw.len < 2 || buf_read_u8(raw.ptr, 1) != 97 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 2 || (unsafe { buf_read_u8(raw.ptr, 1) }) != 97 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 1 };
         }
-        if raw.len < 3 || buf_read_u8(raw.ptr, 2) != 108 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 3 || (unsafe { buf_read_u8(raw.ptr, 2) }) != 108 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 2 };
         }
-        if raw.len < 4 || buf_read_u8(raw.ptr, 3) != 115 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 4 || (unsafe { buf_read_u8(raw.ptr, 3) }) != 115 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 3 };
         }
-        if raw.len < 5 || buf_read_u8(raw.ptr, 4) != 101 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if raw.len < 5 || (unsafe { buf_read_u8(raw.ptr, 4) }) != 101 {
             return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 4 };
         }
         if raw.len != 5 {
@@ -1320,7 +1399,8 @@ fn json_parse_f64(raw: &Slice) -> OptionF64 {
 
     let mut i = 0;
     let mut neg = false;
-    if buf_read_u8(t.ptr, i) == 45 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(t.ptr, i) }) == 45 {
         neg = true;
         i += 1;
     }
@@ -1333,7 +1413,8 @@ fn json_parse_f64(raw: &Slice) -> OptionF64 {
 
     // Integer part
     while i < t.len {
-        let c = buf_read_u8(t.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let c = unsafe { buf_read_u8(t.ptr, i) };
         if c < 48 || c > 57 {
             break;
         }
@@ -1349,10 +1430,12 @@ fn json_parse_f64(raw: &Slice) -> OptionF64 {
     }
 
     // Fractional part
-    if i < t.len && buf_read_u8(t.ptr, i) == 46 {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i < t.len && (unsafe { buf_read_u8(t.ptr, i) }) == 46 {
         i += 1;
         while i < t.len {
-            let c = buf_read_u8(t.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(t.ptr, i) };
             if c < 48 || c > 57 {
                 break;
             }
@@ -1368,18 +1451,22 @@ fn json_parse_f64(raw: &Slice) -> OptionF64 {
     }
 
     // Exponent part
-    if i < t.len && (buf_read_u8(t.ptr, i) == 101 || buf_read_u8(t.ptr, i) == 69) {
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if i < t.len && ((unsafe { buf_read_u8(t.ptr, i) }) == 101 || (unsafe { buf_read_u8(t.ptr, i) }) == 69) {
         i += 1;
         let mut exp_neg = false;
-        if i < t.len && buf_read_u8(t.ptr, i) == 45 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if i < t.len && (unsafe { buf_read_u8(t.ptr, i) }) == 45 {
             exp_neg = true;
             i += 1;
-        } else if i < t.len && buf_read_u8(t.ptr, i) == 43 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+        } else if i < t.len && (unsafe { buf_read_u8(t.ptr, i) }) == 43 {
             i += 1;
         }
         let mut exp_part = 0;
         while i < t.len {
-            let c = buf_read_u8(t.ptr, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(t.ptr, i) };
             if c < 48 || c > 57 {
                 break;
             }

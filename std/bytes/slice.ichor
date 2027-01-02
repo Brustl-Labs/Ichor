@@ -41,7 +41,8 @@ fn slice_get(s: &Slice, index: i64) -> OptionI64 {
     if index < 0 || index >= s.len || s.ptr == (0 as u64) {
         return none_i64();
     }
-    return some_i64(buf_read_u8(s.ptr, index));
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return some_i64(unsafe { buf_read_u8(s.ptr, index) });
 }
 
 fn slice_subslice(s: &Slice, start: i64, end: i64) -> Slice {
@@ -94,8 +95,10 @@ fn slice_eq(a: &Slice, b: &Slice) -> bool {
     if a.ptr == b.ptr {
         return true;
     }
-    let sa = buf_as_slice_u8(a.ptr, a.len);
-    let sb = buf_as_slice_u8(b.ptr, b.len);
+    // SAFETY: Borrows an initialized byte slice within validated container bounds.
+    let sa = unsafe { buf_as_slice_u8(a.ptr, a.len) };
+    // SAFETY: Borrows an initialized byte slice within validated container bounds.
+    let sb = unsafe { buf_as_slice_u8(b.ptr, b.len) };
     let mut i = 0;
     while i + 16 <= a.len {
         let va = Simd<u8, 16>::load(sa, i);
@@ -106,7 +109,8 @@ fn slice_eq(a: &Slice, b: &Slice) -> bool {
         i += 16;
     }
     while i < a.len {
-        if buf_read_u8(a.ptr, i) != buf_read_u8(b.ptr, i) {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(a.ptr, i) }) != (unsafe { buf_read_u8(b.ptr, i) }) {
             return false;
         }
         i += 1;
@@ -135,7 +139,8 @@ fn slice_find_byte(s: &Slice, needle: i64) -> OptionI64 {
         return none_i64();
     }
     let target = needle & 255;
-    let su = buf_as_slice_u8(s.ptr, s.len);
+    // SAFETY: Borrows an initialized byte slice within validated container bounds.
+    let su = unsafe { buf_as_slice_u8(s.ptr, s.len) };
     let nv = Simd<u8, 16>::splat(target as u8);
     let mut i = 0;
     while i + 16 <= s.len {
@@ -147,7 +152,8 @@ fn slice_find_byte(s: &Slice, needle: i64) -> OptionI64 {
         i += 16;
     }
     while i < s.len {
-        if buf_read_u8(s.ptr, i) == target {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(s.ptr, i) }) == target {
             return some_i64(i);
         }
         i += 1;
@@ -160,7 +166,8 @@ fn slice_find_crlf(s: &Slice) -> OptionI64 {
     if s.ptr == (0 as u64) || s.len < 2 {
         return none_i64();
     }
-    let su = buf_as_slice_u8(s.ptr, s.len);
+    // SAFETY: Borrows an initialized byte slice within validated container bounds.
+    let su = unsafe { buf_as_slice_u8(s.ptr, s.len) };
     let cr_v = Simd<u8, 16>::splat(13 as u8);
     let lf_v = Simd<u8, 16>::splat(10 as u8);
     let mut i = 0;
@@ -179,7 +186,8 @@ fn slice_find_crlf(s: &Slice) -> OptionI64 {
     }
     let limit = s.len - 1;
     while i < limit {
-        if buf_read_u8(s.ptr, i) == 13 && buf_read_u8(s.ptr, i + 1) == 10 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(s.ptr, i) }) == 13 && (unsafe { buf_read_u8(s.ptr, i + 1) }) == 10 {
             return some_i64(i);
         }
         i += 1;
@@ -195,7 +203,8 @@ fn slice_copy_to(src: &Slice, dst_ptr: u64, dst_cap: i64) -> i64 {
     if n > dst_cap {
         n = dst_cap;
     }
-    buf_copy_bytes(dst_ptr, src.ptr, n);
+    // SAFETY: Copies bytes between validated container buffer ranges.
+    unsafe { buf_copy_bytes(dst_ptr, src.ptr, n); }
     return n;
 }
 
@@ -208,7 +217,8 @@ fn slice_fnv1a(s: &Slice) -> u64 {
     let prime = 1099511628211 as u64;
     let mut i = 0;
     while i < s.len {
-        let b = buf_read_u8(s.ptr, i) as u64;
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let b = (unsafe { buf_read_u8(s.ptr, i) }) as u64;
         hash = (hash ^ b) * prime;
         i += 1;
     }

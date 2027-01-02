@@ -32,7 +32,8 @@ fn test_poller_readiness_socketpair() -> i64 {
     let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
     let mut i = 0;
     while i < 16 {
-        buf_write_u8(wbuf.ptr, i, 65 + i);
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(wbuf.ptr, i, 65 + i); }
         i += 1;
     }
     let wn = os_write(sp.fd0, wbuf.ptr, 16);
@@ -56,8 +57,10 @@ fn test_poller_readiness_socketpair() -> i64 {
     poll_destroy(p);
     os_close(sp.fd0);
     os_close(sp.fd1);
-    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(16));
-    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(16));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(16)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(16)); }
     if allocator_has_leaks(&a) { return 9; }
     return 0;
 }

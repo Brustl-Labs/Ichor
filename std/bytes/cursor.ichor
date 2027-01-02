@@ -65,7 +65,8 @@ fn cursor_get_u8(c: &mut Cursor) -> OptionI64 {
     if c.pos >= c.slice.len || c.slice.ptr == (0 as u64) {
         return none_i64();
     }
-    let v = buf_read_u8(c.slice.ptr, c.pos);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let v = unsafe { buf_read_u8(c.slice.ptr, c.pos) };
     c.pos = c.pos + 1;
     return some_i64(v);
 }
@@ -74,8 +75,10 @@ fn cursor_get_u16_be(c: &mut Cursor) -> OptionI64 {
     if cursor_remaining(&*c) < 2 {
         return none_i64();
     }
-    let b0 = buf_read_u8(c.slice.ptr, c.pos);
-    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b0 = unsafe { buf_read_u8(c.slice.ptr, c.pos) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b1 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 1) };
     c.pos = c.pos + 2;
     return some_i64((b0 << 8) | b1);
 }
@@ -84,8 +87,10 @@ fn cursor_get_u16_le(c: &mut Cursor) -> OptionI64 {
     if cursor_remaining(&*c) < 2 {
         return none_i64();
     }
-    let b0 = buf_read_u8(c.slice.ptr, c.pos);
-    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b0 = unsafe { buf_read_u8(c.slice.ptr, c.pos) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b1 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 1) };
     c.pos = c.pos + 2;
     return some_i64(b0 | (b1 << 8));
 }
@@ -94,10 +99,14 @@ fn cursor_get_u32_be(c: &mut Cursor) -> OptionI64 {
     if cursor_remaining(&*c) < 4 {
         return none_i64();
     }
-    let b0 = buf_read_u8(c.slice.ptr, c.pos);
-    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
-    let b2 = buf_read_u8(c.slice.ptr, c.pos + 2);
-    let b3 = buf_read_u8(c.slice.ptr, c.pos + 3);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b0 = unsafe { buf_read_u8(c.slice.ptr, c.pos) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b1 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 1) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b2 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 2) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b3 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 3) };
     c.pos = c.pos + 4;
     return some_i64((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
 }
@@ -106,10 +115,14 @@ fn cursor_get_u32_le(c: &mut Cursor) -> OptionI64 {
     if cursor_remaining(&*c) < 4 {
         return none_i64();
     }
-    let b0 = buf_read_u8(c.slice.ptr, c.pos);
-    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
-    let b2 = buf_read_u8(c.slice.ptr, c.pos + 2);
-    let b3 = buf_read_u8(c.slice.ptr, c.pos + 3);
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b0 = unsafe { buf_read_u8(c.slice.ptr, c.pos) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b1 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 1) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b2 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 2) };
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    let b3 = unsafe { buf_read_u8(c.slice.ptr, c.pos + 3) };
     c.pos = c.pos + 4;
     return some_i64(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
@@ -121,7 +134,8 @@ fn cursor_get_u64_be(c: &mut Cursor) -> OptionI64 {
     let mut val = 0;
     let mut i = 0;
     while i < 8 {
-        val = (val << 8) | buf_read_u8(c.slice.ptr, c.pos + i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        val = (val << 8) | (unsafe { buf_read_u8(c.slice.ptr, c.pos + i) });
         i += 1;
     }
     c.pos = c.pos + 8;
@@ -135,7 +149,8 @@ fn cursor_get_u64_le(c: &mut Cursor) -> OptionI64 {
     let mut val = 0;
     let mut i = 0;
     while i < 8 {
-        val = val | (buf_read_u8(c.slice.ptr, c.pos + i) << (i * 8));
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        val = val | ((unsafe { buf_read_u8(c.slice.ptr, c.pos + i) }) << (i * 8));
         i += 1;
     }
     c.pos = c.pos + 8;
@@ -173,7 +188,8 @@ fn cursor_take_line_crlf(c: &mut Cursor) -> CursorSliceResult {
     }
     let mut i = 0;
     while i < pos_opt.value {
-        let ch = buf_read_u8(rem.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(rem.ptr, i) };
         if ch == 13 || ch == 10 {
             return CursorSliceResult { found: false, slice: slice_empty() };
         }

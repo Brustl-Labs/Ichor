@@ -39,7 +39,8 @@ pub fn path_file_name(path: str) -> Option<str> {
         }
         i = i - 1;
     }
-    Option::Some(str_from_raw(str_ptr(path) + (start as u64), end - start))
+    // SAFETY: `start..end` is a valid subslice of `path` split on ASCII '/' (0x2F).
+    Option::Some(unsafe { str_from_raw(str_ptr(path) + (start as u64), end - start) })
 }
 
 pub fn path_extension(path: str) -> Option<str> {
@@ -53,7 +54,8 @@ pub fn path_extension(path: str) -> Option<str> {
             if ext_len == 0 {
                 return Option::None;
             }
-            return Option::Some(str_from_raw(str_ptr(fname) + (ext_start as u64), ext_len));
+            // SAFETY: `ext_start..len` is a valid subslice of `fname` split on ASCII '.' (0x2E).
+            return Option::Some(unsafe { str_from_raw(str_ptr(fname) + (ext_start as u64), ext_len) });
         }
         i = i - 1;
     }
@@ -73,9 +75,11 @@ pub fn path_parent(path: str) -> Option<str> {
     while i >= 0 {
         if str_byte_at(path, i) == 47 {
             if i == 0 {
-                return Option::Some(str_from_raw(str_ptr(path), 1));
+                // SAFETY: Byte 0 is ASCII '/' (0x2F), so `[0, 1)` is a valid UTF-8 subslice of `path`.
+                return Option::Some(unsafe { str_from_raw(str_ptr(path), 1) });
             }
-            return Option::Some(str_from_raw(str_ptr(path), i));
+            // SAFETY: `[0, i)` ends on an ASCII '/' boundary within `path`.
+            return Option::Some(unsafe { str_from_raw(str_ptr(path), i) });
         }
         i = i - 1;
     }

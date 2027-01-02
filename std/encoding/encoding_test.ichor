@@ -208,9 +208,12 @@ fn test_json_escapes_and_unicode() -> i64 {
     if json_unescape_string(&u_json_s, &mut u_out.buf).code != 0 { return 126; }
     let u_out_s = bytes_mut_as_slice(&u_out.buf);
     if u_out_s.len != 6 { return 127; }
-    if buf_read_u8(u_out_s.ptr, 0) != 195 || buf_read_u8(u_out_s.ptr, 1) != 169 { return 128; }
-    if buf_read_u8(u_out_s.ptr, 2) != 240 || buf_read_u8(u_out_s.ptr, 3) != 159 { return 129; }
-    if buf_read_u8(u_out_s.ptr, 4) != 152 || buf_read_u8(u_out_s.ptr, 5) != 128 { return 130; }
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(u_out_s.ptr, 0) }) != 195 || (unsafe { buf_read_u8(u_out_s.ptr, 1) }) != 169 { return 128; }
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(u_out_s.ptr, 2) }) != 240 || (unsafe { buf_read_u8(u_out_s.ptr, 3) }) != 159 { return 129; }
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    if (unsafe { buf_read_u8(u_out_s.ptr, 4) }) != 152 || (unsafe { buf_read_u8(u_out_s.ptr, 5) }) != 128 { return 130; }
 
     // Invalid escape "\q" must fail with json_err_escape() at offset 1
     let mut bad_esc = bytes_mut_with_capacity(8);

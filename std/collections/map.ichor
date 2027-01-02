@@ -78,7 +78,8 @@ fn map_hash_key<K>(cfg: &HasherConfig, key: &K) -> u64 {
     let sz = size_of::<K>();
     if sz == 8 && align_of::<K>() >= 8 {
         let addr = buf_ref_addr::<K>(key);
-        let raw = buf_read_u64(addr, 0) as i64;
+        // SAFETY: Reads an initialized `u64` element within validated container bounds.
+        let raw = (unsafe { buf_read_u64(addr, 0) }) as i64;
         return hash_key(cfg, raw);
     }
     if cfg.kind == 1 {
@@ -87,7 +88,8 @@ fn map_hash_key<K>(cfg: &HasherConfig, key: &K) -> u64 {
             let addr = buf_ref_addr::<K>(key);
             let mut i = 0;
             while i < sz {
-                let b = (buf_read_u8(addr, i) & 255) as u64;
+                // SAFETY: Reads an initialized byte within validated container bounds.
+                let b = ((unsafe { buf_read_u8(addr, i) }) & 255) as u64;
                 x = wrapping_mul_u64(x ^ b, 0x00000100000001b3 as u64);
                 i = i + 1;
             }
@@ -109,10 +111,13 @@ impl<K, V> MapIter<K, V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 let entry: MapEntry<K, V> = MapEntry {
-                    key: buf_ref::<K>(self.keys_ptr, idx),
-                    value: buf_ref::<V>(self.vals_ptr, idx),
+                    // SAFETY: Borrows an initialized typed element within validated container bounds.
+                    key: unsafe { buf_ref::<K>(self.keys_ptr, idx) },
+                    // SAFETY: Borrows an initialized typed element within validated container bounds.
+                    value: unsafe { buf_ref::<V>(self.vals_ptr, idx) },
                 };
                 return Option::Some(entry);
             }
@@ -128,7 +133,8 @@ impl<K, V> MapIter<K, V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 n = n + 1;
             }
         }
@@ -144,10 +150,13 @@ impl<K, V> MapIterMut<K, V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 let entry: MapEntryMut<K, V> = MapEntryMut {
-                    key: buf_ref::<K>(self.keys_ptr, idx),
-                    value: buf_ref_mut::<V>(self.vals_ptr, idx),
+                    // SAFETY: Borrows an initialized typed element within validated container bounds.
+                    key: unsafe { buf_ref::<K>(self.keys_ptr, idx) },
+                    // SAFETY: Exclusively borrows an initialized typed element within validated container bounds.
+                    value: unsafe { buf_ref_mut::<V>(self.vals_ptr, idx) },
                 };
                 return Option::Some(entry);
             }
@@ -163,7 +172,8 @@ impl<K, V> MapIterMut<K, V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 n = n + 1;
             }
         }
@@ -179,8 +189,10 @@ impl<K> MapKeysIter<K> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
-                return Option::Some(buf_ref::<K>(self.keys_ptr, idx));
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
+                // SAFETY: Borrows an initialized typed element within validated container bounds.
+                return Option::Some(unsafe { buf_ref::<K>(self.keys_ptr, idx) });
             }
         }
         return Option::None;
@@ -194,7 +206,8 @@ impl<K> MapKeysIter<K> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 n = n + 1;
             }
         }
@@ -210,8 +223,10 @@ impl<V> MapValuesIter<V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
-                return Option::Some(buf_ref::<V>(self.vals_ptr, idx));
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
+                // SAFETY: Borrows an initialized typed element within validated container bounds.
+                return Option::Some(unsafe { buf_ref::<V>(self.vals_ptr, idx) });
             }
         }
         return Option::None;
@@ -225,7 +240,8 @@ impl<V> MapValuesIter<V> {
         while self.index < self.cap {
             let idx = self.index;
             self.index = idx + 1;
-            if buf_read_u8(self.ctrl, idx) >= 128 {
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                 n = n + 1;
             }
         }
@@ -239,10 +255,13 @@ impl<K, V> MapIntoIter<K, V> {
             while self.index < self.cap {
                 let idx = self.index;
                 self.index = idx + 1;
-                if buf_read_u8(self.ctrl, idx) >= 128 {
+                // SAFETY: Reads an initialized byte within validated container bounds.
+                if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                     let entry: MapOwnedEntry<K, V> = MapOwnedEntry {
-                        key: buf_read::<K>(self.keys_ptr, idx),
-                        value: buf_read::<V>(self.vals_ptr, idx),
+                        // SAFETY: Reads an initialized typed element within validated container bounds.
+                        key: unsafe { buf_read::<K>(self.keys_ptr, idx) },
+                        // SAFETY: Reads an initialized typed element within validated container bounds.
+                        value: unsafe { buf_read::<V>(self.vals_ptr, idx) },
                     };
                     return Option::Some(entry);
                 }
@@ -252,17 +271,20 @@ impl<K, V> MapIntoIter<K, V> {
             let c = self.cap;
             if self.ctrl != (0 as u64) {
                 let cp = self.ctrl;
-                alloc_deallocate(&mut self.alloc, cp, layout_array_u8(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, cp, layout_array_u8(c)); }
                 self.ctrl = 0 as u64;
             }
             if self.keys_ptr != (0 as u64) {
                 let kp = self.keys_ptr;
-                alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c)); }
                 self.keys_ptr = 0 as u64;
             }
             if self.vals_ptr != (0 as u64) {
                 let vp = self.vals_ptr;
-                alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c)); }
                 self.vals_ptr = 0 as u64;
             }
             self.cap = 0;
@@ -276,7 +298,8 @@ impl<K, V> MapIntoIter<K, V> {
             while self.index < self.cap {
                 let idx = self.index;
                 self.index = idx + 1;
-                if buf_read_u8(self.ctrl, idx) >= 128 {
+                // SAFETY: Reads an initialized byte within validated container bounds.
+                if (unsafe { buf_read_u8(self.ctrl, idx) }) >= 128 {
                     n = n + 1;
                 }
             }
@@ -285,17 +308,20 @@ impl<K, V> MapIntoIter<K, V> {
             let c = self.cap;
             if self.ctrl != (0 as u64) {
                 let cp = self.ctrl;
-                alloc_deallocate(&mut self.alloc, cp, layout_array_u8(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, cp, layout_array_u8(c)); }
                 self.ctrl = 0 as u64;
             }
             if self.keys_ptr != (0 as u64) {
                 let kp = self.keys_ptr;
-                alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c)); }
                 self.keys_ptr = 0 as u64;
             }
             if self.vals_ptr != (0 as u64) {
                 let vp = self.vals_ptr;
-                alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c)); }
                 self.vals_ptr = 0 as u64;
             }
             self.cap = 0;
@@ -308,13 +334,16 @@ impl<K, V> MapIntoIter<K, V> {
         if self.cap > 0 {
             let mut a = self.alloc;
             if self.ctrl != (0 as u64) {
-                alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap)); }
             }
             if self.keys_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap)); }
             }
             if self.vals_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap)); }
             }
         }
     }
@@ -324,13 +353,16 @@ impl<K, V> MapIntoIter<K, V> {
         let mut a = self.alloc;
         if self.cap > 0 {
             if self.ctrl != (0 as u64) {
-                alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap)); }
             }
             if self.keys_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap)); }
             }
             if self.vals_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap)); }
             }
         }
         return a;
@@ -417,13 +449,16 @@ impl<K, V> Map<K, V> {
         }
         let r_keys = alloc_allocate(&mut self.alloc, layout_array::<K>(new_cap));
         if r_keys.err != 0 {
-            alloc_deallocate(&mut self.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut self.alloc, r_ctrl.ptr, layout_array_u8(new_cap)); }
             return false;
         }
         let r_vals = alloc_allocate(&mut self.alloc, layout_array::<V>(new_cap));
         if r_vals.err != 0 {
-            alloc_deallocate(&mut self.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
-            alloc_deallocate(&mut self.alloc, r_keys.ptr, layout_array::<K>(new_cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut self.alloc, r_ctrl.ptr, layout_array_u8(new_cap)); }
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut self.alloc, r_keys.ptr, layout_array::<K>(new_cap)); }
             return false;
         }
 
@@ -435,22 +470,29 @@ impl<K, V> Map<K, V> {
 
         let mut i = 0;
         while i < old_cap {
-            let c = buf_read_u8(old_ctrl, i);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(old_ctrl, i) };
             if c >= 128 {
-                let k = buf_read::<K>(old_keys, i);
-                let v = buf_read::<V>(old_vals, i);
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                let k = unsafe { buf_read::<K>(old_keys, i) };
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                let v = unsafe { buf_read::<V>(old_vals, i) };
                 let h = map_hash_key::<K>(&self.hasher, &k);
                 let tag = ctrl_tag(h);
                 let mut slot = (h & mask) as i64;
-                while buf_read_u8(r_ctrl.ptr, slot) != 0 {
+                // SAFETY: Reads an initialized byte within validated container bounds.
+                while (unsafe { buf_read_u8(r_ctrl.ptr, slot) }) != 0 {
                     slot = (slot + 1) & (new_cap - 1);
                 }
-                buf_write_u8(r_ctrl.ptr, slot, tag);
+                // SAFETY: Writes a byte within validated writable container bounds.
+                unsafe { buf_write_u8(r_ctrl.ptr, slot, tag); }
                 if size_of::<K>() > 0 {
-                    buf_write::<K>(r_keys.ptr, slot, k);
+                    // SAFETY: Writes a typed element within validated writable container bounds.
+                    unsafe { buf_write::<K>(r_keys.ptr, slot, k); }
                 }
                 if size_of::<V>() > 0 {
-                    buf_write::<V>(r_vals.ptr, slot, v);
+                    // SAFETY: Writes a typed element within validated writable container bounds.
+                    unsafe { buf_write::<V>(r_vals.ptr, slot, v); }
                 }
             }
             i = i + 1;
@@ -458,13 +500,16 @@ impl<K, V> Map<K, V> {
 
         if old_cap > 0 {
             if old_ctrl != (0 as u64) {
-                alloc_deallocate(&mut self.alloc, old_ctrl, layout_array_u8(old_cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, old_ctrl, layout_array_u8(old_cap)); }
             }
             if old_keys != (0 as u64) {
-                alloc_deallocate(&mut self.alloc, old_keys, layout_array::<K>(old_cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, old_keys, layout_array::<K>(old_cap)); }
             }
             if old_vals != (0 as u64) {
-                alloc_deallocate(&mut self.alloc, old_vals, layout_array::<V>(old_cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, old_vals, layout_array::<V>(old_cap)); }
             }
         }
 
@@ -543,19 +588,23 @@ impl<K, V> Map<K, V> {
         let mut first_tombstone = -1;
 
         while true {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 let mut target = slot;
                 if first_tombstone >= 0 {
                     target = first_tombstone;
                     self.tombstones = self.tombstones - 1;
                 }
-                buf_write_u8(self.ctrl, target, tag);
+                // SAFETY: Writes a byte within validated writable container bounds.
+                unsafe { buf_write_u8(self.ctrl, target, tag); }
                 if size_of::<K>() > 0 {
-                    buf_write::<K>(self.keys_ptr, target, key);
+                    // SAFETY: Writes a typed element within validated writable container bounds.
+                    unsafe { buf_write::<K>(self.keys_ptr, target, key); }
                 }
                 if size_of::<V>() > 0 {
-                    buf_write::<V>(self.vals_ptr, target, value);
+                    // SAFETY: Writes a typed element within validated writable container bounds.
+                    unsafe { buf_write::<V>(self.vals_ptr, target, value); }
                 }
                 self.len = self.len + 1;
                 return false;
@@ -565,9 +614,11 @@ impl<K, V> Map<K, V> {
                     first_tombstone = slot;
                 }
             } else if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
                     if size_of::<V>() > 0 {
-                        buf_write::<V>(self.vals_ptr, slot, value);
+                        // SAFETY: Writes a typed element within validated writable container bounds.
+                        unsafe { buf_write::<V>(self.vals_ptr, slot, value); }
                     }
                     return true;
                 }
@@ -589,14 +640,18 @@ impl<K, V> Map<K, V> {
         let mut probes = 0;
 
         while probes < self.cap {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 return Option::None;
             }
             if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
-                    let removed = buf_read::<V>(self.vals_ptr, slot);
-                    buf_write_u8(self.ctrl, slot, 1);
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
+                    // SAFETY: Reads an initialized typed element within validated container bounds.
+                    let removed = unsafe { buf_read::<V>(self.vals_ptr, slot) };
+                    // SAFETY: Writes a byte within validated writable container bounds.
+                    unsafe { buf_write_u8(self.ctrl, slot, 1); }
                     self.len = self.len - 1;
                     self.tombstones = self.tombstones + 1;
                     return Option::Some(removed);
@@ -620,13 +675,16 @@ impl<K, V> Map<K, V> {
         let mut probes = 0;
 
         while probes < self.cap {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 return Option::None;
             }
             if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
-                    return Option::Some(buf_ref::<V>(self.vals_ptr, slot));
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
+                    // SAFETY: Borrows an initialized typed element within validated container bounds.
+                    return Option::Some(unsafe { buf_ref::<V>(self.vals_ptr, slot) });
                 }
             }
             slot = (slot + 1) & mask;
@@ -647,13 +705,16 @@ impl<K, V> Map<K, V> {
         let mut probes = 0;
 
         while probes < self.cap {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 return Option::None;
             }
             if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
-                    return Option::Some(buf_ref_mut::<V>(self.vals_ptr, slot));
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
+                    // SAFETY: Exclusively borrows an initialized typed element within validated container bounds.
+                    return Option::Some(unsafe { buf_ref_mut::<V>(self.vals_ptr, slot) });
                 }
             }
             slot = (slot + 1) & mask;
@@ -674,13 +735,16 @@ impl<K, V> Map<K, V> {
         let mut probes = 0;
 
         while probes < self.cap {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 return Option::None;
             }
             if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
-                    return Option::Some(buf_read::<V>(self.vals_ptr, slot));
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
+                    // SAFETY: Reads an initialized typed element within validated container bounds.
+                    return Option::Some(unsafe { buf_read::<V>(self.vals_ptr, slot) });
                 }
             }
             slot = (slot + 1) & mask;
@@ -701,12 +765,14 @@ impl<K, V> Map<K, V> {
         let mut probes = 0;
 
         while probes < self.cap {
-            let c = buf_read_u8(self.ctrl, slot);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            let c = unsafe { buf_read_u8(self.ctrl, slot) };
             if c == 0 {
                 return false;
             }
             if c == tag {
-                if buf_read::<K>(self.keys_ptr, slot) == key {
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                if (unsafe { buf_read::<K>(self.keys_ptr, slot) }) == key {
                     return true;
                 }
             }
@@ -719,7 +785,8 @@ impl<K, V> Map<K, V> {
     /// Removes all entries while retaining allocated capacity.
     pub fn clear(self: &mut Map<K, V>) {
         if self.cap > 0 && self.ctrl != (0 as u64) {
-            buf_zero_bytes(self.ctrl, self.cap);
+            // SAFETY: Zero-initializes a validated writable container buffer range.
+            unsafe { buf_zero_bytes(self.ctrl, self.cap); }
         }
         self.len = 0;
         self.tombstones = 0;
@@ -784,13 +851,16 @@ impl<K, V> Map<K, V> {
         if self.cap > 0 {
             let mut a = self.alloc;
             if self.ctrl != (0 as u64) {
-                alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap)); }
             }
             if self.keys_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap)); }
             }
             if self.vals_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap)); }
             }
         }
     }
@@ -800,13 +870,16 @@ impl<K, V> Map<K, V> {
         let mut a = self.alloc;
         if self.cap > 0 {
             if self.ctrl != (0 as u64) {
-                alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.ctrl, layout_array_u8(self.cap)); }
             }
             if self.keys_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap)); }
             }
             if self.vals_ptr != (0 as u64) {
-                alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap)); }
             }
         }
         return a;
