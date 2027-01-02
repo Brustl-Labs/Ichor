@@ -54,6 +54,19 @@ extern "C" {
     fn ichor_rt_dir_open(path_ptr: u64, path_len: i64) -> u64;
     fn ichor_rt_dir_next(dir_handle: u64, name_buf: u64, name_cap: i64, type_out: u64) -> i64;
     fn ichor_rt_dir_close(dir_handle: u64);
+    fn ichor_rt_openat(dirfd: i64, path_ptr: u64, path_len: i64, is_dir: i64) -> i64;
+    fn ichor_rt_dir_read_batch(
+        dirfd: i64,
+        raw_buf: u64,
+        raw_cap: i64,
+        offs_out: u64,
+        lens_out: u64,
+        kinds_out: u64,
+        max_entries: i64,
+        hidden: i64,
+        flags_out: u64,
+    ) -> i64;
+    fn ichor_rt_thread_yield();
     fn ichor_rt_is_dir(path_ptr: u64, path_len: i64) -> i64;
     fn ichor_rt_is_symlink(path_ptr: u64, path_len: i64) -> i64;
     fn ichor_rt_isatty(fd: i64) -> i64;

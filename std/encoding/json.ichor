@@ -110,21 +110,42 @@ fn slice_parse_i64(s: &Slice) -> OptionI64 {
 }
 
 fn buf_put_ascii2(b: &mut BytesMut, c0: i64, c1: i64) -> i64 {
-    if bytes_mut_put_u8(&mut *b, c0) != 0 { return -1; }
-    return bytes_mut_put_u8(&mut *b, c1);
+    if b.cap - b.len < 2 {
+        let err = bytes_mut_try_reserve(&mut *b, 2);
+        if err != 0 { return -1; }
+    }
+    let off = b.len;
+    buf_write_u8(b.ptr, off, c0 & 255);
+    buf_write_u8(b.ptr, off + 1, c1 & 255);
+    b.len = off + 2;
+    return 0;
 }
 
 fn buf_put_ascii3(b: &mut BytesMut, c0: i64, c1: i64, c2: i64) -> i64 {
-    if bytes_mut_put_u8(&mut *b, c0) != 0 { return -1; }
-    if bytes_mut_put_u8(&mut *b, c1) != 0 { return -1; }
-    return bytes_mut_put_u8(&mut *b, c2);
+    if b.cap - b.len < 3 {
+        let err = bytes_mut_try_reserve(&mut *b, 3);
+        if err != 0 { return -1; }
+    }
+    let off = b.len;
+    buf_write_u8(b.ptr, off, c0 & 255);
+    buf_write_u8(b.ptr, off + 1, c1 & 255);
+    buf_write_u8(b.ptr, off + 2, c2 & 255);
+    b.len = off + 3;
+    return 0;
 }
 
 fn buf_put_ascii4(b: &mut BytesMut, c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
-    if bytes_mut_put_u8(&mut *b, c0) != 0 { return -1; }
-    if bytes_mut_put_u8(&mut *b, c1) != 0 { return -1; }
-    if bytes_mut_put_u8(&mut *b, c2) != 0 { return -1; }
-    return bytes_mut_put_u8(&mut *b, c3);
+    if b.cap - b.len < 4 {
+        let err = bytes_mut_try_reserve(&mut *b, 4);
+        if err != 0 { return -1; }
+    }
+    let off = b.len;
+    buf_write_u8(b.ptr, off, c0 & 255);
+    buf_write_u8(b.ptr, off + 1, c1 & 255);
+    buf_write_u8(b.ptr, off + 2, c2 & 255);
+    buf_write_u8(b.ptr, off + 3, c3 & 255);
+    b.len = off + 4;
+    return 0;
 }
 
 fn buf_put_crlf(b: &mut BytesMut) -> i64 {
@@ -152,13 +173,20 @@ fn buf_put_u64_dec(b: &mut BytesMut, val: u64) -> i64 {
         mag = mag / ten;
         count += 1;
     }
-    let mut i = count - 1;
-    while i >= 0 {
-        if bytes_mut_put_u8(&mut *b, digits[i]) != 0 {
+    if b.cap - b.len < count {
+        let err = bytes_mut_try_reserve(&mut *b, count);
+        if err != 0 {
             return -1;
         }
+    }
+    let mut out_off = b.len;
+    let mut i = count - 1;
+    while i >= 0 {
+        buf_write_u8(b.ptr, out_off, digits[i]);
+        out_off += 1;
         i -= 1;
     }
+    b.len = out_off;
     return 0;
 }
 
@@ -359,14 +387,25 @@ fn json_put_comma(w: &mut JsonWriter) -> i64 {
 }
 
 // RFC 8259 string writer: escapes '"', '\', and all control chars 0x00..0x1F,
-// while bulk-copying unescaped runs with bytes_mut_put_slice.
+// with a single-reserve direct-copy fast path for unescaped strings.
 fn json_put_string_slice(w: &mut JsonWriter, s: &Slice) -> i64 {
-    if bytes_mut_put_u8(&mut w.buf, 34) != 0 { return -1; } // '"'
-    if s.len > 0 && s.ptr != (0 as u64) {
+    let slen = if s.len > 0 && s.ptr != (0 as u64) { s.len } else { 0 };
+    if w.buf.cap - w.buf.len < slen + 2 {
+        let err = bytes_mut_try_reserve(&mut w.buf, slen + 2);
+        if err != 0 { return -1; }
+    }
+    let start_off = w.buf.len;
+    buf_write_u8(w.buf.ptr, start_off, 34); // '"'
+    w.buf.len = start_off + 1;
+    if slen > 0 {
         let mut run_start = 0;
         let mut i = 0;
-        while i < s.len {
+        while i < slen {
             let ch = buf_read_u8(s.ptr, i);
+            if ch > 34 && ch != 92 {
+                i += 1;
+                continue;
+            }
             if ch == 34 || ch == 92 || ch < 32 {
                 if i > run_start {
                     let chunk = slice_subslice(s, run_start, i);
@@ -394,8 +433,16 @@ fn json_put_string_slice(w: &mut JsonWriter, s: &Slice) -> i64 {
             }
             i += 1;
         }
-        if run_start < s.len {
-            let tail = slice_subslice(s, run_start, s.len);
+        if run_start == 0 {
+            // Fast path: zero escapes in string; `slen + 2` was already reserved above.
+            buf_copy_bytes(w.buf.ptr + (w.buf.len as u64), s.ptr, slen);
+            w.buf.len = w.buf.len + slen;
+            buf_write_u8(w.buf.ptr, w.buf.len, 34); // '"'
+            w.buf.len = w.buf.len + 1;
+            return 0;
+        }
+        if run_start < slen {
+            let tail = slice_subslice(s, run_start, slen);
             if bytes_mut_put_slice(&mut w.buf, &tail) != 0 { return -1; }
         }
     }
@@ -419,8 +466,18 @@ fn json_put_bool(w: &mut JsonWriter, val: bool) -> i64 {
     if val {
         return buf_put_ascii4(&mut w.buf, 116, 114, 117, 101); // true
     }
-    if buf_put_ascii4(&mut w.buf, 102, 97, 108, 115) != 0 { return -1; }
-    return bytes_mut_put_u8(&mut w.buf, 101); // false
+    if w.buf.cap - w.buf.len < 5 {
+        let err = bytes_mut_try_reserve(&mut w.buf, 5);
+        if err != 0 { return -1; }
+    }
+    let off = w.buf.len;
+    buf_write_u8(w.buf.ptr, off, 102); // 'f'
+    buf_write_u8(w.buf.ptr, off + 1, 97); // 'a'
+    buf_write_u8(w.buf.ptr, off + 2, 108); // 'l'
+    buf_write_u8(w.buf.ptr, off + 3, 115); // 's'
+    buf_write_u8(w.buf.ptr, off + 4, 101); // 'e'
+    w.buf.len = off + 5;
+    return 0;
 }
 
 fn json_put_null(w: &mut JsonWriter) -> i64 {
@@ -527,7 +584,10 @@ fn json_skip_ws(doc: &Slice, pos: i64) -> i64 {
     let mut i = pos;
     while i < doc.len {
         let ch = buf_read_u8(doc.ptr, i);
-        if json_is_ws(ch) {
+        if ch > 32 {
+            break;
+        }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
             i += 1;
         } else {
             break;
@@ -592,6 +652,10 @@ fn json_scan_string_end_checked(doc: &Slice, open_quote: i64) -> JsonScanResult 
     let mut i = open_quote + 1;
     while i < doc.len {
         let ch = buf_read_u8(doc.ptr, i);
+        if ch > 34 && ch != 92 {
+            i += 1;
+            continue;
+        }
         if ch == 34 {
             return JsonScanResult { end: i + 1, err: 0, err_pos: 0 };
         }

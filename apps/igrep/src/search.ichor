@@ -35,16 +35,20 @@ pub struct WorkerScratch {
     pub stats: SearchStats,
 }
 
-pub fn worker_scratch_new() -> WorkerScratch {
+pub fn worker_scratch_new_for(files_only: bool) -> WorkerScratch {
     WorkerScratch {
-        file_buf: buf_with_cap(262_144),
-        out_buf: buf_with_cap(131_072),
+        file_buf: if files_only { buf_new() } else { buf_with_cap(65_536) },
+        out_buf: if files_only { buf_with_cap(16_384) } else { buf_with_cap(32_768) },
         re_sc: re_scratch_new(),
         ctx_starts: i64vec_new(),
         ctx_ends: i64vec_new(),
         ctx_lnums: i64vec_new(),
         stats: stats_new(),
     }
+}
+
+pub fn worker_scratch_new() -> WorkerScratch {
+    worker_scratch_new_for(false)
 }
 
 pub fn worker_scratch_free(ws: WorkerScratch) {
@@ -388,6 +392,7 @@ fn search_buffer_fast(
     max_count: i64,
     word_re: bool,
     line_re: bool,
+    need_lazy_bin_check: bool,
 ) -> i64 {
     let needle_ptr = if re.case_insensitive { re.prefilter_ci.ptr } else { re.prefilter.ptr };
     let needle_len = re.prefilter.len;
@@ -403,6 +408,7 @@ fn search_buffer_fast(
     let mut match_lines = 0;
     let mut line_num = 1;
     let mut counted_to = 0;
+    let mut bin_checked = !need_lazy_bin_check;
 
     while pos < len {
         let rel_hit = find_literal_in_buf(
@@ -418,6 +424,12 @@ fn search_buffer_fast(
         let hit = pos + rel_hit;
 
         if pure_simple && !need_line_text {
+            if !bin_checked {
+                if is_binary_buffer(data, len) {
+                    return 0;
+                }
+                bin_checked = true;
+            }
             // Fast path for `-q`, `-l`, `--files-without-match`, `-c` on pure literals:
             // no `memrchr` needed, and for `-q`/`-l`/`--files-without-match` not even `memchr`!
             if quiet || files_without {
@@ -466,6 +478,12 @@ fn search_buffer_fast(
                 pos = hit + 1;
                 continue;
             }
+            if !bin_checked {
+                if is_binary_buffer(data, len) {
+                    return 0;
+                }
+                bin_checked = true;
+            }
             match_lines += 1;
             if quiet || files_without {
                 return 1;
@@ -495,10 +513,26 @@ fn search_buffer_fast(
                         line_num += unsafe { ichor_rt_count_byte(data + (counted_to as u64), line_start - counted_to, 10) };
                         counted_to = line_start;
                     }
+                    emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                    buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                    buf_push_byte(&mut ws.out_buf, 10);
+                } else if show_fn {
+                    buf_reserve(&mut ws.out_buf, plen + line_len + 2);
+                    let dst = ws.out_buf.ptr + (ws.out_buf.len as u64);
+                    // SAFETY: Reserved `plen + line_len + 2` bytes at `dst`.
+                    unsafe {
+                        ichor_rt_memcpy(dst, path, plen);
+                        *((dst + (plen as u64)) as *mut u8) = 58 as u8;
+                        if line_len > 0 {
+                            ichor_rt_memcpy(dst + ((plen + 1) as u64), line_ptr, line_len);
+                        }
+                        *((dst + ((plen + 1 + line_len) as u64)) as *mut u8) = 10 as u8;
+                    }
+                    ws.out_buf.len += plen + line_len + 2;
+                } else {
+                    buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                    buf_push_byte(&mut ws.out_buf, 10);
                 }
-                emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
-                buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
-                buf_push_byte(&mut ws.out_buf, 10);
             }
             if max_count >= 0 && match_lines >= max_count {
                 break;
@@ -541,6 +575,12 @@ fn search_buffer_fast(
         }
 
         if is_hit {
+            if !bin_checked {
+                if is_binary_buffer(data, len) {
+                    return 0;
+                }
+                bin_checked = true;
+            }
             match_lines += 1;
             if quiet {
                 return 1;
@@ -560,10 +600,26 @@ fn search_buffer_fast(
                         line_num += unsafe { ichor_rt_count_byte(data + (counted_to as u64), line_start - counted_to, 10) };
                         counted_to = line_start;
                     }
+                    emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                    buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                    buf_push_byte(&mut ws.out_buf, 10);
+                } else if show_fn {
+                    buf_reserve(&mut ws.out_buf, plen + line_len + 2);
+                    let dst = ws.out_buf.ptr + (ws.out_buf.len as u64);
+                    // SAFETY: Reserved `plen + line_len + 2` bytes at `dst`.
+                    unsafe {
+                        ichor_rt_memcpy(dst, path, plen);
+                        *((dst + (plen as u64)) as *mut u8) = 58 as u8;
+                        if line_len > 0 {
+                            ichor_rt_memcpy(dst + ((plen + 1) as u64), line_ptr, line_len);
+                        }
+                        *((dst + ((plen + 1 + line_len) as u64)) as *mut u8) = 10 as u8;
+                    }
+                    ws.out_buf.len += plen + line_len + 2;
+                } else {
+                    buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                    buf_push_byte(&mut ws.out_buf, 10);
                 }
-                emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
-                buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
-                buf_push_byte(&mut ws.out_buf, 10);
             }
             if max_count >= 0 && match_lines >= max_count {
                 break;
@@ -901,17 +957,18 @@ pub fn search_buffer(
 ) -> i64 {
     ws.stats.searches += 1;
     ws.stats.bytes_searched += len;
-    if !cfg.search_binary {
-        if is_binary_buffer(data, len) {
-            return 0;
-        }
-    }
     let can_fast = re.prefilter.len > 0
         && !cfg.invert_match
         && !cfg.only_matching
         && !cfg.json_mode
         && cfg.after_context == 0
         && cfg.before_context == 0;
+    let lazy_bin = can_fast && !cfg.search_binary && !cfg.files_without_match;
+    if !cfg.search_binary && !lazy_bin {
+        if is_binary_buffer(data, len) {
+            return 0;
+        }
+    }
 
     let hits = if can_fast {
         search_buffer_fast(
@@ -930,6 +987,7 @@ pub fn search_buffer(
             cfg.max_count,
             cfg.word_regexp,
             cfg.line_regexp,
+            lazy_bin,
         )
     } else {
         search_buffer_general(data, len, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
@@ -940,8 +998,11 @@ pub fn search_buffer(
     hits
 }
 
-/// Reads a file into `ws.file_buf` (reusing allocation!) and searches it.
-pub fn search_file(
+/// Reads a file opened via `openat(dirfd, name)` into `ws.file_buf` and searches it.
+pub fn search_file_at(
+    dirfd: i64,
+    name_ptr: u64,
+    name_len: i64,
     path: u64,
     plen: i64,
     re: &Regex,
@@ -950,16 +1011,14 @@ pub fn search_file(
     show_fn: bool,
     show_ln: bool,
 ) -> i64 {
-    // SAFETY: `ichor_rt_open` validates `path` and opens read-only.
-    let fd = unsafe { ichor_rt_open(path, plen, 0, 0) };
+    // SAFETY: `ichor_rt_openat` validates `name_ptr` and opens read-only relative to `dirfd`.
+    let fd = unsafe { ichor_rt_openat(dirfd, name_ptr, name_len, 0) };
     if fd < 0 {
         return 0;
     }
-    // Fast path: read directly into pre-allocated `ws.file_buf` (256 KiB) without an upfront `fstat`
-    // syscall. For files smaller than `cap` (99%+ of source files), a single `read()` finishes the file.
     buf_clear(&mut ws.file_buf);
-    if ws.file_buf.cap < 262_144 {
-        buf_reserve(&mut ws.file_buf, 262_144);
+    if ws.file_buf.cap < 65_536 {
+        buf_reserve(&mut ws.file_buf, 65_536);
     }
     let init_cap = ws.file_buf.cap;
     // SAFETY: `ws.file_buf.ptr` has at least `init_cap` writable bytes.
@@ -976,7 +1035,6 @@ pub fn search_file(
     }
     let mut got = first_n;
     if first_n == init_cap {
-        // Larger file: query exact size to resize once, then drain remaining bytes.
         // SAFETY: `fd` is a valid open file descriptor.
         let sz = unsafe { ichor_rt_file_size(fd) };
         if sz > got {
@@ -1001,6 +1059,19 @@ pub fn search_file(
     unsafe { ichor_rt_close(fd); }
     ws.file_buf.len = got;
     search_buffer(ws.file_buf.ptr, got, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
+}
+
+/// Reads a file into `ws.file_buf` (reusing allocation!) and searches it.
+pub fn search_file(
+    path: u64,
+    plen: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    cfg: &Config,
+    show_fn: bool,
+    show_ln: bool,
+) -> i64 {
+    search_file_at(-1, path, plen, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
 }
 
 /// Reads all bytes from an open file descriptor (e.g. stdin fd=0) into `ws.file_buf` and searches it.

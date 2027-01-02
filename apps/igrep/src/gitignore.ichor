@@ -52,6 +52,95 @@ pub fn ignore_restore(r: &mut IgnoreRules, cp: i64, data_cp: i64) {
     r.data.len = data_cp;
 }
 
+pub fn ignore_clone_from(dst: &mut IgnoreRules, src: &IgnoreRules) {
+    buf_clear(&mut dst.data);
+    if src.data.len > 0 {
+        buf_push_raw(&mut dst.data, src.data.ptr, src.data.len);
+    }
+    let n = src.pat_offs.len;
+    i64vec_clear(&mut dst.base_offs);
+    i64vec_clear(&mut dst.base_lens);
+    i64vec_clear(&mut dst.pat_offs);
+    i64vec_clear(&mut dst.pat_lens);
+    i64vec_clear(&mut dst.flags);
+    if n > 0 {
+        i64vec_reserve(&mut dst.base_offs, n);
+        i64vec_reserve(&mut dst.base_lens, n);
+        i64vec_reserve(&mut dst.pat_offs, n);
+        i64vec_reserve(&mut dst.pat_lens, n);
+        i64vec_reserve(&mut dst.flags, n);
+        let bytes = n * 8;
+        // SAFETY: All destination vectors have reserved at least `n` i64 slots and source vectors have `n` elements.
+        unsafe {
+            ichor_rt_memcpy(dst.base_offs.ptr, src.base_offs.ptr, bytes);
+            ichor_rt_memcpy(dst.base_lens.ptr, src.base_lens.ptr, bytes);
+            ichor_rt_memcpy(dst.pat_offs.ptr, src.pat_offs.ptr, bytes);
+            ichor_rt_memcpy(dst.pat_lens.ptr, src.pat_lens.ptr, bytes);
+            ichor_rt_memcpy(dst.flags.ptr, src.flags.ptr, bytes);
+        }
+        dst.base_offs.len = n;
+        dst.base_lens.len = n;
+        dst.pat_offs.len = n;
+        dst.pat_lens.len = n;
+        dst.flags.len = n;
+    }
+}
+
+pub fn ignore_load_file_at(
+    r: &mut IgnoreRules,
+    dirfd: i64,
+    name_ptr: u64,
+    name_len: i64,
+    base_ptr: u64,
+    base_len: i64
+) {
+    // SAFETY: `ichor_rt_openat` validates `name_ptr` and opens read-only relative to `dirfd`.
+    let fd = unsafe { ichor_rt_openat(dirfd, name_ptr, name_len, 0) };
+    if fd < 0 {
+        return;
+    }
+    buf_clear(&mut r.scratch);
+    if r.scratch.cap < 4096 {
+        buf_reserve(&mut r.scratch, 4096);
+    }
+    // SAFETY: `r.scratch.ptr` has at least `r.scratch.cap` writable bytes.
+    let first_n = unsafe { ichor_rt_read(fd, r.scratch.ptr, r.scratch.cap) };
+    if first_n <= 0 {
+        // SAFETY: Closing open descriptor `fd`.
+        unsafe { ichor_rt_close(fd); }
+        return;
+    }
+    let mut got = first_n;
+    if first_n == r.scratch.cap {
+        while got < 4_194_304 {
+            r.scratch.len = got;
+            buf_reserve(&mut r.scratch, 4096);
+            let avail = r.scratch.cap - got;
+            // SAFETY: `r.scratch.ptr + got` has `avail` writable bytes.
+            let n = unsafe { ichor_rt_read(fd, r.scratch.ptr + (got as u64), avail) };
+            if n <= 0 {
+                break;
+            }
+            got += n;
+        }
+    }
+    // SAFETY: Closing open descriptor `fd`.
+    unsafe { ichor_rt_close(fd); }
+    let base_off = r.data.len;
+    if base_len > 0 {
+        buf_push_raw(&mut r.data, base_ptr, base_len);
+    }
+    let raw_ptr = r.scratch.ptr;
+    let mut pos = 0;
+    while pos < got {
+        // SAFETY: `raw_ptr + pos` has `got - pos` readable bytes.
+        let nl = unsafe { ichor_rt_memchr(raw_ptr + (pos as u64), got - pos, 10) };
+        let line_end = if nl < 0 { got } else { pos + nl };
+        ignore_add_line(&mut *r, raw_ptr + (pos as u64), line_end - pos, base_off, base_len);
+        pos = line_end + 1;
+    }
+}
+
 fn ignore_add_line(r: &mut IgnoreRules, line: u64, raw_len: i64, base_off: i64, base_len: i64) {
     let mut len = raw_len;
     // Strip trailing \r
@@ -264,26 +353,40 @@ pub fn ignore_is_ignored(
         let mut hit = false;
         if anchored {
             if is_lit {
-                if sub_len == pat_len {
-                    // SAFETY: Both slices have `pat_len` readable bytes.
-                    let cmp = unsafe { ichor_rt_memcmp(pat_ptr, sub_ptr, pat_len) };
-                    hit = cmp == 0;
+                if sub_len == pat_len && pat_len > 0 && read_byte_raw(pat_ptr, 0) == read_byte_raw(sub_ptr, 0) {
+                    if pat_len == 1 {
+                        hit = true;
+                    } else {
+                        // SAFETY: Both slices have `pat_len` readable bytes.
+                        let cmp = unsafe { ichor_rt_memcmp(pat_ptr, sub_ptr, pat_len) };
+                        hit = cmp == 0;
+                    }
                 }
             } else {
                 hit = glob_match(pat_ptr, pat_len, sub_ptr, sub_len, false);
             }
         } else if is_lit {
-            if name_len == pat_len {
-                // SAFETY: Both slices have `pat_len` readable bytes.
-                let cmp = unsafe { ichor_rt_memcmp(pat_ptr, name_ptr, pat_len) };
-                hit = cmp == 0;
+            if name_len == pat_len && pat_len > 0 && read_byte_raw(pat_ptr, 0) == read_byte_raw(name_ptr, 0) {
+                if pat_len == 1 {
+                    hit = true;
+                } else {
+                    // SAFETY: Both slices have `pat_len` readable bytes.
+                    let cmp = unsafe { ichor_rt_memcmp(pat_ptr, name_ptr, pat_len) };
+                    hit = cmp == 0;
+                }
             }
         } else if is_suffix {
             let slen = pat_len - 1;
-            if name_len >= slen {
-                // SAFETY: Both slices have `slen` readable bytes.
-                let cmp = unsafe { ichor_rt_memcmp(pat_ptr + (1 as u64), name_ptr + ((name_len - slen) as u64), slen) };
-                hit = cmp == 0;
+            if name_len >= slen && slen > 0
+                && read_byte_raw(pat_ptr, pat_len - 1) == read_byte_raw(name_ptr, name_len - 1)
+            {
+                if slen == 1 {
+                    hit = true;
+                } else {
+                    // SAFETY: Both slices have `slen` readable bytes.
+                    let cmp = unsafe { ichor_rt_memcmp(pat_ptr + (1 as u64), name_ptr + ((name_len - slen) as u64), slen) };
+                    hit = cmp == 0;
+                }
             }
         } else {
             hit = glob_match(pat_ptr, pat_len, name_ptr, name_len, false);

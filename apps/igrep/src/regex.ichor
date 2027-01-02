@@ -199,8 +199,8 @@ fn re_class_has(r: &Regex, cls_id: i64, c: i64) -> bool {
     if c < 0 || c >= 256 {
         return false;
     }
-    let word = cls_id * 8 + (c / 32);
-    let bit = 1 << (c % 32);
+    let word = (cls_id << 3) + (c >> 5);
+    let bit = 1 << (c & 31);
     (i64vec_get(&r.class_bits, word) & bit) != 0
 }
 
@@ -1172,6 +1172,43 @@ pub fn re_match_anchored_suffix(
                 if p >= line_end {
                     return false;
                 }
+                if op == 4 {
+                    // Specialized hoisted-bitmap loop for `[...]+` (e.g. `[a-z_]+`, `\w+`, `\d+`)
+                    let cls_id = i64vec_get(&r.ops, pc * 3 + 1);
+                    let neg = i64vec_get(&r.ops, pc * 3 + 2);
+                    let cls_base = r.class_bits.ptr + ((cls_id << 6) as u64);
+                    let c0 = read_byte_raw(buf, p);
+                    // SAFETY: `c0` is a byte in 0..255 so `(c0 >> 5) * 8` is within the 8-word class bitmap.
+                    let w0 = unsafe { *((cls_base + (((c0 >> 5) << 3) as u64)) as *const i64) };
+                    let in0 = (w0 & (1 << (c0 & 31))) != 0;
+                    if (neg != 0 && in0) || (neg == 0 && !in0) {
+                        return false;
+                    }
+                    p += 1;
+                    if neg == 0 {
+                        while p < line_end {
+                            let c = read_byte_raw(buf, p);
+                            // SAFETY: `c` is in 0..255 within the 8-word class bitmap at `cls_base`.
+                            let w = unsafe { *((cls_base + (((c >> 5) << 3) as u64)) as *const i64) };
+                            if (w & (1 << (c & 31))) == 0 {
+                                break;
+                            }
+                            p += 1;
+                        }
+                    } else {
+                        while p < line_end {
+                            let c = read_byte_raw(buf, p);
+                            // SAFETY: `c` is in 0..255 within the 8-word class bitmap at `cls_base`.
+                            let w = unsafe { *((cls_base + (((c >> 5) << 3) as u64)) as *const i64) };
+                            if (w & (1 << (c & 31))) != 0 {
+                                break;
+                            }
+                            p += 1;
+                        }
+                    }
+                    pc += 2;
+                    continue;
+                }
                 if !inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
                     return false;
                 }
@@ -1185,7 +1222,11 @@ pub fn re_match_anchored_suffix(
             if p >= line_end {
                 return false;
             }
-            if !inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
+            if op == 1 {
+                if read_byte_raw(buf, p) != i64vec_get(&r.ops, pc * 3 + 1) {
+                    return false;
+                }
+            } else if !inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
                 return false;
             }
             p += 1;
