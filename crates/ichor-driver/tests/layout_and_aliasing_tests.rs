@@ -229,13 +229,13 @@ fn conformance_llvm_ir_aliasing_attributes() {
     );
     // Exclusive &mut Vec4 => noalias noundef nonnull align 8 dereferenceable(32)
     assert!(
-        llvm_ir.contains("define void @ichor_fn_saxpy_vec4(ptr noalias noundef nonnull align 8 dereferenceable(32) %_p0, ptr noundef nonnull readonly align 8 dereferenceable(32) %_p1, double noundef %_p2)"),
+        llvm_ir.contains("define internal void @ichor_fn_saxpy_vec4(ptr noalias noundef nonnull align 8 dereferenceable(32) %_p0, ptr noundef nonnull readonly align 8 dereferenceable(32) %_p1, double noundef %_p2)"),
         "saxpy_vec4 missing expected LLVM aliasing attributes:\n{}",
         llvm_ir
     );
     // Aggregate sret + owned Box<Vec4> => both have noalias noundef nonnull align 8 dereferenceable(32)
     assert!(
-        llvm_ir.contains("define void @ichor_fn_consume_box(ptr noalias noundef nonnull align 8 dereferenceable(32) %_sret, ptr noalias noundef nonnull align 8 dereferenceable(32) %_p0)"),
+        llvm_ir.contains("define internal void @ichor_fn_consume_box(ptr noalias noundef nonnull align 8 dereferenceable(32) %_sret, ptr noalias noundef nonnull align 8 dereferenceable(32) %_p0)"),
         "consume_box missing expected LLVM aliasing attributes:\n{}",
         llvm_ir
     );

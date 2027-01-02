@@ -11,9 +11,10 @@ use ichor_mir::MirFunction;
 pub const DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU: usize = 16;
 
 /// Minimum compilation weight per CGU required to justify spawning an additional automatic CGU.
-/// Prevents small workloads from paying redundant external compiler startup overhead while
-/// still parallelizing medium and large multi-module builds.
-pub const DEFAULT_MIN_WEIGHT_PER_CGU: usize = 1_200;
+/// Prevents small and medium workloads (such as `synthetic_10m_200f`) from paying redundant
+/// external compiler startup overhead and losing single-CGU internal linkage, while still
+/// parallelizing large multi-module builds across available CPU cores.
+pub const DEFAULT_MIN_WEIGHT_PER_CGU: usize = 10_000;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -259,6 +260,27 @@ mod tests {
             effective_cgu_count(64, very_heavy_weight, None),
             threads.min(16).min(64)
         );
+    }
+
+    #[test]
+    fn medium_workload_stays_single_cgu_by_default_and_honors_override() {
+        // Mirrors synthetic_10m_200f: 201 functions (~6,207 total weight).
+        let mut fns: Vec<MirFunction> = (0..200)
+            .map(|i| make_dummy_fn(&format!("mod_fn_{}", i), 4, 3))
+            .collect();
+        fns.push(make_dummy_fn("main", 1, 402));
+        let total_weight: usize = fns.iter().map(function_weight).sum();
+        assert_eq!(total_weight, 6_207);
+
+        // Automatic mode keeps medium workloads on 1 CGU for whole-program internal linkage.
+        assert_eq!(effective_cgu_count(fns.len(), total_weight, None), 1);
+        assert_eq!(partition_functions(&fns, None).len(), 1);
+        assert_eq!(partition_functions_contiguous(&fns, None).len(), 1);
+
+        // Explicit override still forces multi-CGU splitting.
+        assert_eq!(effective_cgu_count(fns.len(), total_weight, Some(4)), 4);
+        assert_eq!(partition_functions(&fns, Some(4)).len(), 4);
+        assert_eq!(partition_functions_contiguous(&fns, Some(4)).len(), 4);
     }
 
     #[test]

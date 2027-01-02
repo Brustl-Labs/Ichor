@@ -2082,7 +2082,7 @@ fn main() {
         }
     };
 
-    let main_start = ll_ir.find("define void @ichor_fn_main(").expect("main in LLVM IR");
+    let main_start = ll_ir.find("define internal void @ichor_fn_main(").expect("main in LLVM IR");
     let main_end = ll_ir[main_start..].find("\n}\n").expect("end of main") + main_start;
     let main_ir = &ll_ir[main_start..main_end];
     for pat in [
@@ -2127,7 +2127,7 @@ fn main() {
 
     // Dynamic ordering wrapper must still fall back to @ichor_sync_atomic_fetch_add
     let wrap_start = ll_ir
-        .find("define noundef i64 @ichor_fn_atomic_fetch_add(")
+        .find("define internal noundef i64 @ichor_fn_atomic_fetch_add(")
         .expect("atomic_fetch_add wrapper in LLVM IR");
     let wrap_end = ll_ir[wrap_start..].find("\n}\n").expect("end of wrapper") + wrap_start;
     assert!(
@@ -2138,7 +2138,7 @@ fn main() {
     // channel_recv and channel_try_recv must execute zero heap allocations
     for fn_name in ["ichor_fn_channel_recv", "ichor_fn_channel_try_recv"] {
         let f_start = ll_ir
-            .find(&format!("define void @{}(", fn_name))
+            .find(&format!("define internal void @{}(", fn_name))
             .unwrap_or_else(|| panic!("{} in LLVM IR", fn_name));
         let f_end = ll_ir[f_start..].find("\n}\n").expect("end of fn") + f_start;
         let body = &ll_ir[f_start..f_end];

@@ -87,33 +87,10 @@ pub fn generate_llvm_ir_cgus(
     overflow_checks: bool,
     codegen_units: Option<usize>,
 ) -> Vec<String> {
-    // When `codegen_units` is automatic (`None`) and `mir` is a standalone executable (`main`
-    // present), prefer a single CGU up to `LLVM_AUTO_MULTI_CGU_MIN_TOTAL_WEIGHT` so all
-    // `@ichor_fn_*` get `internal` linkage, enabling whole-program inlining + GlobalDCE and
-    // avoiding redundant `clang` process startups. Truly huge builds still fan out across CGUs.
-    const LLVM_AUTO_MULTI_CGU_MIN_TOTAL_WEIGHT: usize = 48_000;
-    let effective_requested = if codegen_units.is_none()
-        && mir.functions.iter().any(|f| f.name == "main")
-    {
-        let total_weight: usize = mir.functions.iter().map(crate::cgu::function_weight).sum();
-        if total_weight < LLVM_AUTO_MULTI_CGU_MIN_TOTAL_WEIGHT {
-            Some(1)
-        } else {
-            None
-        }
-    } else {
-        codegen_units
-    };
-    let partitions = crate::cgu::partition_functions_contiguous(&mir.functions, effective_requested);
+    let partitions = crate::cgu::partition_functions_contiguous(&mir.functions, codegen_units);
     let total_cgus = partitions.len();
     if total_cgus <= 1 {
         let all_indices: Vec<usize> = (0..mir.functions.len()).collect();
-        let empty_exports = BTreeSet::new();
-        let exports = if mir.functions.len() >= crate::cgu::DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU {
-            Some(&empty_exports)
-        } else {
-            None
-        };
         return vec![generate_llvm_ir_for_cgu_target_with_exports(
             mir,
             target,
@@ -123,7 +100,7 @@ pub fn generate_llvm_ir_cgus(
             &all_indices,
             std::env::consts::ARCH,
             std::env::consts::OS,
-            exports,
+            None,
         )];
     }
 
@@ -926,7 +903,7 @@ fn generate_llvm_ir_for_cgu_target_with_exports(
             }
 
             // Emit runtime dispatch wrapper @ichor_fn_<name>
-            emit_multiversion_dispatcher(&mut fn_buf, mir, func);
+            emit_multiversion_dispatcher(&mut fn_buf, mir, func, !is_multi_cgu);
         } else {
             let mut emitter = FnEmitter {
                 out: &mut fn_buf,
@@ -946,8 +923,8 @@ fn generate_llvm_ir_for_cgu_target_with_exports(
                 local_storage: Vec::new(),
                 ssa_vals: Vec::new(),
             };
-            let fn_is_internal = has_main
-                && cross_cgu_exported.is_some_and(|exp| !exp.contains(&func.name));
+            let fn_is_internal = !is_multi_cgu
+                || (has_main && cross_cgu_exported.is_some_and(|exp| !exp.contains(&func.name)));
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", fn_is_internal);
         }
     }
@@ -1096,7 +1073,12 @@ fn build_default_fn_attrs(target: &TargetConfig) -> String {
     parts.join(" ")
 }
 
-fn emit_multiversion_dispatcher(out: &mut String, mir: &MirProgram, func: &MirFunction) {
+fn emit_multiversion_dispatcher(
+    out: &mut String,
+    mir: &MirProgram,
+    func: &MirFunction,
+    is_internal: bool,
+) {
     let ret_is_agg = is_aggregate(&func.return_type);
     let ret_str = if func.return_type == Type::Unit || ret_is_agg {
         "void".to_string()
@@ -1135,9 +1117,11 @@ fn emit_multiversion_dispatcher(out: &mut String, mir: &MirProgram, func: &MirFu
         param_decls.push(pty_str);
     }
 
+    let linkage = if is_internal { "internal " } else { "" };
     let _ = writeln!(
         out,
-        "define {} @ichor_fn_{}({}) #1 {{\nentry:",
+        "define {}{} @ichor_fn_{}({}) #1 {{\nentry:",
+        linkage,
         ret_str,
         func.name,
         param_decls.join(", ")
@@ -7241,12 +7225,12 @@ mod tests {
 
         // `%_sret` must retain `noalias` on aggregate-returning function definitions.
         assert!(
-            ir.contains("define void @ichor_fn_rev_ref(ptr noalias noundef nonnull align 8 dereferenceable(16) %_sret"),
+            ir.contains("define internal void @ichor_fn_rev_ref(ptr noalias noundef nonnull align 8 dereferenceable(16) %_sret"),
             "expected noalias on %_sret in rev_ref definition"
         );
 
         let fn_body = |name: &str| -> &str {
-            let marker = format!("define void @ichor_fn_{}(", name);
+            let marker = format!("define internal void @ichor_fn_{}(", name);
             let start = ir.find(&marker).expect("function definition present");
             let rest = &ir[start..];
             let end = rest.find("\n}\n").expect("function end present");
@@ -7548,6 +7532,85 @@ mod tests {
             multi_cgus[0].contains("define noundef i64 @ichor_fn_helper("),
             "cross-CGU callee must remain external:\n{}",
             multi_cgus[0]
+        );
+    }
+
+    #[test]
+    fn single_cgu_emits_internal_linkage_for_regular_and_multiversion_fns_and_keeps_main_and_externs_external() {
+        let mut mir = make_mir_with_calls_and_mv();
+        mir.extern_fns.push(MirExternFn {
+            abi: "C".to_string(),
+            name: "custom_c_hook".to_string(),
+            params: vec![Type::I64],
+            return_type: Type::I64,
+        });
+        let target = TargetConfig::default();
+        let all_indices: Vec<usize> = (0..mir.functions.len()).collect();
+
+        // Single-CGU mode (`total_cgus == 1`): regular functions and multiversion dispatchers
+        // must be `internal`, while C `@main` and `extern "C"` declarations stay external.
+        let single_ir = generate_llvm_ir_for_cgu_target(
+            &mir,
+            &target,
+            false,
+            0,
+            1,
+            &all_indices,
+            "x86_64",
+            "linux",
+        );
+        assert!(
+            single_ir.contains("define internal noundef i64 @ichor_fn_mv_kernel("),
+            "single-CGU multiversion dispatcher must be internal:\n{}",
+            single_ir
+        );
+        assert!(
+            single_ir.contains("define internal noundef i64 @ichor_fn_helper_0("),
+            "single-CGU regular user function must be internal:\n{}",
+            single_ir
+        );
+        assert!(
+            single_ir.contains("define internal noundef i64 @ichor_fn_main("),
+            "single-CGU @ichor_fn_main must be internal:\n{}",
+            single_ir
+        );
+        assert!(
+            single_ir.contains("define i32 @main("),
+            "C @main entry point must remain external:\n{}",
+            single_ir
+        );
+        assert!(
+            single_ir.contains("declare i64 @custom_c_hook(i64)"),
+            "extern \"C\" declaration must remain external:\n{}",
+            single_ir
+        );
+
+        // Multi-CGU mode (`total_cgus > 1`): `generate_llvm_ir_for_cgu_target` retains external
+        // linkage on regular user functions and multiversion dispatchers.
+        let multi_ir = generate_llvm_ir_for_cgu_target(
+            &mir,
+            &target,
+            false,
+            0,
+            2,
+            &all_indices,
+            "x86_64",
+            "linux",
+        );
+        assert!(
+            multi_ir.contains("define noundef i64 @ichor_fn_mv_kernel("),
+            "multi-CGU multiversion dispatcher must remain external:\n{}",
+            multi_ir
+        );
+        assert!(
+            multi_ir.contains("define noundef i64 @ichor_fn_helper_0("),
+            "multi-CGU regular user function must remain external:\n{}",
+            multi_ir
+        );
+        assert!(
+            !multi_ir.contains("define internal noundef i64 @ichor_fn_helper_0("),
+            "multi-CGU generate_llvm_ir_for_cgu_target must not internalize regular functions:\n{}",
+            multi_ir
         );
     }
 }

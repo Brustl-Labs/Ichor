@@ -45,6 +45,15 @@ fn disassemble_fn(bin: &Path, symbol_substr: &str) -> String {
     out
 }
 
+fn disassemble_fn_or_main(bin: &Path, symbol_substr: &str) -> String {
+    let asm = disassemble_fn(bin, symbol_substr);
+    if asm.is_empty() {
+        disassemble_fn(bin, "<main>")
+    } else {
+        asm
+    }
+}
+
 fn has_wide_vector_reg(asm: &str) -> bool {
     asm.contains("%ymm") || asm.contains("%zmm")
 }
@@ -188,23 +197,31 @@ fn add_u8x32(a: &[u8; 32], b: &[u8; 32], out: &mut [u8; 32]) {
 }
 
 fn main() {
-    let a = [1.0 as f32; 8];
-    let b = [2.0 as f32; 8];
-    let c = [3.0 as f32; 8];
+    let z = sys_args_count() - 1;
+    let mut a = [1.0 as f32; 8];
+    let mut b = [2.0 as f32; 8];
+    let mut c = [3.0 as f32; 8];
+    a[z] = (1.0 as f32) + (z as f32);
+    b[z] = (2.0 as f32) + (z as f32);
+    c[z] = (3.0 as f32) + (z as f32);
     let mut of = [0.0 as f32; 8];
     fma_f32x8(&a, &b, &c, &mut of);
 
-    let ia = [1 as i32; 8];
-    let ib = [2 as i32; 8];
+    let mut ia = [1 as i32; 8];
+    let mut ib = [2 as i32; 8];
+    ia[z] = (1 as i32) + (z as i32);
+    ib[z] = (2 as i32) + (z as i32);
     let mut oi = [0 as i32; 8];
     add_i32x8(&ia, &ib, &mut oi);
 
-    let ua = [3 as u8; 32];
-    let ub = [4 as u8; 32];
+    let mut ua = [3 as u8; 32];
+    let mut ub = [4 as u8; 32];
+    ua[z] = (3 as u8) + (z as u8);
+    ub[z] = (4 as u8) + (z as u8);
     let mut ou = [0 as u8; 32];
     add_u8x32(&ua, &ub, &mut ou);
 
-    println_i64((of[0] as i64) + (oi[0] as i64) + (ou[0] as i64));
+    println_i64((of[z] as i64) + (oi[z] as i64) + (ou[z] as i64));
 }
 "#;
     // Check LLVM IR lowers directly to native <N x T> vector ops (no scalar fallback loops)
@@ -249,9 +266,9 @@ fn main() {
     )
     .expect("compile native simd binary");
 
-    let fma_asm = disassemble_fn(&bin, "ichor_fn_fma_f32x8");
-    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32x8");
-    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8x32");
+    let fma_asm = disassemble_fn_or_main(&bin, "ichor_fn_fma_f32x8");
+    let i32_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_i32x8");
+    let u8_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_u8x32");
 
     assert!(
         has_wide_vector_reg(&fma_asm) && fma_asm.contains("vfmadd"),
@@ -298,12 +315,15 @@ fn dot_product(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
 }
 
 fn main() {
-    let a = [1.5 as f32; 1024];
-    let b = [2.0 as f32; 1024];
+    let z = sys_args_count() - 1;
+    let mut a = [1.5 as f32; 1024];
+    let mut b = [2.0 as f32; 1024];
+    a[z] = (1.5 as f32) + (z as f32);
+    b[z] = (2.0 as f32) + (z as f32);
     let mut out = [0.0 as f32; 1024];
     slice_add(&a, &b, &mut out);
     let d = dot_product(&a, &b);
-    println_i64((out[0] as i64) + (d as i64));
+    println_i64((out[z] as i64) + (d as i64));
 }
 "#;
     let target = TargetConfig {
@@ -356,8 +376,8 @@ fn main() {
     )
     .expect("compile autovec");
 
-    let add_asm = disassemble_fn(&bin, "ichor_fn_slice_add");
-    let dot_asm = disassemble_fn(&bin, "ichor_fn_dot_product");
+    let add_asm = disassemble_fn_or_main(&bin, "ichor_fn_slice_add");
+    let dot_asm = disassemble_fn_or_main(&bin, "ichor_fn_dot_product");
     assert!(
         has_packed_vector_reg(&add_asm) && add_asm.contains("vaddps"),
         "expected auto-vectorized packed vaddps in slice_add, got:\n{}",
@@ -773,22 +793,29 @@ fn add_u8_loop(a: &[u8; 1024], b: &[u8; 1024], out: &mut [u8; 1024]) {
 }
 
 fn main() {
-    let af = [1.5 as f32; 1024];
-    let bf = [2.5 as f32; 1024];
+    let z = sys_args_count() - 1;
+    let mut af = [1.5 as f32; 1024];
+    let mut bf = [2.5 as f32; 1024];
+    af[z] = (1.5 as f32) + (z as f32);
+    bf[z] = (2.5 as f32) + (z as f32);
     let mut outf = [0.0 as f32; 1024];
     add_f32_loop(&af, &bf, &mut outf);
 
-    let ai = [10 as i32; 1024];
-    let bi = [20 as i32; 1024];
+    let mut ai = [10 as i32; 1024];
+    let mut bi = [20 as i32; 1024];
+    ai[z] = (10 as i32) + (z as i32);
+    bi[z] = (20 as i32) + (z as i32);
     let mut outi = [0 as i32; 1024];
     add_i32_loop(&ai, &bi, &mut outi);
 
-    let au = [3 as u8; 1024];
-    let bu = [4 as u8; 1024];
+    let mut au = [3 as u8; 1024];
+    let mut bu = [4 as u8; 1024];
+    au[z] = (3 as u8) + (z as u8);
+    bu[z] = (4 as u8) + (z as u8);
     let mut outu = [0 as u8; 1024];
     add_u8_loop(&au, &bu, &mut outu);
 
-    println_i64((outf[512] as i64) + (outi[512] as i64) + (outu[512] as i64));
+    println_i64((outf[512 + z] as i64) + (outi[512 + z] as i64) + (outu[512 + z] as i64));
 }
 "#;
     let host_has_avx2 = {
@@ -847,9 +874,9 @@ fn main() {
     )
     .expect("compile f32/i32/u8 autovec binary");
 
-    let f32_asm = disassemble_fn(&bin, "ichor_fn_add_f32_loop");
-    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32_loop");
-    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8_loop");
+    let f32_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_f32_loop");
+    let i32_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_i32_loop");
+    let u8_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_u8_loop");
 
     assert!(
         has_wide_vector_reg(&f32_asm) && f32_asm.contains("vaddps"),
@@ -956,6 +983,76 @@ fn main() {
         "expected #[fast_math] function to emit reassoc contract flags"
     );
 
+    let strict_src = r#"
+fn dot_f32_strict(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let z = sys_args_count() - 1;
+    let mut a = [1.5 as f32; 1024];
+    let mut b = [2.0 as f32; 1024];
+    a[z] = (1.5 as f32) + (z as f32);
+    b[z] = (2.0 as f32) + (z as f32);
+    println_i64(dot_f32_strict(&a, &b) as i64);
+}
+"#;
+    let fast_src = r#"
+#[fast_math]
+fn dot_f32_fast(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let z = sys_args_count() - 1;
+    let mut a = [1.5 as f32; 1024];
+    let mut b = [2.0 as f32; 1024];
+    a[z] = (1.5 as f32) + (z as f32);
+    b[z] = (2.0 as f32) + (z as f32);
+    println_i64(dot_f32_fast(&a, &b) as i64);
+}
+"#;
+
+    let strict_bin = temp_path("fp_strict_only", "");
+    compile_source(
+        strict_src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(strict_bin.clone()),
+            target: target.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("compile strict binary");
+
+    let fast_bin = temp_path("fp_fast_only", "");
+    compile_source(
+        fast_src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(fast_bin.clone()),
+            target: target.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("compile fast binary");
+
     let bin = temp_path("fp_strict_vs_fast", "");
     compile_source(
         src,
@@ -970,20 +1067,25 @@ fn main() {
     )
     .expect("compile strict vs fast_math binary");
 
-    let strict_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_strict");
-    let fast_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_fast");
+    let strict_asm = disassemble_fn_or_main(&strict_bin, "ichor_fn_dot_f32_strict");
+    let fast_asm = disassemble_fn_or_main(&fast_bin, "ichor_fn_dot_f32_fast");
+    let _ = std::fs::remove_file(&strict_bin);
+    let _ = std::fs::remove_file(&fast_bin);
 
-    // Strict IEEE-754 reduction must preserve scalar evaluation order (no packed %ymm/%zmm or vaddps/vfmadd*ps)
+    // Strict IEEE-754 reduction must preserve scalar evaluation order (no packed FP vector ops)
     assert!(
         strict_asm.contains("vaddss") || strict_asm.contains("addss"),
         "expected scalar IEEE-754 addss/vaddss in dot_f32_strict, got:\n{}",
         strict_asm
     );
     assert!(
-        !has_wide_vector_reg(&strict_asm)
-            && !strict_asm.contains("vaddps")
+        !strict_asm.contains("vaddps")
+            && !strict_asm.contains("addps")
+            && !strict_asm.contains("vmulps")
+            && !strict_asm.contains("mulps")
             && !strict_asm.contains("231ps")
-            && !strict_asm.contains("213ps"),
+            && !strict_asm.contains("213ps")
+            && !strict_asm.contains("132ps"),
         "strict IEEE-754 reduction must not reorder via packed vectorization, got:\n{}",
         strict_asm
     );
@@ -1056,29 +1158,59 @@ fn dot_f32_fast(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
 }
 
 fn main() {
-    let af = [1.5 as f32; 1024];
-    let bf = [2.5 as f32; 1024];
+    let z = sys_args_count() - 1;
+    let mut af = [1.5 as f32; 1024];
+    let mut bf = [2.5 as f32; 1024];
+    af[z] = (1.5 as f32) + (z as f32);
+    bf[z] = (2.5 as f32) + (z as f32);
     let mut outf = [0.0 as f32; 1024];
     add_f32_loop(&af, &bf, &mut outf);
 
-    let ai = [10 as i32; 1024];
-    let bi = [20 as i32; 1024];
+    let mut ai = [10 as i32; 1024];
+    let mut bi = [20 as i32; 1024];
+    ai[z] = (10 as i32) + (z as i32);
+    bi[z] = (20 as i32) + (z as i32);
     let mut outi = [0 as i32; 1024];
     add_i32_loop(&ai, &bi, &mut outi);
 
-    let au = [3 as u8; 1024];
-    let bu = [4 as u8; 1024];
+    let mut au = [3 as u8; 1024];
+    let mut bu = [4 as u8; 1024];
+    au[z] = (3 as u8) + (z as u8);
+    bu[z] = (4 as u8) + (z as u8);
     let mut outu = [0 as u8; 1024];
     add_u8_loop(&au, &bu, &mut outu);
 
-    let s = dot_f32_strict(&af, &bf);
     let f = dot_f32_fast(&af, &bf);
-    println_i64((outf[0] as i64) + (outi[0] as i64) + (outu[0] as i64) + (s as i64) + (f as i64));
+    println_i64((outf[z] as i64) + (outi[z] as i64) + (outu[z] as i64) + (f as i64));
+}
+"#;
+    let strict_src = r#"
+fn dot_f32_strict(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let z = sys_args_count() - 1;
+    let mut af = [1.5 as f32; 1024];
+    let mut bf = [2.5 as f32; 1024];
+    af[z] = (1.5 as f32) + (z as f32);
+    bf[z] = (2.5 as f32) + (z as f32);
+    println_i64(dot_f32_strict(&af, &bf) as i64);
 }
 "#;
 
     // Cross-target an AVX-512 CPU (znver4 emits 512-bit %zmm by default) and inspect disassembly
     // without executing the binary so this test runs cleanly on both AVX2 and AVX-512 hosts.
+    let znver4_target = TargetConfig {
+        target_cpu: Some("znver4".into()),
+        ..Default::default()
+    };
     let bin = temp_path("autovec_avx512_zmm", "");
     compile_source(
         src,
@@ -1087,21 +1219,33 @@ fn main() {
             opt_level: 3,
             emit: EmitKind::Binary,
             output_path: Some(bin.clone()),
-            target: TargetConfig {
-                target_cpu: Some("znver4".into()),
-                ..Default::default()
-            },
+            target: znver4_target.clone(),
             ..Default::default()
         },
     )
     .expect("compile avx512 znver4 binary");
 
-    let f32_asm = disassemble_fn(&bin, "ichor_fn_add_f32_loop");
-    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32_loop");
-    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8_loop");
-    let strict_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_strict");
-    let fast_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_fast");
+    let strict_bin = temp_path("autovec_avx512_strict", "");
+    compile_source(
+        strict_src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(strict_bin.clone()),
+            target: znver4_target,
+            ..Default::default()
+        },
+    )
+    .expect("compile avx512 znver4 strict binary");
+
+    let f32_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_f32_loop");
+    let i32_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_i32_loop");
+    let u8_asm = disassemble_fn_or_main(&bin, "ichor_fn_add_u8_loop");
+    let strict_asm = disassemble_fn_or_main(&strict_bin, "ichor_fn_dot_f32_strict");
+    let fast_asm = disassemble_fn_or_main(&bin, "ichor_fn_dot_f32_fast");
     let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(&strict_bin);
 
     assert!(
         f32_asm.contains("%zmm") && has_wide_vector_reg(&f32_asm) && f32_asm.contains("vaddps"),
@@ -1124,10 +1268,13 @@ fn main() {
         strict_asm
     );
     assert!(
-        !has_wide_vector_reg(&strict_asm)
-            && !strict_asm.contains("vaddps")
+        !strict_asm.contains("vaddps")
+            && !strict_asm.contains("addps")
+            && !strict_asm.contains("vmulps")
+            && !strict_asm.contains("mulps")
             && !strict_asm.contains("231ps")
-            && !strict_asm.contains("213ps"),
+            && !strict_asm.contains("213ps")
+            && !strict_asm.contains("132ps"),
         "strict IEEE-754 reduction must not reorder via packed vectorization on znver4, got:\n{}",
         strict_asm
     );
