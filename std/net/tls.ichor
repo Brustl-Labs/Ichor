@@ -847,7 +847,13 @@ async fn net_stream_read_async_timeout(
         return -22;
     }
     if s.is_tls {
-        return await tls_read_async_raw_timeout(&s.tcp, s.tls_sess, &mut *dst, max_bytes, timeout_ms);
+        return await tls_read_async_raw_timeout(
+            &s.tcp,
+            s.tls_sess,
+            &mut *dst,
+            max_bytes,
+            timeout_ms
+        );
     }
     if max_bytes <= 0 || !tcp_stream_is_ok(&s.tcp) {
         return -9;

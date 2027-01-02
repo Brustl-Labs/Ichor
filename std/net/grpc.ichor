@@ -4086,7 +4086,13 @@ async fn h2_conn_next_app_frame_async_timeout(
             }
         }
         let max_fs = conn.local_max_frame_size;
-        let f = await h2_read_frame_async_conn_timeout(&mut *conn, stream, &mut *scratch, max_fs, rem_ms);
+        let f = await h2_read_frame_async_conn_timeout(
+            &mut *conn,
+            stream,
+            &mut *scratch,
+            max_fs,
+            rem_ms
+        );
         if !f.valid {
             bytes_mut_free(hdr_acc.buf);
             bytes_mut_free(tx_wire.buf);
@@ -4119,7 +4125,11 @@ async fn h2_conn_next_app_frame_async_timeout(
                         (hdr_flags & h2_flag_end_stream()) != 0,
                     );
                     if hrc == -2 {
-                        h2_append_rst_stream(&mut tx_wire.buf, hdr_stream_id, h2_err_refused_stream());
+                        h2_append_rst_stream(
+                            &mut tx_wire.buf,
+                            hdr_stream_id,
+                            h2_err_refused_stream()
+                        );
                         fail_after_tx = true;
                     } else {
                         return_hdr_after_tx = true;
@@ -4158,7 +4168,11 @@ async fn h2_conn_next_app_frame_async_timeout(
                             (f.flags & h2_flag_end_stream()) != 0,
                         );
                         if hrc == -2 {
-                            h2_append_rst_stream(&mut tx_wire.buf, f.stream_id, h2_err_refused_stream());
+                            h2_append_rst_stream(
+                                &mut tx_wire.buf,
+                                f.stream_id,
+                                h2_err_refused_stream()
+                            );
                             fail_after_tx = true;
                         } else {
                             return_f_after_tx = true;
@@ -4421,7 +4435,11 @@ async fn h2_conn_send_data_async(
                         (cf.flags & h2_flag_end_stream()) != 0,
                     );
                     if hrc == -2 {
-                        h2_append_rst_stream(&mut tx_wire.buf, cf.stream_id, h2_err_refused_stream());
+                        h2_append_rst_stream(
+                            &mut tx_wire.buf,
+                            cf.stream_id,
+                            h2_err_refused_stream()
+                        );
                     } else if hrc < 0 {
                         fail_after_tx = true;
                     } else {

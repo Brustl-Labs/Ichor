@@ -986,7 +986,12 @@ async fn http_timeout_async_client_task(arg: &HttpTimeoutAsyncArg) -> i64 {
     let mut conn = http_conn_new();
     http_conn_set_read_timeout_ms(&mut conn, 80);
     let mut out = bytes_mut_with_capacity(256);
-    let rc = await http_conn_read_response_async(&mut conn, &stream, http_method_get(), &mut out.buf);
+    let rc = await http_conn_read_response_async(
+        &mut conn,
+        &stream,
+        http_method_get(),
+        &mut out.buf
+    );
     bytes_mut_free(out.buf);
     http_conn_free(conn);
     await net_stream_close_async(&mut stream);

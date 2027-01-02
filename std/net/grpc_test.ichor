@@ -1356,16 +1356,32 @@ async fn grpc_mux_async_client_task(arg: &GrpcHardeningAsyncArg) -> i64 {
         // Read stream 5 Trailers-Only via grpc_read_lpm_message_async (rc == 2, header block in scratch)
         let mut acc5 = bytes_mut_with_capacity(64);
         let mut scratch = bytes_mut_with_capacity(128);
-        let r5 = await grpc_read_lpm_message_async(&mut cli_conn, &ns, 5, &mut acc5.buf, &mut scratch.buf);
+        let r5 = await grpc_read_lpm_message_async(
+            &mut cli_conn,
+            &ns,
+            5,
+            &mut acc5.buf,
+            &mut scratch.buf
+        );
         let mut arena = bytes_mut_with_capacity(128);
-        let tv5 = grpc_decode_headers_hpack(&bytes_mut_as_slice(&scratch.buf), &mut cli_conn.decode_tbl, &mut arena.buf);
+        let tv5 = grpc_decode_headers_hpack(
+            &bytes_mut_as_slice(&scratch.buf),
+            &mut cli_conn.decode_tbl,
+            &mut arena.buf
+        );
         bytes_mut_free(acc5.buf);
         if r5 != 2 || !tv5.valid || tv5.status != grpc_status_unavailable() {
             rc = -11;
         } else {
             // Read stream 3 LPM message ("amux") via grpc_read_lpm_message_async
             let mut acc3 = bytes_mut_with_capacity(64);
-            let r3 = await grpc_read_lpm_message_async(&mut cli_conn, &ns, 3, &mut acc3.buf, &mut scratch.buf);
+            let r3 = await grpc_read_lpm_message_async(
+                &mut cli_conn,
+                &ns,
+                3,
+                &mut acc3.buf,
+                &mut scratch.buf
+            );
             let dec3 = grpc_lpm_buf_try_decode(&bytes_mut_as_slice(&acc3.buf));
             let exp3 = slice_from_raw(cstr_ptr_u64("amux"), cstr_len("amux"));
             if r3 != 1 || !dec3.valid || !slice_eq(&dec3.payload, &exp3) || h2_conn_pending_count(&cli_conn) != 0 {
@@ -1413,13 +1429,25 @@ fn test_h2_flow_control_multiplex_and_trailers_only() -> i64 {
     let mut wire = bytes_mut_with_capacity(256);
     let mut rh3 = bytes_mut_with_capacity(32);
     grpc_encode_response_headers(&mut rh3.buf);
-    h2_write_frame(&mut wire.buf, h2_frame_headers(), h2_flag_end_headers(), 3, &bytes_mut_as_slice(&rh3.buf));
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_headers(),
+        h2_flag_end_headers(),
+        3,
+        &bytes_mut_as_slice(&rh3.buf)
+    );
     bytes_mut_free(rh3.buf);
 
     let mut lpm3 = bytes_mut_with_capacity(32);
     let p3 = slice_from_raw(cstr_ptr_u64("mux3"), cstr_len("mux3"));
     grpc_encode_lpm(&mut lpm3.buf, false, &p3);
-    h2_write_frame(&mut wire.buf, h2_frame_data(), h2_flag_end_stream(), 3, &bytes_mut_as_slice(&lpm3.buf));
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_data(),
+        h2_flag_end_stream(),
+        3,
+        &bytes_mut_as_slice(&lpm3.buf)
+    );
     bytes_mut_free(lpm3.buf);
 
     let mut tr5 = bytes_mut_with_capacity(64);
@@ -1464,8 +1492,19 @@ fn test_h2_flow_control_multiplex_and_trailers_only() -> i64 {
     let mut tr5_out = bytes_mut_with_capacity(64);
     let mut scratch = bytes_mut_with_capacity(128);
     let mut arena = bytes_mut_with_capacity(128);
-    let r5 = grpc_read_lpm_message_with_trailers(&mut cli_conn, &client, 5, &mut acc5.buf, &mut tr5_out.buf, &mut scratch.buf);
-    let tv5 = grpc_decode_headers_hpack(&bytes_mut_as_slice(&tr5_out.buf), &mut cli_conn.decode_tbl, &mut arena.buf);
+    let r5 = grpc_read_lpm_message_with_trailers(
+        &mut cli_conn,
+        &client,
+        5,
+        &mut acc5.buf,
+        &mut tr5_out.buf,
+        &mut scratch.buf
+    );
+    let tv5 = grpc_decode_headers_hpack(
+        &bytes_mut_as_slice(&tr5_out.buf),
+        &mut cli_conn.decode_tbl,
+        &mut arena.buf
+    );
     bytes_mut_free(acc5.buf);
     bytes_mut_free(tr5_out.buf);
     if r5 != 2 || !tv5.valid || tv5.status != grpc_status_permission_denied() {
@@ -1549,7 +1588,14 @@ async fn grpc_timeout_async_client_task(arg: &GrpcHardeningAsyncArg) -> i64 {
     } else {
         conn.last_error_code = 0;
         let mut acc = bytes_mut_with_capacity(64);
-        let lrc = await grpc_read_lpm_message_async_timeout(&mut conn, &ns, 1, &mut acc.buf, &mut scratch.buf, 80);
+        let lrc = await grpc_read_lpm_message_async_timeout(
+            &mut conn,
+            &ns,
+            1,
+            &mut acc.buf,
+            &mut scratch.buf,
+            80
+        );
         bytes_mut_free(acc.buf);
         if lrc != -110 {
             rc = -3;
@@ -1595,7 +1641,15 @@ fn test_grpc_client_concurrency_and_async_h2_timeout() -> i64 {
 
     // Stream 3 exceeds peer_max_concurrent_streams == 1 -> rejected with REFUSED_STREAM
     cli_conn.last_error_code = 0;
-    let rej = grpc_client_send_unary_conn_timeout(&mut cli_conn, &client, 3, &path, &meta, &payload, 100);
+    let rej = grpc_client_send_unary_conn_timeout(
+        &mut cli_conn,
+        &client,
+        3,
+        &path,
+        &meta,
+        &payload,
+        100
+    );
     if rej != -1 || cli_conn.last_error_code != h2_err_refused_stream() {
         h2_conn_free(cli_conn);
         tcp_stream_close(&mut server);
@@ -1607,7 +1661,15 @@ fn test_grpc_client_concurrency_and_async_h2_timeout() -> i64 {
     // Close stream 1 -> stream 3 now succeeds and sets socket timeout (80ms) on client fd
     h2_conn_stream_on_send_end_stream(&mut cli_conn, 1);
     h2_conn_stream_on_recv_end_stream(&mut cli_conn, 1);
-    let ok_send = grpc_client_send_unary_conn_timeout(&mut cli_conn, &client, 3, &path, &meta, &payload, 80);
+    let ok_send = grpc_client_send_unary_conn_timeout(
+        &mut cli_conn,
+        &client,
+        3,
+        &path,
+        &meta,
+        &payload,
+        80
+    );
     if ok_send <= 0 {
         h2_conn_free(cli_conn);
         tcp_stream_close(&mut server);

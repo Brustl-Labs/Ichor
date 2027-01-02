@@ -2531,7 +2531,12 @@ async fn http_conn_read_response_async(
     let start_nanos = start.nanos;
 
     if bytes_mut_len(&conn.rx_buf) == 0 {
-        let first_n = await net_stream_read_async_timeout(stream, &mut conn.rx_buf, 4096, timeout_ms);
+        let first_n = await net_stream_read_async_timeout(
+            stream,
+            &mut conn.rx_buf,
+            4096,
+            timeout_ms
+        );
         if first_n == 0 {
             conn.closed = true;
             return 0;
