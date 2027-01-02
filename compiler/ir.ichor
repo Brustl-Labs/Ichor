@@ -41,6 +41,34 @@ fn ir_ty_is_signed(ty: i64) -> i64 {
     return 0;
 }
 
+fn ir_binop_is_signed(op: i64, lhs_ty: i64, rhs_ty: i64) -> i64 {
+    if op == ir_bin_shr() {
+        return ir_ty_is_signed(lhs_ty);
+    }
+    if ir_ty_is_signed(lhs_ty) != 0 && ir_ty_is_signed(rhs_ty) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn ir_store_pack_d(compound_op: i64, is_signed: i64) -> i64 {
+    if is_signed != 0 {
+        return compound_op | 256;
+    }
+    return compound_op;
+}
+
+fn ir_store_compound_op(d: i64) -> i64 {
+    return d & 255;
+}
+
+fn ir_store_is_signed(d: i64) -> i64 {
+    if (d & 256) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
 // ============================================================================
 // IR Unary Operators
 // ============================================================================
@@ -100,7 +128,7 @@ fn ir_st_while() -> i64 { return 5; }       // a = cond_ex, b = body_blk
 fn ir_st_return() -> i64 { return 6; }      // a = ex_id (-1 if void)
 fn ir_st_break() -> i64 { return 7; }
 fn ir_st_continue() -> i64 { return 8; }
-fn ir_st_store() -> i64 { return 9; }       // a = addr_ex, b = val_ex, c = byte_size, d = compound_bin_op
+fn ir_st_store() -> i64 { return 9; }       // a = addr_ex, b = val_ex, c = byte_size, d = ir_store_pack_d(compound_bin_op, is_signed)
 fn ir_st_memcpy() -> i64 { return 10; }     // a = dst_addr_ex, b = src_addr_ex, c = byte_size
 fn ir_st_memset_i64() -> i64 { return 11; } // a = dst_addr_ex, b = val_ex, c = count
 fn ir_st_nop() -> i64 { return 12; }
@@ -1330,7 +1358,8 @@ fn ir_lower_block_with_prefix(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, b
                         let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sb);
                         let addr = ir_add_ex(&mut *m, ir_ex_addr_static(), st_idx, 0, 0, ir_ty_ptr());
                         let ssz = ir_static_size(&*m, st_idx);
-                        let ir_s = ir_add_st(&mut *m, ir_st_store(), addr, val_ir, ssz, cop);
+                        let st_signed = ir_ty_is_signed(ir_static_ty(&*m, st_idx));
+                        let ir_s = ir_add_st(&mut *m, ir_st_store(), addr, val_ir, ssz, ir_store_pack_d(cop, st_signed));
                         ib_push(&mut tmp_stmts, ir_s);
                     } else {
                         ir_error_named(&mut *m, "direct backend could not resolve assignment target `", &ast.pool, noff, nlen, "`");
@@ -1350,7 +1379,8 @@ fn ir_lower_block_with_prefix(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, b
                     let mut sz = ir_ty_size(&*m, target_ty);
                     if sz < 1 { sz = 8; }
                     m.uses_mem = 1;
-                    let ir_s = ir_add_st(&mut *m, ir_st_store(), addr_ir, val_ir, sz, cop);
+                    let target_signed = ir_ty_is_signed(target_ty);
+                    let ir_s = ir_add_st(&mut *m, ir_st_store(), addr_ir, val_ir, sz, ir_store_pack_d(cop, target_signed));
                     ib_push(&mut tmp_stmts, ir_s);
                 }
             }

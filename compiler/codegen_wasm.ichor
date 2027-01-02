@@ -114,24 +114,42 @@ fn wasm_fn_needs_frame(ir: &IrModule, fidx: i64) -> i64 {
     return 0;
 }
 
-fn wasm_emit_binop(out: &mut ByteBuf, op: i64) {
+fn wasm_emit_binop(out: &mut ByteBuf, op: i64, is_signed: i64) {
     if op == ir_bin_add() { bb_push_byte(&mut *out, 124); }        // 0x7C i64.add
     else if op == ir_bin_sub() { bb_push_byte(&mut *out, 125); }   // 0x7D i64.sub
     else if op == ir_bin_mul() { bb_push_byte(&mut *out, 126); }   // 0x7E i64.mul
-    else if op == ir_bin_div() { bb_push_byte(&mut *out, 127); }   // 0x7F i64.div_s
-    else if op == ir_bin_rem() { bb_push_byte(&mut *out, 129); }   // 0x81 i64.rem_s
-    else if op == ir_bin_bitand() { bb_push_byte(&mut *out, 131); }// 0x83 i64.and
+    else if op == ir_bin_div() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 127); }        // 0x7F i64.div_s
+        else { bb_push_byte(&mut *out, 128); }                     // 0x80 i64.div_u
+    } else if op == ir_bin_rem() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 129); }        // 0x81 i64.rem_s
+        else { bb_push_byte(&mut *out, 130); }                     // 0x82 i64.rem_u
+    } else if op == ir_bin_bitand() { bb_push_byte(&mut *out, 131); }// 0x83 i64.and
     else if op == ir_bin_bitor() { bb_push_byte(&mut *out, 132); } // 0x84 i64.or
     else if op == ir_bin_bitxor() { bb_push_byte(&mut *out, 133); }// 0x85 i64.xor
     else if op == ir_bin_shl() { bb_push_byte(&mut *out, 134); }   // 0x86 i64.shl
-    else if op == ir_bin_shr() { bb_push_byte(&mut *out, 135); }   // 0x87 i64.shr_s
-    else if op == ir_bin_eq() { bb_push_byte(&mut *out, 81); bb_push_byte(&mut *out, 173); }  // 0x51 i64.eq; i64.extend_i32_u
+    else if op == ir_bin_shr() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 135); }        // 0x87 i64.shr_s
+        else { bb_push_byte(&mut *out, 136); }                     // 0x88 i64.shr_u
+    } else if op == ir_bin_eq() { bb_push_byte(&mut *out, 81); bb_push_byte(&mut *out, 173); }  // 0x51 i64.eq; i64.extend_i32_u
     else if op == ir_bin_ne() { bb_push_byte(&mut *out, 82); bb_push_byte(&mut *out, 173); }  // 0x52 i64.ne
-    else if op == ir_bin_lt() { bb_push_byte(&mut *out, 83); bb_push_byte(&mut *out, 173); }  // 0x53 i64.lt_s
-    else if op == ir_bin_gt() { bb_push_byte(&mut *out, 85); bb_push_byte(&mut *out, 173); }  // 0x55 i64.gt_s
-    else if op == ir_bin_le() { bb_push_byte(&mut *out, 87); bb_push_byte(&mut *out, 173); }  // 0x57 i64.le_s
-    else if op == ir_bin_ge() { bb_push_byte(&mut *out, 89); bb_push_byte(&mut *out, 173); }  // 0x59 i64.ge_s
-    else { bb_push_byte(&mut *out, 124); }
+    else if op == ir_bin_lt() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 83); }         // 0x53 i64.lt_s
+        else { bb_push_byte(&mut *out, 84); }                      // 0x54 i64.lt_u
+        bb_push_byte(&mut *out, 173);
+    } else if op == ir_bin_gt() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 85); }         // 0x55 i64.gt_s
+        else { bb_push_byte(&mut *out, 86); }                      // 0x56 i64.gt_u
+        bb_push_byte(&mut *out, 173);
+    } else if op == ir_bin_le() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 87); }         // 0x57 i64.le_s
+        else { bb_push_byte(&mut *out, 88); }                      // 0x58 i64.le_u
+        bb_push_byte(&mut *out, 173);
+    } else if op == ir_bin_ge() {
+        if is_signed != 0 { bb_push_byte(&mut *out, 89); }         // 0x59 i64.ge_s
+        else { bb_push_byte(&mut *out, 90); }                      // 0x5A i64.ge_u
+        bb_push_byte(&mut *out, 173);
+    } else { bb_push_byte(&mut *out, 124); }
 }
 
 fn wasm_emit_load_op(out: &mut ByteBuf, sz: i64, is_signed: i64) {
@@ -396,7 +414,8 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i6
     } else if kind == ir_ex_binary() {
         wasm_emit_expr(&mut *out, &mut *c, ir, b, 1);
         wasm_emit_expr(&mut *out, &mut *c, ir, c_arg, 1);
-        wasm_emit_binop(&mut *out, a);
+        let is_signed = ir_binop_is_signed(a, ir_ex_ty(ir, b), ir_ex_ty(ir, c_arg));
+        wasm_emit_binop(&mut *out, a, is_signed);
         if need_val == 0 {
             bb_push_byte(&mut *out, 26); // drop
         }
@@ -539,12 +558,15 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
                 wasm_emit_get_local_val(&mut *out, &*c, ir, sa);
                 bb_push_byte(&mut *out, 32); // 0x20 local.get tmp2
                 wasm_push_uleb(&mut *out, c.tmp2_local);
-                wasm_emit_binop(&mut *out, sc);
+                let is_signed = ir_ty_is_signed(ir_local_ty(ir, c.cur_fn, sa));
+                wasm_emit_binop(&mut *out, sc, is_signed);
             }
             wasm_emit_set_local_from_stack(&mut *out, &*c, ir, sa);
         } else if sk == ir_st_store() {
-            // sa = addr_ex, sb = val_ex, sc = byte_size, sd = compound_op
-            if sd == 0 {
+            // sa = addr_ex, sb = val_ex, sc = byte_size, sd = packed(compound_op, is_signed)
+            let cop = ir_store_compound_op(sd);
+            let is_signed = ir_store_is_signed(sd);
+            if cop == 0 {
                 // Keep addr on Wasm operand stack across sb evaluation so nested exprs (e.g. box_new) cannot clobber it
                 wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
                 bb_push_byte(&mut *out, 167); // i32.wrap_i64
@@ -557,9 +579,9 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
                 bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);  // addr
                 bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
                 bb_push_byte(&mut *out, 167); // i32.wrap_i64
-                wasm_emit_load_op(&mut *out, sc, 1);
+                wasm_emit_load_op(&mut *out, sc, is_signed);
                 bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
-                wasm_emit_binop(&mut *out, sd);
+                wasm_emit_binop(&mut *out, cop, is_signed);
                 bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local);
                 bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
                 bb_push_byte(&mut *out, 167); // i32.wrap_i64
