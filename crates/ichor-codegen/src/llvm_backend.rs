@@ -3289,7 +3289,7 @@ impl<'a> FnEmitter<'a> {
                 if elem.is_float() {
                     let pred = match cmp_op {
                         BinaryOp::Eq => "oeq",
-                        BinaryOp::Ne => "one",
+                        BinaryOp::Ne => "une",
                         BinaryOp::Lt => "olt",
                         BinaryOp::Le => "ole",
                         BinaryOp::Gt => "ogt",
@@ -5821,7 +5821,7 @@ impl<'a> FnEmitter<'a> {
                 | BinaryOp::Ge => {
                     let pred = match op {
                         BinaryOp::Eq => "oeq",
-                        BinaryOp::Ne => "one",
+                        BinaryOp::Ne => "une",
                         BinaryOp::Lt => "olt",
                         BinaryOp::Le => "ole",
                         BinaryOp::Gt => "ogt",
@@ -7639,6 +7639,187 @@ mod tests {
             !multi_ir.contains("define internal noundef i64 @ichor_fn_helper_0("),
             "multi-CGU generate_llvm_ir_for_cgu_target must not internalize regular functions:\n{}",
             multi_ir
+        );
+    }
+
+    #[test]
+    fn scalar_float_inequality_emits_unordered_fcmp_une() {
+        let make_cmp_fn = |name: &str, ty: Type, op: BinaryOp, fast_math: bool| MirFunction {
+            name: name.to_string(),
+            params: vec![1, 2],
+            return_type: Type::Bool,
+            multiversion: None,
+            fast_math,
+            locals: vec![
+                LocalDecl {
+                    id: 0,
+                    name: "_ret".to_string(),
+                    ty: Type::Bool,
+                    alias: AliasMeta::default(),
+                },
+                LocalDecl {
+                    id: 1,
+                    name: "a".to_string(),
+                    ty: ty.clone(),
+                    alias: AliasMeta::default(),
+                },
+                LocalDecl {
+                    id: 2,
+                    name: "b".to_string(),
+                    ty,
+                    alias: AliasMeta::default(),
+                },
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(0),
+                    Rvalue::Binary(
+                        op,
+                        Operand::Copy(Place::Local(1)),
+                        Operand::Copy(Place::Local(2)),
+                    ),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        let mir = MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![
+                make_cmp_fn("ne_f32", Type::F32, BinaryOp::Ne, false),
+                make_cmp_fn("ne_f64", Type::F64, BinaryOp::Ne, false),
+                make_cmp_fn("ne_f64_fast", Type::F64, BinaryOp::Ne, true),
+                make_cmp_fn("eq_f64", Type::F64, BinaryOp::Eq, false),
+            ],
+        };
+
+        let cgus = generate_llvm_ir_cgus(&mir, &TargetConfig::default(), false, Some(1));
+        assert_eq!(cgus.len(), 1);
+        let ir = &cgus[0];
+
+        assert!(
+            ir.contains("fcmp une float"),
+            "scalar f32 != must emit unordered fcmp une:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("fcmp une double"),
+            "scalar f64 != must emit unordered fcmp une:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("fcmp oeq double"),
+            "scalar f64 == must remain ordered fcmp oeq:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("fcmp one"),
+            "scalar float != must never emit ordered fcmp one:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("fcmp nnan"),
+            "fcmp must not attach nnan flags even in fast-math functions:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn simd_float_inequality_emits_unordered_fcmp_une() {
+        let make_simd_cmp_fn = |name: &str, elem: Type, lanes: usize, op: BinaryOp| {
+            let vec_ty = Type::Simd {
+                elem: Box::new(elem),
+                lanes,
+            };
+            let mask_ty = Type::Simd {
+                elem: Box::new(Type::Bool),
+                lanes,
+            };
+            MirFunction {
+                name: name.to_string(),
+                params: vec![1, 2],
+                return_type: mask_ty.clone(),
+                multiversion: None,
+                fast_math: false,
+                locals: vec![
+                    LocalDecl {
+                        id: 0,
+                        name: "_ret".to_string(),
+                        ty: mask_ty,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 1,
+                        name: "a".to_string(),
+                        ty: vec_ty.clone(),
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 2,
+                        name: "b".to_string(),
+                        ty: vec_ty.clone(),
+                        alias: AliasMeta::default(),
+                    },
+                ],
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::SimdOp(Box::new(SimdOp::Cmp {
+                            op,
+                            lhs: Operand::Copy(Place::Local(1)),
+                            rhs: Operand::Copy(Place::Local(2)),
+                            vec_ty,
+                        })),
+                    )],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            }
+        };
+
+        let mir = MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![
+                make_simd_cmp_fn("simd_ne_f32x4", Type::F32, 4, BinaryOp::Ne),
+                make_simd_cmp_fn("simd_ne_f64x2", Type::F64, 2, BinaryOp::Ne),
+                make_simd_cmp_fn("simd_eq_f32x4", Type::F32, 4, BinaryOp::Eq),
+            ],
+        };
+
+        let cgus = generate_llvm_ir_cgus(&mir, &TargetConfig::default(), false, Some(1));
+        assert_eq!(cgus.len(), 1);
+        let ir = &cgus[0];
+
+        assert!(
+            ir.contains("fcmp une <4 x float>"),
+            "SIMD f32x4 != must emit unordered fcmp une:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("fcmp une <2 x double>"),
+            "SIMD f64x2 != must emit unordered fcmp une:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("fcmp oeq <4 x float>"),
+            "SIMD f32x4 == must remain ordered fcmp oeq:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("fcmp one"),
+            "SIMD float != must never emit ordered fcmp one:\n{}",
+            ir
         );
     }
 }

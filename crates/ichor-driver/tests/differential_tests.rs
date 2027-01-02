@@ -718,3 +718,135 @@ fn diff_simd_unary_not_across_backends() {
     }
 }
 
+#[test]
+fn diff_scalar_and_simd_float_inequality_nan_ieee754_across_backends() {
+    let scalar_src = r#"
+        fn cmp_f64_ne(a: f64, b: f64) -> bool {
+            return a != b;
+        }
+        fn cmp_f64_eq(a: f64, b: f64) -> bool {
+            return a == b;
+        }
+        fn cmp_f32_ne(a: f32, b: f32) -> bool {
+            return a != b;
+        }
+        fn main() {
+            let zero: f64 = 0.0;
+            let neg_zero: f64 = -0.0;
+            let one: f64 = 1.0;
+            let two: f64 = 2.0;
+            let nan: f64 = zero / zero;
+            let inf: f64 = one / zero;
+            let neg_inf: f64 = -one / zero;
+
+            println_bool(cmp_f64_ne(nan, nan));
+            println_bool(cmp_f64_ne(nan, zero));
+            println_bool(cmp_f64_ne(zero, nan));
+            println_bool(cmp_f64_ne(neg_zero, zero));
+            println_bool(cmp_f64_ne(inf, inf));
+            println_bool(cmp_f64_ne(neg_inf, inf));
+            println_bool(cmp_f64_ne(one, one));
+            println_bool(cmp_f64_ne(one, two));
+            println_bool(cmp_f64_eq(nan, nan));
+
+            let f0: f32 = 0.0 as f32;
+            let fn0: f32 = -0.0 as f32;
+            let f1: f32 = 1.0 as f32;
+            let fnan: f32 = f0 / f0;
+            let finf: f32 = f1 / f0;
+            println_bool(cmp_f32_ne(fnan, fnan));
+            println_bool(cmp_f32_ne(fnan, f0));
+            println_bool(cmp_f32_ne(fn0, f0));
+            println_bool(cmp_f32_ne(finf, finf));
+            println_bool(cmp_f32_ne(f1, f0));
+        }
+    "#;
+
+    let expected_scalar = "\
+true
+true
+true
+false
+false
+true
+false
+true
+false
+true
+true
+false
+false
+true
+";
+
+    for (backend, opt_level) in [
+        (Backend::Auto, 0),      // --dev
+        (Backend::Cranelift, 0), // --backend=cranelift
+        (Backend::Llvm, 0),      // --backend=llvm
+        (Backend::Llvm, 3),      // --release
+        (Backend::C, 2),         // --backend=c
+    ] {
+        let (code, stdout) = compile_and_run_with(scalar_src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?} -O{}", backend, opt_level);
+        assert_eq!(
+            stdout, expected_scalar,
+            "scalar float != mismatch on {:?} -O{}",
+            backend, opt_level
+        );
+    }
+
+    let simd_src = r#"
+        fn main() {
+            let z32: f32 = 0.0 as f32;
+            let nz32: f32 = -0.0 as f32;
+            let o32: f32 = 1.0 as f32;
+            let nan32: f32 = z32 / z32;
+            let inf32: f32 = o32 / z32;
+
+            // Lane 0: nan != nan -> true (bit 0 = 1)
+            // Lane 1: nan != 0.0 -> true (bit 1 = 2)
+            // Lane 2: -0.0 != 0.0 -> false (bit 2 = 0)
+            // Lane 3: inf != inf -> false (bit 3 = 0)
+            let a32 = Simd<f32, 4>::from_array([nan32, nan32, nz32, inf32]);
+            let b32 = Simd<f32, 4>::from_array([nan32, z32, z32, inf32]);
+            let m32 = simd_ne(a32, b32);
+            println_i64(simd_bitmask(m32) as i64);
+
+            // Lane 0: 1.0 != 2.0 -> true (bit 0 = 1)
+            // Lane 1: 1.0 != 1.0 -> false (bit 1 = 0)
+            // Lane 2: 0.0 != nan -> true (bit 2 = 4)
+            // Lane 3: -inf != inf -> true (bit 3 = 8)
+            let c32 = Simd<f32, 4>::from_array([1.0 as f32, 1.0 as f32, z32, -inf32]);
+            let d32 = Simd<f32, 4>::from_array([2.0 as f32, 1.0 as f32, nan32, inf32]);
+            let m32_2 = simd_ne(c32, d32);
+            println_i64(simd_bitmask(m32_2) as i64);
+
+            let z64: f64 = 0.0;
+            let nan64: f64 = z64 / z64;
+            // Lane 0: nan != nan -> true (bit 0 = 1)
+            // Lane 1: 0.0 != -0.0 -> false (bit 1 = 0)
+            let a64 = Simd<f64, 2>::from_array([nan64, z64]);
+            let b64 = Simd<f64, 2>::from_array([nan64, -0.0]);
+            let m64 = simd_ne(a64, b64);
+            println_i64(simd_bitmask(m64) as i64);
+        }
+    "#;
+
+    let expected_simd = "3\n13\n1\n";
+
+    for (backend, opt_level) in [
+        (Backend::Auto, 0), // --dev
+        (Backend::Llvm, 0), // --backend=llvm
+        (Backend::Llvm, 3), // --release
+        (Backend::C, 2),    // --backend=c
+    ] {
+        let (code, stdout) = compile_and_run_with(simd_src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?} -O{}", backend, opt_level);
+        assert_eq!(
+            stdout, expected_simd,
+            "SIMD float != mismatch on {:?} -O{}",
+            backend, opt_level
+        );
+    }
+}
+
