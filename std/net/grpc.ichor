@@ -70,6 +70,10 @@ fn h2_err_frame_size_error() -> i64 { return 6; }
 fn h2_err_refused_stream() -> i64 { return 7; }
 fn h2_err_cancel() -> i64 { return 8; }
 fn h2_err_compression_error() -> i64 { return 9; }
+fn h2_err_enhance_your_calm() -> i64 { return 11; }
+
+fn h2_pending_queue_max_frames() -> i64 { return 256; }
+fn h2_pending_queue_max_bytes() -> i64 { return 4194304; }
 
 fn h2_stream_state_idle() -> i64 { return 0; }
 fn h2_stream_state_open() -> i64 { return 1; }
@@ -1978,9 +1982,13 @@ struct H2Conn {
     peer_max_concurrent_streams: i64,
     conn_send_window: i64,
     conn_recv_window: i64,
-    streams: BytesMut, // 40 bytes per stream: [stream_id, state, send_window, recv_window, rst_error_code]
+    streams: BytesMut, // 40 bytes per active stream: [stream_id, state, send_window, recv_window, rst_error_code]
+    stream_index: BytesMut, // open-addressing hash table: stream_index_cap * 16 bytes [stream_id, slot]
+    stream_index_cap: i64,
     stream_count: i64,
     active_stream_count: i64,
+    max_local_stream_id: i64,
+    max_remote_stream_id: i64,
     last_rst_stream_id: i64,
     last_rst_error_code: i64,
     peer_settings_received: bool,
@@ -1991,10 +1999,33 @@ struct H2Conn {
     last_error_code: i64,
     pings_handled: i64,
     decode_tbl: HpackDynTable,
+    pending_meta: BytesMut, // 40 bytes per queued frame: [frame_type, flags, stream_id, payload_offset, payload_len]
+    pending_data: BytesMut,
+    pending_head_idx: i64,
+    pending_tail_idx: i64,
+    pending_frame_count: i64,
+    pending_bytes: i64,
+    bypass_pending: bool,
+}
+
+fn h2_stream_index_zero_init(buf: &mut BytesMut, cap: i64) {
+    let mut i = 0;
+    let total_i64 = cap * 2;
+    while i < total_i64 {
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(buf.ptr, i, 0); }
+        i += 1;
+    }
+    bytes_mut_set_len(&mut *buf, cap * 16);
 }
 
 fn h2_conn_new() -> H2Conn {
     let st = bytes_mut_with_capacity(640);
+    let init_cap = 64;
+    let mut sidx = bytes_mut_with_capacity(init_cap * 16);
+    h2_stream_index_zero_init(&mut sidx.buf, init_cap);
+    let pm = bytes_mut_with_capacity(320);
+    let pd = bytes_mut_with_capacity(512);
     return H2Conn {
         local_max_frame_size: h2_default_max_frame_size(),
         peer_max_frame_size: h2_default_max_frame_size(),
@@ -2006,8 +2037,12 @@ fn h2_conn_new() -> H2Conn {
         conn_send_window: h2_default_window_size(),
         conn_recv_window: h2_default_window_size(),
         streams: st.buf,
+        stream_index: sidx.buf,
+        stream_index_cap: init_cap,
         stream_count: 0,
         active_stream_count: 0,
+        max_local_stream_id: 0,
+        max_remote_stream_id: 0,
         last_rst_stream_id: 0,
         last_rst_error_code: 0,
         peer_settings_received: false,
@@ -2018,11 +2053,21 @@ fn h2_conn_new() -> H2Conn {
         last_error_code: 0,
         pings_handled: 0,
         decode_tbl: hpack_dyn_new(4096),
+        pending_meta: pm.buf,
+        pending_data: pd.buf,
+        pending_head_idx: 0,
+        pending_tail_idx: 0,
+        pending_frame_count: 0,
+        pending_bytes: 0,
+        bypass_pending: false,
     };
 }
 
 fn h2_conn_free(conn: H2Conn) {
     bytes_mut_free(conn.streams);
+    bytes_mut_free(conn.stream_index);
+    bytes_mut_free(conn.pending_meta);
+    bytes_mut_free(conn.pending_data);
     hpack_dyn_free(conn.decode_tbl);
 }
 
@@ -2032,19 +2077,171 @@ fn h2_stream_is_active_state(st: i64) -> bool {
         || st == h2_stream_state_half_closed_remote();
 }
 
-fn h2_conn_stream_find(conn: &H2Conn, stream_id: i64) -> i64 {
-    if stream_id <= 0 {
+fn h2_stream_index_hash(stream_id: i64, mask: i64) -> i64 {
+    return ((stream_id * 2654435761) ^ (stream_id >> 16)) & mask;
+}
+
+fn h2_stream_index_put_raw(idx_ptr: u64, cap: i64, stream_id: i64, slot: i64) {
+    let mask = cap - 1;
+    let mut b = h2_stream_index_hash(stream_id, mask);
+    let mut probes = 0;
+    while probes < cap {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let k = unsafe { mem_read_i64(idx_ptr, b * 2) };
+        if k == 0 || k == stream_id {
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(idx_ptr, b * 2, stream_id); }
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(idx_ptr, b * 2 + 1, slot); }
+            return;
+        }
+        b = (b + 1) & mask;
+        probes += 1;
+    }
+}
+
+fn h2_stream_index_grow(conn: &mut H2Conn) -> i64 {
+    let new_cap = conn.stream_index_cap * 2;
+    let need_bytes = new_cap * 16;
+    bytes_mut_clear(&mut conn.stream_index);
+    if bytes_mut_try_reserve(&mut conn.stream_index, need_bytes) != 0 {
         return -1;
     }
+    h2_stream_index_zero_init(&mut conn.stream_index, new_cap);
+    conn.stream_index_cap = new_cap;
     let mut i = 0;
     while i < conn.stream_count {
         // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-        if (unsafe { mem_read_i64(conn.streams.ptr, i * 5) }) == stream_id {
-            return i;
-        }
+        let sid = unsafe { mem_read_i64(conn.streams.ptr, i * 5) };
+        h2_stream_index_put_raw(conn.stream_index.ptr, new_cap, sid, i);
         i += 1;
     }
+    return 0;
+}
+
+fn h2_stream_index_del(conn: &mut H2Conn, stream_id: i64) {
+    let cap = conn.stream_index_cap;
+    if cap <= 0 {
+        return;
+    }
+    let mask = cap - 1;
+    let mut b = h2_stream_index_hash(stream_id, mask);
+    let mut probes = 0;
+    let mut found = -1;
+    while probes < cap {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let k = unsafe { mem_read_i64(conn.stream_index.ptr, b * 2) };
+        if k == 0 {
+            return;
+        }
+        if k == stream_id {
+            found = b;
+            break;
+        }
+        b = (b + 1) & mask;
+        probes += 1;
+    }
+    if found < 0 {
+        return;
+    }
+    let mut hole = found;
+    let mut cur = (hole + 1) & mask;
+    let mut shift_guard = 0;
+    while shift_guard < cap {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let ck = unsafe { mem_read_i64(conn.stream_index.ptr, cur * 2) };
+        if ck == 0 {
+            break;
+        }
+        let home = h2_stream_index_hash(ck, mask);
+        if ((hole - home) & mask) < ((cur - home) & mask) {
+            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+            let cv = unsafe { mem_read_i64(conn.stream_index.ptr, cur * 2 + 1) };
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(conn.stream_index.ptr, hole * 2, ck); }
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(conn.stream_index.ptr, hole * 2 + 1, cv); }
+            hole = cur;
+        }
+        cur = (cur + 1) & mask;
+        shift_guard += 1;
+    }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.stream_index.ptr, hole * 2, 0); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.stream_index.ptr, hole * 2 + 1, 0); }
+}
+
+fn h2_conn_stream_find(conn: &H2Conn, stream_id: i64) -> i64 {
+    if stream_id <= 0 || conn.stream_index_cap <= 0 {
+        return -1;
+    }
+    let cap = conn.stream_index_cap;
+    let mask = cap - 1;
+    let mut b = h2_stream_index_hash(stream_id, mask);
+    let mut probes = 0;
+    while probes < cap {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let k = unsafe { mem_read_i64(conn.stream_index.ptr, b * 2) };
+        if k == 0 {
+            return -1;
+        }
+        if k == stream_id {
+            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+            return unsafe { mem_read_i64(conn.stream_index.ptr, b * 2 + 1) };
+        }
+        b = (b + 1) & mask;
+        probes += 1;
+    }
     return -1;
+}
+
+fn h2_conn_stream_was_seen(conn: &H2Conn, stream_id: i64) -> bool {
+    if stream_id <= 0 {
+        return false;
+    }
+    if h2_conn_stream_find(conn, stream_id) >= 0 {
+        return true;
+    }
+    if conn.max_local_stream_id > 0
+        && (stream_id & 1) == (conn.max_local_stream_id & 1)
+        && stream_id <= conn.max_local_stream_id
+    {
+        return true;
+    }
+    if conn.max_remote_stream_id > 0
+        && (stream_id & 1) == (conn.max_remote_stream_id & 1)
+        && stream_id <= conn.max_remote_stream_id
+    {
+        return true;
+    }
+    return false;
+}
+
+fn h2_conn_stream_reclaim(conn: &mut H2Conn, slot: i64) {
+    if slot < 0 || slot >= conn.stream_count {
+        return;
+    }
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let removed_sid = unsafe { mem_read_i64(conn.streams.ptr, slot * 5) };
+    h2_stream_index_del(&mut *conn, removed_sid);
+    let last = conn.stream_count - 1;
+    if slot < last {
+        let mut f = 0;
+        while f < 5 {
+            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+            let v = unsafe { mem_read_i64(conn.streams.ptr, last * 5 + f) };
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + f, v); }
+            f += 1;
+        }
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let moved_sid = unsafe { mem_read_i64(conn.streams.ptr, slot * 5) };
+        h2_stream_index_put_raw(conn.stream_index.ptr, conn.stream_index_cap, moved_sid, slot);
+    }
+    conn.stream_count = last;
+    conn.active_stream_count = last;
+    bytes_mut_set_len(&mut conn.streams, last * 40);
 }
 
 fn h2_conn_stream_ensure(conn: &mut H2Conn, stream_id: i64) -> i64 {
@@ -2054,6 +2251,11 @@ fn h2_conn_stream_ensure(conn: &mut H2Conn, stream_id: i64) -> i64 {
     let existing = h2_conn_stream_find(&*conn, stream_id);
     if existing >= 0 {
         return existing;
+    }
+    if (conn.stream_count + 1) * 2 >= conn.stream_index_cap {
+        if h2_stream_index_grow(&mut *conn) != 0 {
+            return -1;
+        }
     }
     if bytes_mut_try_reserve(&mut conn.streams, 40) != 0 {
         return -1;
@@ -2070,24 +2272,21 @@ fn h2_conn_stream_ensure(conn: &mut H2Conn, stream_id: i64) -> i64 {
     unsafe { mem_write_i64(conn.streams.ptr, base + 3, conn.local_initial_window_size); }
     // SAFETY: Writes an `i64` element within validated writable buffer bounds.
     unsafe { mem_write_i64(conn.streams.ptr, base + 4, 0); }
+    h2_stream_index_put_raw(conn.stream_index.ptr, conn.stream_index_cap, stream_id, slot);
     conn.stream_count += 1;
-    conn.active_stream_count += 1;
+    conn.active_stream_count = conn.stream_count;
     let new_streams_len = conn.stream_count * 40;
     bytes_mut_set_len(&mut conn.streams, new_streams_len);
     return slot;
 }
 
 fn h2_conn_stream_set_state(conn: &mut H2Conn, slot: i64, new_state: i64) {
-    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-    let old_state = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 1) };
-    let was_active = h2_stream_is_active_state(old_state);
-    let is_active = h2_stream_is_active_state(new_state);
-    if was_active && !is_active {
-        if conn.active_stream_count > 0 {
-            conn.active_stream_count -= 1;
-        }
-    } else if !was_active && is_active {
-        conn.active_stream_count += 1;
+    if slot < 0 || slot >= conn.stream_count {
+        return;
+    }
+    if !h2_stream_is_active_state(new_state) {
+        h2_conn_stream_reclaim(&mut *conn, slot);
+        return;
     }
     // SAFETY: Writes an `i64` element within validated writable buffer bounds.
     unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 1, new_state); }
@@ -2096,6 +2295,12 @@ fn h2_conn_stream_set_state(conn: &mut H2Conn, slot: i64, new_state: i64) {
 fn h2_conn_stream_state(conn: &H2Conn, stream_id: i64) -> i64 {
     let slot = h2_conn_stream_find(conn, stream_id);
     if slot < 0 {
+        if stream_id > 0 && conn.last_rst_stream_id == stream_id {
+            return h2_stream_state_reset();
+        }
+        if h2_conn_stream_was_seen(conn, stream_id) {
+            return h2_stream_state_closed();
+        }
         return h2_stream_state_idle();
     }
     // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
@@ -2141,25 +2346,227 @@ fn h2_conn_stream_set_recv_window(conn: &mut H2Conn, stream_id: i64, win: i64) -
 }
 
 fn h2_conn_stream_is_reset(conn: &H2Conn, stream_id: i64) -> bool {
-    let slot = h2_conn_stream_find(conn, stream_id);
-    if slot < 0 {
+    if stream_id <= 0 {
         return false;
     }
-    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-    return (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 1) }) == h2_stream_state_reset();
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot >= 0 {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        return (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 1) }) == h2_stream_state_reset();
+    }
+    return conn.last_rst_stream_id == stream_id;
 }
 
 fn h2_conn_stream_rst_error(conn: &H2Conn, stream_id: i64) -> i64 {
-    let slot = h2_conn_stream_find(conn, stream_id);
-    if slot < 0 {
+    if stream_id <= 0 {
         return 0;
     }
-    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-    return unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 4) };
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot >= 0 {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        return unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 4) };
+    }
+    if conn.last_rst_stream_id == stream_id {
+        return conn.last_rst_error_code;
+    }
+    return 0;
 }
 
 fn h2_conn_active_streams(conn: &H2Conn) -> i64 {
     return conn.active_stream_count;
+}
+
+fn h2_conn_pending_count(conn: &H2Conn) -> i64 {
+    return conn.pending_frame_count;
+}
+
+fn h2_conn_pending_compact(conn: &mut H2Conn) {
+    if conn.pending_frame_count <= 0 {
+        conn.pending_head_idx = 0;
+        conn.pending_tail_idx = 0;
+        conn.pending_frame_count = 0;
+        conn.pending_bytes = 0;
+        bytes_mut_clear(&mut conn.pending_meta);
+        bytes_mut_clear(&mut conn.pending_data);
+        return;
+    }
+    if conn.pending_head_idx < 64 {
+        return;
+    }
+    let count = conn.pending_frame_count;
+    let mut new_data = bytes_mut_with_capacity(conn.pending_bytes + 64);
+    let mut i = 0;
+    while i < count {
+        let src_idx = conn.pending_head_idx + i;
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let ft = unsafe { mem_read_i64(conn.pending_meta.ptr, src_idx * 5 + 0) };
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let fl = unsafe { mem_read_i64(conn.pending_meta.ptr, src_idx * 5 + 1) };
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let sid = unsafe { mem_read_i64(conn.pending_meta.ptr, src_idx * 5 + 2) };
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let off = unsafe { mem_read_i64(conn.pending_meta.ptr, src_idx * 5 + 3) };
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        let plen = unsafe { mem_read_i64(conn.pending_meta.ptr, src_idx * 5 + 4) };
+        let new_off = bytes_mut_len(&new_data.buf);
+        if plen > 0 {
+            let old_s = bytes_mut_as_slice(&conn.pending_data);
+            let sub = slice_subslice(&old_s, off, off + plen);
+            let _ = bytes_mut_put_slice(&mut new_data.buf, &sub);
+        }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(conn.pending_meta.ptr, i * 5 + 0, ft); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(conn.pending_meta.ptr, i * 5 + 1, fl); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(conn.pending_meta.ptr, i * 5 + 2, sid); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(conn.pending_meta.ptr, i * 5 + 3, new_off); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(conn.pending_meta.ptr, i * 5 + 4, plen); }
+        i += 1;
+    }
+    bytes_mut_clear(&mut conn.pending_data);
+    let nd_s = bytes_mut_as_slice(&new_data.buf);
+    if nd_s.len > 0 {
+        let _ = bytes_mut_put_slice(&mut conn.pending_data, &nd_s);
+    }
+    bytes_mut_free(new_data.buf);
+    conn.pending_head_idx = 0;
+    conn.pending_tail_idx = count;
+    let new_meta_len = count * 40;
+    bytes_mut_set_len(&mut conn.pending_meta, new_meta_len);
+}
+
+// Enqueues an incoming application frame into H2Conn's bounded FIFO queue.
+// Returns 0 on success, -2 if queue frame/byte cap is exceeded (sets ENHANCE_YOUR_CALM), or -1 on OOM.
+fn h2_conn_pending_push(conn: &mut H2Conn, f: &H2Frame) -> i64 {
+    if conn.pending_frame_count + 1 > h2_pending_queue_max_frames()
+        || conn.pending_bytes + f.payload.len > h2_pending_queue_max_bytes()
+    {
+        conn.last_error_code = h2_err_enhance_your_calm();
+        return -2;
+    }
+    h2_conn_pending_compact(&mut *conn);
+    let data_off = bytes_mut_len(&conn.pending_data);
+    if f.payload.len > 0 {
+        if bytes_mut_put_slice(&mut conn.pending_data, &f.payload) != 0 {
+            return -1;
+        }
+    }
+    if bytes_mut_try_reserve(&mut conn.pending_meta, 40) != 0 {
+        bytes_mut_set_len(&mut conn.pending_data, data_off);
+        return -1;
+    }
+    let idx = conn.pending_tail_idx;
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.pending_meta.ptr, idx * 5 + 0, f.frame_type); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.pending_meta.ptr, idx * 5 + 1, f.flags); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.pending_meta.ptr, idx * 5 + 2, f.stream_id); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.pending_meta.ptr, idx * 5 + 3, data_off); }
+    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+    unsafe { mem_write_i64(conn.pending_meta.ptr, idx * 5 + 4, f.payload.len); }
+    conn.pending_tail_idx = idx + 1;
+    conn.pending_frame_count += 1;
+    conn.pending_bytes += f.payload.len;
+    let new_meta_len = conn.pending_tail_idx * 40;
+    bytes_mut_set_len(&mut conn.pending_meta, new_meta_len);
+    return 0;
+}
+
+fn h2_conn_pending_pop_at(conn: &mut H2Conn, meta_idx: i64, scratch: &mut BytesMut) -> H2Frame {
+    if conn.pending_frame_count <= 0
+        || meta_idx < conn.pending_head_idx
+        || meta_idx >= conn.pending_tail_idx
+    {
+        return h2_invalid_frame();
+    }
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let ftype = unsafe { mem_read_i64(conn.pending_meta.ptr, meta_idx * 5 + 0) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let flags = unsafe { mem_read_i64(conn.pending_meta.ptr, meta_idx * 5 + 1) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let sid = unsafe { mem_read_i64(conn.pending_meta.ptr, meta_idx * 5 + 2) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let off = unsafe { mem_read_i64(conn.pending_meta.ptr, meta_idx * 5 + 3) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let plen = unsafe { mem_read_i64(conn.pending_meta.ptr, meta_idx * 5 + 4) };
+
+    bytes_mut_clear(&mut *scratch);
+    if plen > 0 {
+        let data_s = bytes_mut_as_slice(&conn.pending_data);
+        let sub = slice_subslice(&data_s, off, off + plen);
+        if bytes_mut_put_slice(&mut *scratch, &sub) != 0 {
+            return h2_invalid_frame();
+        }
+    }
+
+    if meta_idx == conn.pending_head_idx {
+        conn.pending_head_idx += 1;
+    } else {
+        let mut j = meta_idx;
+        while j + 1 < conn.pending_tail_idx {
+            let mut k = 0;
+            while k < 5 {
+                // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+                let v = unsafe { mem_read_i64(conn.pending_meta.ptr, (j + 1) * 5 + k) };
+                // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                unsafe { mem_write_i64(conn.pending_meta.ptr, j * 5 + k, v); }
+                k += 1;
+            }
+            j += 1;
+        }
+        conn.pending_tail_idx -= 1;
+        let new_meta_len = conn.pending_tail_idx * 40;
+        bytes_mut_set_len(&mut conn.pending_meta, new_meta_len);
+    }
+    conn.pending_frame_count -= 1;
+    conn.pending_bytes -= plen;
+    if conn.pending_frame_count <= 0 {
+        conn.pending_head_idx = 0;
+        conn.pending_tail_idx = 0;
+        conn.pending_frame_count = 0;
+        conn.pending_bytes = 0;
+        bytes_mut_clear(&mut conn.pending_meta);
+        bytes_mut_clear(&mut conn.pending_data);
+    }
+    return H2Frame {
+        valid: true,
+        frame_type: ftype,
+        flags: flags,
+        stream_id: sid,
+        payload: bytes_mut_as_slice(&*scratch),
+    };
+}
+
+fn h2_conn_pending_pop(conn: &mut H2Conn, scratch: &mut BytesMut) -> H2Frame {
+    if conn.pending_frame_count <= 0 {
+        return h2_invalid_frame();
+    }
+    let head = conn.pending_head_idx;
+    return h2_conn_pending_pop_at(&mut *conn, head, &mut *scratch);
+}
+
+fn h2_conn_pending_pop_for_stream(
+    conn: &mut H2Conn,
+    stream_id: i64,
+    scratch: &mut BytesMut,
+) -> H2Frame {
+    if conn.pending_frame_count <= 0 {
+        return h2_invalid_frame();
+    }
+    let mut i = conn.pending_head_idx;
+    while i < conn.pending_tail_idx {
+        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+        if (unsafe { mem_read_i64(conn.pending_meta.ptr, i * 5 + 2) }) == stream_id {
+            return h2_conn_pending_pop_at(&mut *conn, i, &mut *scratch);
+        }
+        i += 1;
+    }
+    return h2_invalid_frame();
 }
 
 fn h2_conn_stream_on_recv_headers(conn: &mut H2Conn, stream_id: i64, end_stream: bool) -> i64 {
@@ -2179,11 +2586,15 @@ fn h2_conn_stream_on_recv_headers(conn: &mut H2Conn, stream_id: i64, end_stream:
     if slot < 0 {
         return -1;
     }
+    if existing < 0 && stream_id > conn.max_remote_stream_id {
+        conn.max_remote_stream_id = stream_id;
+    }
     if end_stream {
         // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
         let cur_st = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 1) };
         if cur_st == h2_stream_state_half_closed_local() {
             h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+            return 0;
         } else if cur_st == h2_stream_state_open() {
             h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_remote());
         }
@@ -2208,11 +2619,15 @@ fn h2_conn_stream_on_send_headers(conn: &mut H2Conn, stream_id: i64, end_stream:
     if slot < 0 {
         return -1;
     }
+    if existing < 0 && stream_id > conn.max_local_stream_id {
+        conn.max_local_stream_id = stream_id;
+    }
     if end_stream {
         // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
         let cur_st = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 1) };
         if cur_st == h2_stream_state_half_closed_remote() {
             h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+            return 0;
         } else if cur_st == h2_stream_state_open() {
             h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_local());
         }
@@ -2357,8 +2772,12 @@ fn h2_conn_process_control_state(conn: &mut H2Conn, f: &H2Frame) -> i64 {
             }
             conn.conn_send_window += inc;
         } else {
-            let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+            let slot = h2_conn_stream_find(&*conn, f.stream_id);
             if slot < 0 {
+                if h2_conn_stream_was_seen(&*conn, f.stream_id) {
+                    return 1;
+                }
+                conn.last_error_code = h2_err_protocol_error();
                 return -1;
             }
             // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
@@ -2399,6 +2818,7 @@ fn h2_conn_process_control_state(conn: &mut H2Conn, f: &H2Frame) -> i64 {
     }
     if f.frame_type == h2_frame_rst_stream() {
         if f.stream_id <= 0 || f.payload.len != 4 {
+            conn.last_error_code = h2_err_protocol_error();
             return -1;
         }
         // SAFETY: Reads an initialized byte within validated container bounds.
@@ -2409,12 +2829,17 @@ fn h2_conn_process_control_state(conn: &mut H2Conn, f: &H2Frame) -> i64 {
             | ((unsafe { buf_read_u8(f.payload.ptr, 2) }) << 8)
         // SAFETY: Reads an initialized byte within validated container bounds.
             | (unsafe { buf_read_u8(f.payload.ptr, 3) });
-        let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
-        if slot >= 0 {
-            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_reset());
-            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
-            unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 4, ec); }
+        let slot = h2_conn_stream_find(&*conn, f.stream_id);
+        if slot < 0 {
+            if h2_conn_stream_was_seen(&*conn, f.stream_id) {
+                conn.last_rst_stream_id = f.stream_id;
+                conn.last_rst_error_code = ec;
+                return 1;
+            }
+            conn.last_error_code = h2_err_protocol_error();
+            return -1;
         }
+        h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_reset());
         conn.last_rst_stream_id = f.stream_id;
         conn.last_rst_error_code = ec;
         return 1;
@@ -2448,7 +2873,7 @@ fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Fra
 // SETTINGS, PING, WINDOW_UPDATE, PRIORITY, GOAWAY, and RST_STREAM along the way,
 // reassembling CONTINUATION frames for HEADERS without END_HEADERS, enforcing receive
 // flow control windows, and sending connection + stream WINDOW_UPDATE frames upon valid DATA.
-fn h2_conn_next_app_frame_timeout(
+fn h2_conn_next_app_frame_from_wire_timeout(
     conn: &mut H2Conn,
     stream: &TcpStream,
     scratch: &mut BytesMut,
@@ -2614,18 +3039,36 @@ fn h2_conn_next_app_frame_timeout(
     return h2_invalid_frame();
 }
 
+fn h2_conn_next_app_frame_timeout(
+    conn: &mut H2Conn,
+    stream: &TcpStream,
+    scratch: &mut BytesMut,
+    timeout_ms: i64,
+) -> H2Frame {
+    if conn.pending_frame_count > 0 {
+        return h2_conn_pending_pop(&mut *conn, &mut *scratch);
+    }
+    return h2_conn_next_app_frame_from_wire_timeout(&mut *conn, stream, &mut *scratch, timeout_ms);
+}
+
 fn h2_conn_next_app_frame(conn: &mut H2Conn, stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
     return h2_conn_next_app_frame_timeout(&mut *conn, stream, &mut *scratch, 0);
 }
 
 // Reads one or more HTTP/2 DATA frames on `stream_id` into `lpm_acc` until a complete gRPC LPM
-// message is buffered. Returns 1 when a full LPM message is ready, 0 on END_STREAM with no message,
-// or -1 on protocol/transport error.
-fn grpc_read_lpm_message(
+// message is buffered. Checks `H2Conn`'s pending frame queue first, re-queues frames belonging to
+// other streams, and surfaces Trailers-Only / trailing HEADERS+END_STREAM frames via `trailers_out`.
+// Returns:
+//   1  : full LPM message is ready in `lpm_acc`
+//   2  : HEADERS with END_STREAM received on `stream_id` (header block written to `trailers_out`)
+//   0  : DATA with END_STREAM and no remaining message
+//  -1  : protocol/transport error
+fn grpc_read_lpm_message_with_trailers(
     conn: &mut H2Conn,
     stream: &TcpStream,
     stream_id: i64,
     lpm_acc: &mut BytesMut,
+    trailers_out: &mut BytesMut,
     scratch: &mut BytesMut,
 ) -> i64 {
     let mut guard = 0;
@@ -2635,11 +3078,40 @@ fn grpc_read_lpm_message(
         if msg.valid {
             return 1;
         }
-        let f = h2_conn_next_app_frame(&mut *conn, stream, &mut *scratch);
+        let mut f = h2_conn_pending_pop_for_stream(&mut *conn, stream_id, &mut *scratch);
+        if !f.valid {
+            f = h2_conn_next_app_frame_from_wire_timeout(&mut *conn, stream, &mut *scratch, 0);
+        }
         if !f.valid {
             return -1;
         }
-        if f.frame_type != h2_frame_data() || f.stream_id != stream_id {
+        if f.stream_id != stream_id {
+            if f.frame_type == h2_frame_goaway() {
+                return -1;
+            }
+            let prc = h2_conn_pending_push(&mut *conn, &f);
+            if prc == -2 {
+                h2_send_goaway(stream, 0, h2_err_enhance_your_calm());
+                return -1;
+            }
+            if prc != 0 {
+                return -1;
+            }
+            guard += 1;
+            continue;
+        }
+        if f.frame_type == h2_frame_headers() && (f.flags & h2_flag_end_stream()) != 0 {
+            if bytes_mut_len(&*lpm_acc) > 0 {
+                return -1;
+            }
+            let hblk = h2_headers_frame_block(&f);
+            bytes_mut_clear(&mut *trailers_out);
+            if bytes_mut_put_slice(&mut *trailers_out, &hblk) != 0 {
+                return -1;
+            }
+            return 2;
+        }
+        if f.frame_type != h2_frame_data() {
             return -1;
         }
         let data_s = h2_data_frame_payload(&f);
@@ -2660,6 +3132,37 @@ fn grpc_read_lpm_message(
         guard += 1;
     }
     return -1;
+}
+
+// Reads one or more HTTP/2 DATA frames on `stream_id` into `lpm_acc` until a complete gRPC LPM
+// message is buffered. Returns 1 when a full LPM message is ready, 2 on HEADERS+END_STREAM
+// (with header block placed in `scratch`), 0 on DATA END_STREAM with no message, or -1 on error.
+fn grpc_read_lpm_message(
+    conn: &mut H2Conn,
+    stream: &TcpStream,
+    stream_id: i64,
+    lpm_acc: &mut BytesMut,
+    scratch: &mut BytesMut,
+) -> i64 {
+    let mut trailers_buf = bytes_mut_with_capacity(0);
+    let rc = grpc_read_lpm_message_with_trailers(
+        &mut *conn,
+        stream,
+        stream_id,
+        &mut *lpm_acc,
+        &mut trailers_buf.buf,
+        &mut *scratch,
+    );
+    if rc == 2 {
+        bytes_mut_clear(&mut *scratch);
+        let ts = bytes_mut_as_slice(&trailers_buf.buf);
+        if bytes_mut_put_slice(&mut *scratch, &ts) != 0 {
+            bytes_mut_free(trailers_buf.buf);
+            return -1;
+        }
+    }
+    bytes_mut_free(trailers_buf.buf);
+    return rc;
 }
 
 // Client step 1: send 24-byte HTTP/2 preface + client SETTINGS.
@@ -2743,7 +3246,8 @@ fn h2_server_handshake(conn: &mut H2Conn, stream: &TcpStream) -> i64 {
 
 // Sends `data` as one or more HTTP/2 DATA frames on `stream_id`, splitting by
 // `min(conn.peer_max_frame_size, min(conn.conn_send_window, conn.stream_send_window))`.
-// If the send window is exhausted (<= 0), waits for incoming WINDOW_UPDATE control frames.
+// If the send window is exhausted (<= 0), waits for incoming WINDOW_UPDATE control frames,
+// queueing any interleaved application frames into `H2Conn`'s bounded pending FIFO queue.
 fn h2_conn_send_data(
     conn: &mut H2Conn,
     stream: &TcpStream,
@@ -2765,24 +3269,36 @@ fn h2_conn_send_data(
         let wire_s = bytes_mut_as_slice(&wire.buf);
         let sent = tcp_write_all(stream, &wire_s);
         bytes_mut_free(wire.buf);
+        if sent > 0 && end_stream {
+            h2_conn_stream_on_send_end_stream(&mut *conn, stream_id);
+        }
         return sent;
     }
 
-    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
-    if slot < 0 {
+    if h2_conn_stream_ensure(&mut *conn, stream_id) < 0 {
         return -1;
+    }
+    if (conn.max_local_stream_id == 0 || (stream_id & 1) == (conn.max_local_stream_id & 1))
+        && stream_id > conn.max_local_stream_id
+    {
+        conn.max_local_stream_id = stream_id;
     }
     let mut offset = 0;
     let mut ctrl_scratch = bytes_mut_with_capacity(256);
     while offset < data.len {
+        let cur_slot = h2_conn_stream_find(&*conn, stream_id);
+        if cur_slot < 0 {
+            bytes_mut_free(ctrl_scratch.buf);
+            return -1;
+        }
         let mut avail_win = conn.conn_send_window;
         // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-        let cur_sw = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) };
+        let cur_sw = unsafe { mem_read_i64(conn.streams.ptr, cur_slot * 5 + 2) };
         if cur_sw < avail_win {
             avail_win = cur_sw;
         }
         let mut wait_guard = 0;
-        while avail_win <= 0 && wait_guard < 64 {
+        while avail_win <= 0 && wait_guard < 256 {
             let max_fs = conn.local_max_frame_size;
             let cf = h2_read_frame_tcp_limited(stream, &mut ctrl_scratch.buf, max_fs);
             if !cf.valid {
@@ -2790,13 +3306,102 @@ fn h2_conn_send_data(
                 return -1;
             }
             let handled = h2_conn_handle_control_frame(&mut *conn, stream, &cf);
-            if handled <= 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
+            if handled < 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
+                bytes_mut_free(ctrl_scratch.buf);
+                return -1;
+            }
+            if handled == 0 {
+                if cf.frame_type == h2_frame_continuation() {
+                    conn.last_error_code = h2_err_protocol_error();
+                    h2_send_goaway(stream, 0, h2_err_protocol_error());
+                    bytes_mut_free(ctrl_scratch.buf);
+                    return -1;
+                }
+                if cf.frame_type == h2_frame_headers() {
+                    let hrc = h2_conn_stream_on_recv_headers(
+                        &mut *conn,
+                        cf.stream_id,
+                        (cf.flags & h2_flag_end_stream()) != 0,
+                    );
+                    if hrc == -2 {
+                        h2_send_rst_stream(stream, cf.stream_id, h2_err_refused_stream());
+                    } else if hrc < 0 {
+                        bytes_mut_free(ctrl_scratch.buf);
+                        return -1;
+                    } else {
+                        let prc = h2_conn_pending_push(&mut *conn, &cf);
+                        if prc == -2 {
+                            h2_send_goaway(stream, 0, h2_err_enhance_your_calm());
+                            bytes_mut_free(ctrl_scratch.buf);
+                            return -1;
+                        }
+                        if prc != 0 {
+                            bytes_mut_free(ctrl_scratch.buf);
+                            return -1;
+                        }
+                    }
+                } else if cf.frame_type == h2_frame_data() {
+                    if cf.payload.len > 0 {
+                        let consumed = cf.payload.len;
+                        conn.conn_recv_window -= consumed;
+                        let rslot = h2_conn_stream_ensure(&mut *conn, cf.stream_id);
+                        let mut srw = conn.local_initial_window_size;
+                        if rslot >= 0 {
+                            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+                            srw = (unsafe { mem_read_i64(conn.streams.ptr, rslot * 5 + 3) }) - consumed;
+                            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                            unsafe { mem_write_i64(conn.streams.ptr, rslot * 5 + 3, srw); }
+                        }
+                        if conn.conn_recv_window < 0 || srw < 0 {
+                            conn.last_error_code = h2_err_flow_control_error();
+                            h2_send_goaway(stream, 0, h2_err_flow_control_error());
+                            bytes_mut_free(ctrl_scratch.buf);
+                            return -1;
+                        }
+                        h2_send_window_update(stream, 0, consumed);
+                        conn.conn_recv_window += consumed;
+                        if cf.stream_id > 0 {
+                            h2_send_window_update(stream, cf.stream_id, consumed);
+                            if rslot >= 0 {
+                                // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                                unsafe { mem_write_i64(conn.streams.ptr, rslot * 5 + 3, srw + consumed); }
+                            }
+                        }
+                    }
+                    if (cf.flags & h2_flag_end_stream()) != 0 {
+                        h2_conn_stream_on_recv_end_stream(&mut *conn, cf.stream_id);
+                    }
+                    let prc = h2_conn_pending_push(&mut *conn, &cf);
+                    if prc == -2 {
+                        h2_send_goaway(stream, 0, h2_err_enhance_your_calm());
+                        bytes_mut_free(ctrl_scratch.buf);
+                        return -1;
+                    }
+                    if prc != 0 {
+                        bytes_mut_free(ctrl_scratch.buf);
+                        return -1;
+                    }
+                } else {
+                    let prc = h2_conn_pending_push(&mut *conn, &cf);
+                    if prc == -2 {
+                        h2_send_goaway(stream, 0, h2_err_enhance_your_calm());
+                        bytes_mut_free(ctrl_scratch.buf);
+                        return -1;
+                    }
+                    if prc != 0 {
+                        bytes_mut_free(ctrl_scratch.buf);
+                        return -1;
+                    }
+                }
+            }
+            let next_slot = h2_conn_stream_find(&*conn, stream_id);
+            if next_slot < 0 {
                 bytes_mut_free(ctrl_scratch.buf);
                 return -1;
             }
             avail_win = conn.conn_send_window;
             // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-            let next_sw = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) };
+            let next_sw = unsafe { mem_read_i64(conn.streams.ptr, next_slot * 5 + 2) };
             if next_sw < avail_win {
                 avail_win = next_sw;
             }
@@ -2834,10 +3439,13 @@ fn h2_conn_send_data(
             return -1;
         }
         conn.conn_send_window -= chunk;
-        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-        let post_sw = (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) }) - chunk;
-        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
-        unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 2, post_sw); }
+        let post_slot = h2_conn_stream_find(&*conn, stream_id);
+        if post_slot >= 0 {
+            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+            let post_sw = (unsafe { mem_read_i64(conn.streams.ptr, post_slot * 5 + 2) }) - chunk;
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(conn.streams.ptr, post_slot * 5 + 2, post_sw); }
+        }
         total_wire += sent;
         offset += chunk;
     }
@@ -2894,6 +3502,14 @@ fn grpc_client_send_unary_conn_timeout(
     req_pb: &Slice,
     timeout_ms: i64,
 ) -> i64 {
+    if timeout_ms > 0 {
+        if tcp_set_timeout_ms(stream, timeout_ms) < 0 {
+            return -1;
+        }
+    }
+    if h2_conn_stream_on_send_headers(&mut *conn, stream_id, false) < 0 {
+        return -1;
+    }
     let empty_auth = slice_empty();
     let mut hdr_buf = bytes_mut_with_capacity(128);
     if grpc_encode_request_headers_with_timeout(
@@ -3116,35 +3732,45 @@ async fn h2_read_frame_async_limited(
     max_frame_size: i64,
 ) -> H2Frame {
     bytes_mut_clear(&mut *scratch);
-    if (await net_stream_read_exact_async(stream, &mut *scratch, 9)) != 9 {
-        return h2_invalid_frame();
-    }
-    let hdr_s = bytes_mut_as_slice(&*scratch);
-    // SAFETY: Reads an initialized byte within validated container bounds.
-    let len = ((unsafe { buf_read_u8(hdr_s.ptr, 0) }) << 16)
-    // SAFETY: Reads an initialized byte within validated container bounds.
-        | ((unsafe { buf_read_u8(hdr_s.ptr, 1) }) << 8)
-    // SAFETY: Reads an initialized byte within validated container bounds.
-        | (unsafe { buf_read_u8(hdr_s.ptr, 2) });
-    // SAFETY: Reads an initialized byte within validated container bounds.
-    let ftype = unsafe { buf_read_u8(hdr_s.ptr, 3) };
-    // SAFETY: Reads an initialized byte within validated container bounds.
-    let flags = unsafe { buf_read_u8(hdr_s.ptr, 4) };
-    // SAFETY: Reads an initialized byte within validated container bounds.
-    let sid = (((unsafe { buf_read_u8(hdr_s.ptr, 5) }) & 127) << 24)
-    // SAFETY: Reads an initialized byte within validated container bounds.
-        | ((unsafe { buf_read_u8(hdr_s.ptr, 6) }) << 16)
-    // SAFETY: Reads an initialized byte within validated container bounds.
-        | ((unsafe { buf_read_u8(hdr_s.ptr, 7) }) << 8)
-    // SAFETY: Reads an initialized byte within validated container bounds.
-        | (unsafe { buf_read_u8(hdr_s.ptr, 8) });
-    if len < 0 || len > max_frame_size || len > h2_max_allowed_frame_size() {
-        return h2_invalid_frame();
-    }
-    if len > 0 {
-        if (await net_stream_read_exact_async(stream, &mut *scratch, len)) != len {
+    let mut phase = 0;
+    let mut need_bytes = 9;
+    let mut len = 0;
+    let mut ftype = 0;
+    let mut flags = 0;
+    let mut sid = 0;
+    while phase < 2 {
+        if (await net_stream_read_exact_async_timeout(stream, &mut *scratch, need_bytes, 0)) != need_bytes {
             return h2_invalid_frame();
         }
+        if phase == 0 {
+            let hdr_s = bytes_mut_as_slice(&*scratch);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            len = ((unsafe { buf_read_u8(hdr_s.ptr, 0) }) << 16)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 1) }) << 8)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | (unsafe { buf_read_u8(hdr_s.ptr, 2) });
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            ftype = unsafe { buf_read_u8(hdr_s.ptr, 3) };
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            flags = unsafe { buf_read_u8(hdr_s.ptr, 4) };
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            sid = (((unsafe { buf_read_u8(hdr_s.ptr, 5) }) & 127) << 24)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 6) }) << 16)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 7) }) << 8)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | (unsafe { buf_read_u8(hdr_s.ptr, 8) });
+            if len < 0 || len > max_frame_size || len > h2_max_allowed_frame_size() {
+                return h2_invalid_frame();
+            }
+            if len == 0 {
+                break;
+            }
+            need_bytes = len;
+        }
+        phase += 1;
     }
     let full = bytes_mut_as_slice(&*scratch);
     let payload = slice_subslice(&full, 9, 9 + len);
@@ -3350,11 +3976,97 @@ async fn h2_conn_handle_control_frame_async(conn: &mut H2Conn, stream: &NetStrea
     return rc;
 }
 
-async fn h2_conn_next_app_frame_async(
+async fn h2_read_frame_async_conn_timeout(
     conn: &mut H2Conn,
     stream: &NetStream,
     scratch: &mut BytesMut,
+    max_frame_size: i64,
+    timeout_ms: i64,
 ) -> H2Frame {
+    bytes_mut_clear(&mut *scratch);
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
+    let mut phase = 0;
+    let mut need_bytes = 9;
+    let mut len = 0;
+    let mut ftype = 0;
+    let mut flags = 0;
+    let mut sid = 0;
+    while phase < 2 {
+        let mut rem_ms = 0;
+        if has_deadline {
+            rem_ms = grpc_remaining_timeout_ms(Instant { secs: start_secs, nanos: start_nanos }, timeout_ms);
+            if rem_ms <= 0 {
+                conn.last_error_code = -110;
+                return h2_invalid_frame();
+            }
+        }
+        let n = await net_stream_read_exact_async_timeout(stream, &mut *scratch, need_bytes, rem_ms);
+        if n != need_bytes {
+            if n == -110 {
+                conn.last_error_code = -110;
+            }
+            return h2_invalid_frame();
+        }
+        if phase == 0 {
+            let hdr_s = bytes_mut_as_slice(&*scratch);
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            len = ((unsafe { buf_read_u8(hdr_s.ptr, 0) }) << 16)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 1) }) << 8)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | (unsafe { buf_read_u8(hdr_s.ptr, 2) });
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            ftype = unsafe { buf_read_u8(hdr_s.ptr, 3) };
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            flags = unsafe { buf_read_u8(hdr_s.ptr, 4) };
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            sid = (((unsafe { buf_read_u8(hdr_s.ptr, 5) }) & 127) << 24)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 6) }) << 16)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | ((unsafe { buf_read_u8(hdr_s.ptr, 7) }) << 8)
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                | (unsafe { buf_read_u8(hdr_s.ptr, 8) });
+            if len < 0 || len > max_frame_size || len > h2_max_allowed_frame_size() {
+                conn.last_error_code = h2_err_frame_size_error();
+                return h2_invalid_frame();
+            }
+            if len == 0 {
+                break;
+            }
+            need_bytes = len;
+        }
+        phase += 1;
+    }
+    let full = bytes_mut_as_slice(&*scratch);
+    let payload = slice_subslice(&full, 9, 9 + len);
+    return H2Frame {
+        valid: true,
+        frame_type: ftype,
+        flags: flags,
+        stream_id: sid,
+        payload: payload,
+    };
+}
+
+async fn h2_conn_next_app_frame_async_timeout(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    scratch: &mut BytesMut,
+    timeout_ms: i64,
+) -> H2Frame {
+    if !conn.bypass_pending && conn.pending_frame_count > 0 {
+        return h2_conn_pending_pop(&mut *conn, &mut *scratch);
+    }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let mut guard = 0;
     let mut tx_wire = bytes_mut_with_capacity(64);
     let mut in_cont = false;
@@ -3363,150 +4075,135 @@ async fn h2_conn_next_app_frame_async(
     let mut hdr_acc = bytes_mut_with_capacity(0);
     while guard < 128 {
         bytes_mut_clear(&mut tx_wire.buf);
+        let mut rem_ms = 0;
+        if has_deadline {
+            rem_ms = grpc_remaining_timeout_ms(Instant { secs: start_secs, nanos: start_nanos }, timeout_ms);
+            if rem_ms <= 0 {
+                conn.last_error_code = -110;
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+        }
         let max_fs = conn.local_max_frame_size;
-        let f = await h2_read_frame_async_limited(stream, &mut *scratch, max_fs);
+        let f = await h2_read_frame_async_conn_timeout(&mut *conn, stream, &mut *scratch, max_fs, rem_ms);
         if !f.valid {
-            bytes_mut_free(hdr_acc.buf);
-            bytes_mut_free(tx_wire.buf);
-            return h2_invalid_frame();
-        }
-        if in_cont {
-            if f.frame_type != h2_frame_continuation() || f.stream_id != hdr_stream_id {
-                conn.last_error_code = h2_err_protocol_error();
-                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
-                let tx_s = bytes_mut_as_slice(&tx_wire.buf);
-                let _ = await net_stream_write_all_async(stream, &tx_s);
-                bytes_mut_free(hdr_acc.buf);
-                bytes_mut_free(tx_wire.buf);
-                return h2_invalid_frame();
-            }
-            if bytes_mut_len(&hdr_acc.buf) + f.payload.len > h2_max_allowed_frame_size() {
-                conn.last_error_code = h2_err_frame_size_error();
-                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_frame_size_error());
-                let tx_s = bytes_mut_as_slice(&tx_wire.buf);
-                let _ = await net_stream_write_all_async(stream, &tx_s);
-                bytes_mut_free(hdr_acc.buf);
-                bytes_mut_free(tx_wire.buf);
-                return h2_invalid_frame();
-            }
-            if bytes_mut_put_slice(&mut hdr_acc.buf, &f.payload) != 0 {
-                bytes_mut_free(hdr_acc.buf);
-                bytes_mut_free(tx_wire.buf);
-                return h2_invalid_frame();
-            }
-            if (f.flags & h2_flag_end_headers()) != 0 {
-                bytes_mut_clear(&mut *scratch);
-                let acc_s = bytes_mut_as_slice(&hdr_acc.buf);
-                let copy_rc = bytes_mut_put_slice(&mut *scratch, &acc_s);
-                bytes_mut_free(hdr_acc.buf);
-                if copy_rc != 0 {
-                    bytes_mut_free(tx_wire.buf);
-                    return h2_invalid_frame();
-                }
-                let final_payload = bytes_mut_as_slice(&*scratch);
-                let hrc = h2_conn_stream_on_recv_headers(
-                    &mut *conn,
-                    hdr_stream_id,
-                    (hdr_flags & h2_flag_end_stream()) != 0,
-                );
-                if hrc == -2 {
-                    h2_append_rst_stream(&mut tx_wire.buf, hdr_stream_id, h2_err_refused_stream());
-                    let tx_s = bytes_mut_as_slice(&tx_wire.buf);
-                    let _ = await net_stream_write_all_async(stream, &tx_s);
-                    bytes_mut_free(tx_wire.buf);
-                    return h2_invalid_frame();
-                }
-                bytes_mut_free(tx_wire.buf);
-                return H2Frame {
-                    valid: true,
-                    frame_type: h2_frame_headers(),
-                    flags: hdr_flags,
-                    stream_id: hdr_stream_id,
-                    payload: final_payload,
-                };
-            }
-            guard += 1;
-            continue;
-        }
-
-        let handled = h2_conn_encode_control_reply(&mut *conn, &f, &mut tx_wire.buf);
-        if handled < 0 {
             bytes_mut_free(hdr_acc.buf);
             bytes_mut_free(tx_wire.buf);
             return h2_invalid_frame();
         }
         let mut fail_after_tx = false;
         let mut return_f_after_tx = false;
-        if handled == 0 {
-            if f.frame_type == h2_frame_continuation() {
+        let mut return_hdr_after_tx = false;
+        if in_cont {
+            if f.frame_type != h2_frame_continuation() || f.stream_id != hdr_stream_id {
                 conn.last_error_code = h2_err_protocol_error();
                 h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
                 fail_after_tx = true;
-            } else if f.frame_type == h2_frame_headers() && (f.flags & h2_flag_end_headers()) == 0 {
-                hdr_stream_id = f.stream_id;
-                hdr_flags = (f.flags & 215) | h2_flag_end_headers();
-                let first_blk = h2_headers_frame_block(&f);
-                bytes_mut_free(hdr_acc.buf);
-                hdr_acc = bytes_mut_with_capacity(first_blk.len + 256);
-                if bytes_mut_put_slice(&mut hdr_acc.buf, &first_blk) != 0 {
-                    bytes_mut_free(hdr_acc.buf);
-                    bytes_mut_free(tx_wire.buf);
-                    return h2_invalid_frame();
-                }
-                in_cont = true;
-            } else {
-                if f.frame_type == h2_frame_headers() {
+            } else if bytes_mut_len(&hdr_acc.buf) + f.payload.len > h2_max_allowed_frame_size() {
+                conn.last_error_code = h2_err_frame_size_error();
+                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_frame_size_error());
+                fail_after_tx = true;
+            } else if bytes_mut_put_slice(&mut hdr_acc.buf, &f.payload) != 0 {
+                fail_after_tx = true;
+            } else if (f.flags & h2_flag_end_headers()) != 0 {
+                bytes_mut_clear(&mut *scratch);
+                let acc_s = bytes_mut_as_slice(&hdr_acc.buf);
+                let copy_rc = bytes_mut_put_slice(&mut *scratch, &acc_s);
+                if copy_rc != 0 {
+                    fail_after_tx = true;
+                } else {
                     let hrc = h2_conn_stream_on_recv_headers(
                         &mut *conn,
-                        f.stream_id,
-                        (f.flags & h2_flag_end_stream()) != 0,
+                        hdr_stream_id,
+                        (hdr_flags & h2_flag_end_stream()) != 0,
                     );
                     if hrc == -2 {
-                        h2_append_rst_stream(&mut tx_wire.buf, f.stream_id, h2_err_refused_stream());
+                        h2_append_rst_stream(&mut tx_wire.buf, hdr_stream_id, h2_err_refused_stream());
                         fail_after_tx = true;
                     } else {
-                        return_f_after_tx = true;
+                        return_hdr_after_tx = true;
                     }
-                } else if f.frame_type == h2_frame_data() {
-                    if f.payload.len > 0 {
-                        let consumed = f.payload.len;
-                        conn.conn_recv_window -= consumed;
-                        let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
-                        let mut srw = conn.local_initial_window_size;
-                        if slot >= 0 {
-                            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-                            srw = (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 3) }) - consumed;
-                            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
-                            unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw); }
-                        }
-                        if conn.conn_recv_window < 0 || srw < 0 {
-                            conn.last_error_code = h2_err_flow_control_error();
-                            h2_append_goaway(&mut tx_wire.buf, 0, h2_err_flow_control_error());
+                }
+            }
+        } else {
+            let handled = h2_conn_encode_control_reply(&mut *conn, &f, &mut tx_wire.buf);
+            if handled < 0 {
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+            if handled == 0 {
+                if f.frame_type == h2_frame_continuation() {
+                    conn.last_error_code = h2_err_protocol_error();
+                    h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
+                    fail_after_tx = true;
+                } else if f.frame_type == h2_frame_headers() && (f.flags & h2_flag_end_headers()) == 0 {
+                    hdr_stream_id = f.stream_id;
+                    hdr_flags = (f.flags & 215) | h2_flag_end_headers();
+                    let first_blk = h2_headers_frame_block(&f);
+                    bytes_mut_free(hdr_acc.buf);
+                    hdr_acc = bytes_mut_with_capacity(first_blk.len + 256);
+                    if bytes_mut_put_slice(&mut hdr_acc.buf, &first_blk) != 0 {
+                        bytes_mut_free(hdr_acc.buf);
+                        bytes_mut_free(tx_wire.buf);
+                        return h2_invalid_frame();
+                    }
+                    in_cont = true;
+                } else {
+                    if f.frame_type == h2_frame_headers() {
+                        let hrc = h2_conn_stream_on_recv_headers(
+                            &mut *conn,
+                            f.stream_id,
+                            (f.flags & h2_flag_end_stream()) != 0,
+                        );
+                        if hrc == -2 {
+                            h2_append_rst_stream(&mut tx_wire.buf, f.stream_id, h2_err_refused_stream());
                             fail_after_tx = true;
                         } else {
-                            h2_append_window_update(&mut tx_wire.buf, 0, consumed);
-                            conn.conn_recv_window += consumed;
-                            if f.stream_id > 0 {
-                                h2_append_window_update(&mut tx_wire.buf, f.stream_id, consumed);
-                                if slot >= 0 {
-                                    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
-                                    unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw + consumed); }
-                                }
-                            }
                             return_f_after_tx = true;
+                        }
+                    } else if f.frame_type == h2_frame_data() {
+                        if f.payload.len > 0 {
+                            let consumed = f.payload.len;
+                            conn.conn_recv_window -= consumed;
+                            let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+                            let mut srw = conn.local_initial_window_size;
+                            if slot >= 0 {
+                                // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+                                srw = (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 3) }) - consumed;
+                                // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                                unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw); }
+                            }
+                            if conn.conn_recv_window < 0 || srw < 0 {
+                                conn.last_error_code = h2_err_flow_control_error();
+                                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_flow_control_error());
+                                fail_after_tx = true;
+                            } else {
+                                h2_append_window_update(&mut tx_wire.buf, 0, consumed);
+                                conn.conn_recv_window += consumed;
+                                if f.stream_id > 0 {
+                                    h2_append_window_update(&mut tx_wire.buf, f.stream_id, consumed);
+                                    if slot >= 0 {
+                                        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                                        unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw + consumed); }
+                                    }
+                                }
+                                return_f_after_tx = true;
+                            }
+                        } else {
+                            return_f_after_tx = true;
+                        }
+                        if !fail_after_tx && (f.flags & h2_flag_end_stream()) != 0 {
+                            h2_conn_stream_on_recv_end_stream(&mut *conn, f.stream_id);
                         }
                     } else {
                         return_f_after_tx = true;
                     }
-                    if !fail_after_tx && (f.flags & h2_flag_end_stream()) != 0 {
-                        h2_conn_stream_on_recv_end_stream(&mut *conn, f.stream_id);
-                    }
-                } else {
-                    return_f_after_tx = true;
                 }
+            } else if conn.goaway_received || f.frame_type == h2_frame_rst_stream() {
+                return_f_after_tx = true;
             }
-        } else if conn.goaway_received || f.frame_type == h2_frame_rst_stream() {
-            return_f_after_tx = true;
         }
 
         let tx_s = bytes_mut_as_slice(&tx_wire.buf);
@@ -3523,6 +4220,17 @@ async fn h2_conn_next_app_frame_async(
             bytes_mut_free(tx_wire.buf);
             return h2_invalid_frame();
         }
+        if return_hdr_after_tx {
+            bytes_mut_free(hdr_acc.buf);
+            bytes_mut_free(tx_wire.buf);
+            return H2Frame {
+                valid: true,
+                frame_type: h2_frame_headers(),
+                flags: hdr_flags,
+                stream_id: hdr_stream_id,
+                payload: bytes_mut_as_slice(&*scratch),
+            };
+        }
         if return_f_after_tx {
             bytes_mut_free(hdr_acc.buf);
             bytes_mut_free(tx_wire.buf);
@@ -3533,6 +4241,14 @@ async fn h2_conn_next_app_frame_async(
     bytes_mut_free(hdr_acc.buf);
     bytes_mut_free(tx_wire.buf);
     return h2_invalid_frame();
+}
+
+async fn h2_conn_next_app_frame_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    scratch: &mut BytesMut,
+) -> H2Frame {
+    return await h2_conn_next_app_frame_async_timeout(&mut *conn, stream, &mut *scratch, 0);
 }
 
 async fn h2_client_handshake_async(conn: &mut H2Conn, stream: &NetStream) -> i64 {
@@ -3655,22 +4371,32 @@ async fn h2_conn_send_data_async(
         }
         return sent;
     }
-    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
-    if slot < 0 {
+    if h2_conn_stream_ensure(&mut *conn, stream_id) < 0 {
         return -1;
+    }
+    if (conn.max_local_stream_id == 0 || (stream_id & 1) == (conn.max_local_stream_id & 1))
+        && stream_id > conn.max_local_stream_id
+    {
+        conn.max_local_stream_id = stream_id;
     }
     let mut offset = 0;
     let mut ctrl_scratch = bytes_mut_with_capacity(256);
     let mut tx_wire = bytes_mut_with_capacity(32);
     while offset < data.len {
+        let cur_slot = h2_conn_stream_find(&*conn, stream_id);
+        if cur_slot < 0 {
+            bytes_mut_free(tx_wire.buf);
+            bytes_mut_free(ctrl_scratch.buf);
+            return -1;
+        }
         let mut avail_win = conn.conn_send_window;
         // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-        let cur_sw = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) };
+        let cur_sw = unsafe { mem_read_i64(conn.streams.ptr, cur_slot * 5 + 2) };
         if cur_sw < avail_win {
             avail_win = cur_sw;
         }
         let mut wait_guard = 0;
-        while avail_win <= 0 && wait_guard < 64 {
+        while avail_win <= 0 && wait_guard < 256 {
             let max_fs = conn.local_max_frame_size;
             let cf = await h2_read_frame_async_limited(stream, &mut ctrl_scratch.buf, max_fs);
             if !cf.valid {
@@ -3680,22 +4406,106 @@ async fn h2_conn_send_data_async(
             }
             bytes_mut_clear(&mut tx_wire.buf);
             let handled = h2_conn_encode_control_reply(&mut *conn, &cf, &mut tx_wire.buf);
+            let mut fail_after_tx = false;
+            if handled < 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
+                fail_after_tx = true;
+            } else if handled == 0 {
+                if cf.frame_type == h2_frame_continuation() {
+                    conn.last_error_code = h2_err_protocol_error();
+                    h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
+                    fail_after_tx = true;
+                } else if cf.frame_type == h2_frame_headers() {
+                    let hrc = h2_conn_stream_on_recv_headers(
+                        &mut *conn,
+                        cf.stream_id,
+                        (cf.flags & h2_flag_end_stream()) != 0,
+                    );
+                    if hrc == -2 {
+                        h2_append_rst_stream(&mut tx_wire.buf, cf.stream_id, h2_err_refused_stream());
+                    } else if hrc < 0 {
+                        fail_after_tx = true;
+                    } else {
+                        let prc = h2_conn_pending_push(&mut *conn, &cf);
+                        if prc == -2 {
+                            h2_append_goaway(&mut tx_wire.buf, 0, h2_err_enhance_your_calm());
+                            fail_after_tx = true;
+                        } else if prc != 0 {
+                            fail_after_tx = true;
+                        }
+                    }
+                } else if cf.frame_type == h2_frame_data() {
+                    if cf.payload.len > 0 {
+                        let consumed = cf.payload.len;
+                        conn.conn_recv_window -= consumed;
+                        let rslot = h2_conn_stream_ensure(&mut *conn, cf.stream_id);
+                        let mut srw = conn.local_initial_window_size;
+                        if rslot >= 0 {
+                            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+                            srw = (unsafe { mem_read_i64(conn.streams.ptr, rslot * 5 + 3) }) - consumed;
+                            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                            unsafe { mem_write_i64(conn.streams.ptr, rslot * 5 + 3, srw); }
+                        }
+                        if conn.conn_recv_window < 0 || srw < 0 {
+                            conn.last_error_code = h2_err_flow_control_error();
+                            h2_append_goaway(&mut tx_wire.buf, 0, h2_err_flow_control_error());
+                            fail_after_tx = true;
+                        } else {
+                            h2_append_window_update(&mut tx_wire.buf, 0, consumed);
+                            conn.conn_recv_window += consumed;
+                            if cf.stream_id > 0 {
+                                h2_append_window_update(&mut tx_wire.buf, cf.stream_id, consumed);
+                                if rslot >= 0 {
+                                    // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+                                    unsafe { mem_write_i64(conn.streams.ptr, rslot * 5 + 3, srw + consumed); }
+                                }
+                            }
+                        }
+                    }
+                    if !fail_after_tx {
+                        if (cf.flags & h2_flag_end_stream()) != 0 {
+                            h2_conn_stream_on_recv_end_stream(&mut *conn, cf.stream_id);
+                        }
+                        let prc = h2_conn_pending_push(&mut *conn, &cf);
+                        if prc == -2 {
+                            h2_append_goaway(&mut tx_wire.buf, 0, h2_err_enhance_your_calm());
+                            fail_after_tx = true;
+                        } else if prc != 0 {
+                            fail_after_tx = true;
+                        }
+                    }
+                } else {
+                    let prc = h2_conn_pending_push(&mut *conn, &cf);
+                    if prc == -2 {
+                        h2_append_goaway(&mut tx_wire.buf, 0, h2_err_enhance_your_calm());
+                        fail_after_tx = true;
+                    } else if prc != 0 {
+                        fail_after_tx = true;
+                    }
+                }
+            }
             let reply_s = bytes_mut_as_slice(&tx_wire.buf);
             if reply_s.len > 0 {
-                if (await net_stream_write_all_async(stream, &reply_s)) <= 0 {
+                let wsent = await net_stream_write_all_async(stream, &reply_s);
+                if wsent <= 0 && !fail_after_tx {
                     bytes_mut_free(tx_wire.buf);
                     bytes_mut_free(ctrl_scratch.buf);
                     return -1;
                 }
             }
-            if handled <= 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
+            if fail_after_tx {
+                bytes_mut_free(tx_wire.buf);
+                bytes_mut_free(ctrl_scratch.buf);
+                return -1;
+            }
+            let next_slot = h2_conn_stream_find(&*conn, stream_id);
+            if next_slot < 0 {
                 bytes_mut_free(tx_wire.buf);
                 bytes_mut_free(ctrl_scratch.buf);
                 return -1;
             }
             avail_win = conn.conn_send_window;
             // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-            let next_sw = unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) };
+            let next_sw = unsafe { mem_read_i64(conn.streams.ptr, next_slot * 5 + 2) };
             if next_sw < avail_win {
                 avail_win = next_sw;
             }
@@ -3734,10 +4544,13 @@ async fn h2_conn_send_data_async(
             return -1;
         }
         conn.conn_send_window -= chunk;
-        // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
-        let post_sw = (unsafe { mem_read_i64(conn.streams.ptr, slot * 5 + 2) }) - chunk;
-        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
-        unsafe { mem_write_i64(conn.streams.ptr, slot * 5 + 2, post_sw); }
+        let post_slot = h2_conn_stream_find(&*conn, stream_id);
+        if post_slot >= 0 {
+            // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+            let post_sw = (unsafe { mem_read_i64(conn.streams.ptr, post_slot * 5 + 2) }) - chunk;
+            // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+            unsafe { mem_write_i64(conn.streams.ptr, post_slot * 5 + 2, post_sw); }
+        }
         total_wire += sent;
         offset += chunk;
     }
@@ -3863,13 +4676,20 @@ async fn grpc_server_send_trailers_async(
     return sent;
 }
 
-async fn grpc_read_lpm_message_async(
+async fn grpc_read_lpm_message_with_trailers_async_timeout(
     conn: &mut H2Conn,
     stream: &NetStream,
     stream_id: i64,
     lpm_acc: &mut BytesMut,
+    trailers_out: &mut BytesMut,
     scratch: &mut BytesMut,
+    timeout_ms: i64,
 ) -> i64 {
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let mut guard = 0;
     while guard < 1024 {
         let cur_s = bytes_mut_as_slice(&*lpm_acc);
@@ -3877,11 +4697,58 @@ async fn grpc_read_lpm_message_async(
         if msg.valid {
             return 1;
         }
-        let f = await h2_conn_next_app_frame_async(&mut *conn, stream, &mut *scratch);
+        let mut f = h2_conn_pending_pop_for_stream(&mut *conn, stream_id, &mut *scratch);
         if !f.valid {
+            let mut rem_ms = 0;
+            if has_deadline {
+                rem_ms = grpc_remaining_timeout_ms(Instant { secs: start_secs, nanos: start_nanos }, timeout_ms);
+                if rem_ms <= 0 {
+                    conn.last_error_code = -110;
+                    return -110;
+                }
+            }
+            conn.bypass_pending = true;
+            f = await h2_conn_next_app_frame_async_timeout(
+                &mut *conn,
+                stream,
+                &mut *scratch,
+                rem_ms,
+            );
+            conn.bypass_pending = false;
+        }
+        if !f.valid {
+            if conn.last_error_code == -110 {
+                return -110;
+            }
             return -1;
         }
-        if f.frame_type != h2_frame_data() || f.stream_id != stream_id {
+        if f.stream_id != stream_id {
+            if f.frame_type == h2_frame_goaway() {
+                return -1;
+            }
+            let prc = h2_conn_pending_push(&mut *conn, &f);
+            if prc == -2 {
+                let _ = await h2_send_goaway_async(stream, 0, h2_err_enhance_your_calm());
+                return -1;
+            }
+            if prc != 0 {
+                return -1;
+            }
+            guard += 1;
+            continue;
+        }
+        if f.frame_type == h2_frame_headers() && (f.flags & h2_flag_end_stream()) != 0 {
+            if bytes_mut_len(&*lpm_acc) > 0 {
+                return -1;
+            }
+            let hblk = h2_headers_frame_block(&f);
+            bytes_mut_clear(&mut *trailers_out);
+            if bytes_mut_put_slice(&mut *trailers_out, &hblk) != 0 {
+                return -1;
+            }
+            return 2;
+        }
+        if f.frame_type != h2_frame_data() {
             return -1;
         }
         let data_s = h2_data_frame_payload(&f);
@@ -3902,4 +4769,82 @@ async fn grpc_read_lpm_message_async(
         guard += 1;
     }
     return -1;
+}
+
+async fn grpc_read_lpm_message_with_trailers_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    lpm_acc: &mut BytesMut,
+    trailers_out: &mut BytesMut,
+    scratch: &mut BytesMut,
+) -> i64 {
+    return await grpc_read_lpm_message_with_trailers_async_timeout(
+        &mut *conn,
+        stream,
+        stream_id,
+        &mut *lpm_acc,
+        &mut *trailers_out,
+        &mut *scratch,
+        0,
+    );
+}
+
+async fn grpc_read_lpm_message_async_timeout(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    lpm_acc: &mut BytesMut,
+    scratch: &mut BytesMut,
+    timeout_ms: i64,
+) -> i64 {
+    let mut trailers_buf = bytes_mut_with_capacity(0);
+    let rc = await grpc_read_lpm_message_with_trailers_async_timeout(
+        &mut *conn,
+        stream,
+        stream_id,
+        &mut *lpm_acc,
+        &mut trailers_buf.buf,
+        &mut *scratch,
+        timeout_ms,
+    );
+    if rc == 2 {
+        bytes_mut_clear(&mut *scratch);
+        let ts = bytes_mut_as_slice(&trailers_buf.buf);
+        if bytes_mut_put_slice(&mut *scratch, &ts) != 0 {
+            bytes_mut_free(trailers_buf.buf);
+            return -1;
+        }
+    }
+    bytes_mut_free(trailers_buf.buf);
+    return rc;
+}
+
+async fn grpc_read_lpm_message_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    lpm_acc: &mut BytesMut,
+    scratch: &mut BytesMut,
+) -> i64 {
+    let mut trailers_buf = bytes_mut_with_capacity(0);
+    let rc = await grpc_read_lpm_message_with_trailers_async_timeout(
+        &mut *conn,
+        stream,
+        stream_id,
+        &mut *lpm_acc,
+        &mut trailers_buf.buf,
+        &mut *scratch,
+        0,
+    );
+    if rc == 2 {
+        bytes_mut_clear(&mut *scratch);
+        let ts = bytes_mut_as_slice(&trailers_buf.buf);
+        if bytes_mut_put_slice(&mut *scratch, &ts) != 0 {
+            bytes_mut_free(trailers_buf.buf);
+            return -1;
+        }
+    }
+    bytes_mut_free(trailers_buf.buf);
+    return rc;
 }
