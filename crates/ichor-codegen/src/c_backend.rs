@@ -323,6 +323,7 @@ fn emit_runtime_extern_decls(
             ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
             ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
             ("ichor_rt_clock_monotonic", "int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out)"),
+            ("ichor_rt_parse_f64", "int64_t ichor_rt_parse_f64(uint64_t ptr, int64_t len, uint64_t out_val)"),
             ("ichor_rt_dir_open", "uint64_t ichor_rt_dir_open(uint64_t path_ptr, int64_t path_len)"),
             ("ichor_rt_dir_next", "int64_t ichor_rt_dir_next(uint64_t dir_handle, uint64_t name_buf, int64_t name_cap, uint64_t type_out)"),
             ("ichor_rt_dir_close", "void ichor_rt_dir_close(uint64_t dir_handle)"),

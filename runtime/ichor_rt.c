@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -43,6 +47,9 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 extern long syscall(long number, ...);
+#ifndef _GNU_SOURCE
+extern double strtod_l(const char* nptr, char** endptr, locale_t loc);
+#endif
 #endif
 #endif
 
@@ -498,6 +505,71 @@ int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out) {
     }
     *(int64_t*)(uintptr_t)secs_out = (int64_t)ts.tv_sec;
     *(int64_t*)(uintptr_t)nanos_out = (int64_t)ts.tv_nsec;
+    return 0;
+}
+
+#ifdef _WIN32
+static SRWLOCK ichor_rt_c_locale_lock = SRWLOCK_INIT;
+static _locale_t ichor_rt_c_locale = NULL;
+static _locale_t ichor_rt_get_c_locale(void) {
+    AcquireSRWLockExclusive(&ichor_rt_c_locale_lock);
+    if (ichor_rt_c_locale == NULL) {
+        ichor_rt_c_locale = _create_locale(LC_NUMERIC, "C");
+    }
+    _locale_t loc = ichor_rt_c_locale;
+    ReleaseSRWLockExclusive(&ichor_rt_c_locale_lock);
+    return loc;
+}
+#else
+static pthread_once_t ichor_rt_c_locale_once = PTHREAD_ONCE_INIT;
+static locale_t ichor_rt_c_locale = (locale_t)0;
+static void ichor_rt_init_c_locale(void) {
+    ichor_rt_c_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+}
+static locale_t ichor_rt_get_c_locale(void) {
+    (void)pthread_once(&ichor_rt_c_locale_once, ichor_rt_init_c_locale);
+    return ichor_rt_c_locale;
+}
+#endif
+
+int64_t ichor_rt_parse_f64(uint64_t ptr, int64_t len, uint64_t out_val) {
+    if (ptr == 0 || out_val == 0 || len <= 0 || len > 1024) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    char buf[1025];
+    memcpy(buf, (const void*)(uintptr_t)ptr, (size_t)len);
+    buf[len] = '\0';
+
+    char* endptr = NULL;
+    errno = 0;
+#ifdef _WIN32
+    _locale_t loc = ichor_rt_get_c_locale();
+    if (loc == NULL) {
+        ichor_rt_saved_errno = ENOMEM;
+        return -ENOMEM;
+    }
+    double val = _strtod_l(buf, &endptr, loc);
+#else
+    locale_t loc = ichor_rt_get_c_locale();
+    if (loc == (locale_t)0) {
+        ichor_rt_saved_errno = ENOMEM;
+        return -ENOMEM;
+    }
+    double val = strtod_l(buf, &endptr, loc);
+#endif
+    if (endptr != buf + len) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    uint64_t bits = 0;
+    memcpy(&bits, &val, sizeof(bits));
+    if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL
+        && (bits & 0x000fffffffffffffULL) != 0ULL) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    memcpy((void*)(uintptr_t)out_val, &val, sizeof(double));
     return 0;
 }
 
