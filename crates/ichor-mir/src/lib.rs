@@ -880,6 +880,10 @@ pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
     opt::optimize_mir_with_config(mir, config);
 }
 
+pub fn prune_unreachable_functions(mir: &mut MirProgram) {
+    opt::prune_unreachable_functions(mir);
+}
+
 struct LoopTargets {
     continue_bb: BlockId,
     break_bb: BlockId,

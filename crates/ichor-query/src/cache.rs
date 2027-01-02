@@ -32,6 +32,7 @@ pub const CAP_FLAG_SYNC_INTRINSICS: u8 = 1 << 1;
 pub const CAP_FLAG_MEM_INTRINSICS: u8 = 1 << 2;
 pub const CAP_FLAG_RT_BRIDGE: u8 = 1 << 3;
 pub const CAP_FLAG_ECO_INTRINSICS: u8 = 1 << 4;
+pub const CAP_FLAG_HAS_EXTERNAL_MOD: u8 = 1 << 5;
 
 const PAYLOAD_KIND_MONOLITHIC: u8 = 0;
 const PAYLOAD_KIND_SHARDED_INDEX: u8 = 1;

@@ -204,15 +204,28 @@ python3 benchmarks/compile_speed/runner.py
 
 See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for template configuration, CI regression gating, and adding new `.ichor` workloads.
 
-### Initial Baseline Results (x86\_64 Linux, 4-core DevBox)
+### Verified Compile-Time Benchmarks (x86\_64 Linux, 4-core DevBox, `rustc 1.100.1`, `clang 18.1.3`)
 
-#### Compile-Time Throughput (1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)
-| Compiler | Compile Time (ms) | Throughput (LOC/s) |
-| --- | ---: | ---: |
-| **ichor (`native` x86\_64)** | **37.03** | **324,205** |
-| `clang -O3` | 519.73 | 23,106 |
-| `rustc -O` | 569.55 | 21,078 |
-| `ichor (c -O3)` | 1,840.44 | 6,523 |
+#### Multi-Module Compile-Speed Suite (`benchmarks/compile_speed/runner.py`, median wall time)
+| Workload | Scenario | Ichor Before (ms) | Ichor After (ms) | Speedup | `rustc` (ms) | Ichor vs `rustc` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50 modules / 1,000 fns (13,005 LOC) | `clean_release` (`--release`) | 715.34 | **441.37** | **1.62x** | 618.74 | **1.40x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `clean_debug` (`--dev`) | 94.56 | **80.60** | **1.17x** | 617.24 | **7.66x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `frontend_check` (`check`) | 59.13 | **53.23** | **1.11x** | 355.92 | **6.69x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `incremental_single_fn` (`--dev --cache`) | 15.49 | **14.85** | **1.04x** | 303.99 | **20.47x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `clean_release` (`--release`) | 210.79 | **154.82** | **1.36x** | 222.58 | **1.44x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `clean_debug` (`--dev`) | 21.77 | **20.43** | **1.07x** | 252.29 | **12.35x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `frontend_check` (`check`) | 15.59 | 16.29 | ~1.00x | 107.35 | **6.59x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `incremental_single_fn` (`--dev --cache`) | 8.00 | **7.98** | ~1.00x | 170.89 | **21.41x faster** |
+
+#### Single-File Compile-Time Throughput (`benchmarks/run_benchmarks.py`, 1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)
+| Compiler | Before (ms) | After (ms) | Speedup | After Throughput (LOC/s) |
+| --- | ---: | ---: | ---: | ---: |
+| **ichor (`native` x86\_64)** | 139.46 | **95.11** | **1.47x** | **126,222** |
+| **ichor (`llvm --release`)** | 647.10 | **431.40** | **1.50x** | **27,828** |
+| `clang -O3` | 506.92 | 497.26 | — | 24,150 |
+| `rustc -O` | 583.02 | 573.84 | — | 20,920 |
+| `ichor (c -O3)` | 767.22 | **734.43** | **1.04x** | 16,346 |
 
 #### Workload Compile Latency & Runtime (median of 3 runs)
 | Workload | Compiler | Compile (ms) | Runtime (ms) |
