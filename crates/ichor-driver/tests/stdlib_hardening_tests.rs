@@ -949,3 +949,114 @@ fn main() {{
         );
     }
 }
+
+#[test]
+fn string_fast_path_capacity_and_direct_write_invariants() {
+    let src = r#"
+import std::prelude;
+import std::num;
+
+fn main() {
+    let mut ok = 1;
+
+    // 1. Empty ASCII case helpers return null-ptr empty String without allocating
+    let low0 = str_to_ascii_lower("");
+    if low0.ptr != (0 as u64) || low0.len != 0 || low0.cap != 0 { ok = 0; }
+    string_free(low0);
+
+    let up0 = str_to_ascii_upper("");
+    if up0.ptr != (0 as u64) || up0.len != 0 || up0.cap != 0 { ok = 0; }
+    string_free(up0);
+
+    // 2. Non-empty ASCII case helpers write exact length and preserve non-letters
+    let low1 = str_to_ascii_lower("Hello, WORLD! 123");
+    if low1.len != 17 || low1.cap < 17 || !string_eq_str(&low1, "hello, world! 123") { ok = 0; }
+    string_free(low1);
+
+    let up1 = str_to_ascii_upper("Hello, world! 123");
+    if up1.len != 17 || up1.cap < 17 || !string_eq_str(&up1, "HELLO, WORLD! 123") { ok = 0; }
+    string_free(up1);
+
+    // 3. Zero-capacity growth via string_push_byte (initial cap 16 -> 32)
+    let mut sb = string_new();
+    let mut i = 0;
+    while i < 16 {
+        string_push_byte(&mut sb, 97 + (i % 26));
+        i = i + 1;
+    }
+    if sb.len != 16 || sb.cap != 16 { ok = 0; }
+    let ptr16 = sb.ptr;
+    string_push_byte(&mut sb, 122);
+    if sb.len != 17 || sb.cap != 32 || sb.ptr == (0 as u64) { ok = 0; }
+    if !string_eq_str(&sb, "abcdefghijklmnopz") { ok = 0; }
+    let _ = ptr16;
+    string_free(sb);
+
+    // 4. Pre-allocated appends stay in-place (no reallocation) until capacity is exceeded
+    let mut sp = string_with_capacity(32);
+    let orig_ptr = sp.ptr;
+    let orig_cap = sp.cap;
+    string_push_str(&mut sp, "");
+    if sp.ptr != orig_ptr || sp.cap != orig_cap || sp.len != 0 { ok = 0; }
+    string_push_str(&mut sp, "0123456789");
+    string_push_byte(&mut sp, 45);
+    string_push_i64(&mut sp, i64_min());
+    // 10 + 1 + 20 = 31 bytes <= 32 cap
+    if sp.ptr != orig_ptr || sp.cap != orig_cap || sp.len != 31 { ok = 0; }
+    // Fill exact remaining byte (32nd) without reallocating
+    string_push_byte(&mut sp, 33);
+    if sp.ptr != orig_ptr || sp.cap != orig_cap || sp.len != 32 { ok = 0; }
+    if !string_eq_str(&sp, "0123456789--9223372036854775808!") { ok = 0; }
+    // Exceed capacity via multi-byte string_push_str
+    string_push_str(&mut sp, "0123456789012345678901234567890123456789");
+    if sp.len != 72 || sp.cap < 72 { ok = 0; }
+    if !str_ends_with(string_as_str(&sp), "0123456789012345678901234567890123456789") { ok = 0; }
+    string_free(sp);
+
+    // 5. string_push_i64 on zero-capacity strings for 0, -1, 1, i64_min(), i64_max()
+    let mut s0 = string_new();
+    string_push_i64(&mut s0, 0);
+    if !string_eq_str(&s0, "0") { ok = 0; }
+    string_free(s0);
+
+    let mut s_min = string_new();
+    string_push_i64(&mut s_min, i64_min());
+    if s_min.len != 20 || !string_eq_str(&s_min, "-9223372036854775808") { ok = 0; }
+    string_free(s_min);
+
+    let mut s_max = string_new();
+    string_push_i64(&mut s_max, i64_max());
+    if s_max.len != 19 || !string_eq_str(&s_max, "9223372036854775807") { ok = 0; }
+    string_free(s_max);
+
+    let mut s_neg1 = string_new();
+    string_push_i64(&mut s_neg1, -1);
+    if !string_eq_str(&s_neg1, "-1") { ok = 0; }
+    string_free(s_neg1);
+
+    println_i64(ok);
+}
+"#;
+    for opt_level in [0u8, 2u8] {
+        let out = run_ichor_with_opt(
+            src,
+            &format!("string_fast_path_invariants_opt{}", opt_level),
+            Backend::C,
+            opt_level,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "string_fast_path_invariants opt={} failed: stderr={}",
+            opt_level,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1",
+            "string_fast_path_invariants assertions failed at opt={}",
+            opt_level
+        );
+    }
+}
+

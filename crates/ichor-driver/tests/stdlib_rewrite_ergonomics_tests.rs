@@ -143,6 +143,72 @@ fn main() {
 }
 
 #[test]
+fn std_string_fast_path_appends_case_and_i64() {
+    let src = r#"
+import std::prelude;
+import std::num;
+
+fn main() {
+    // Empty ASCII case conversion
+    let low_empty = str_to_ascii_lower("");
+    let up_empty = str_to_ascii_upper("");
+    println_i64(string_len(&low_empty));
+    println_i64(string_len(&up_empty));
+    string_free(low_empty);
+    string_free(up_empty);
+
+    // Mixed case + boundary characters (@ A Z [ ` a z {) + digits
+    let mut mixed = string_from("@AZ[`az");
+    string_push_byte(&mut mixed, 123);
+    string_push_str(&mut mixed, "09");
+    let low = str_to_ascii_lower(string_as_str(&mixed));
+    let up = str_to_ascii_upper(string_as_str(&mixed));
+    println_str(string_as_str(&low));
+    println_str(string_as_str(&up));
+    string_free(mixed);
+    string_free(low);
+    string_free(up);
+
+    // Zero-capacity growth with string_push_byte and string_push_str
+    let mut s = string_new();
+    string_push_str(&mut s, "");
+    string_push_byte(&mut s, 65);
+    string_push_str(&mut s, "bcdefghijklmnopqr");
+    println_str(string_as_str(&s));
+    string_free(s);
+
+    // Pre-allocated appends
+    let mut pre = string_with_capacity(64);
+    string_push_str(&mut pre, "n=");
+    string_push_i64(&mut pre, 0);
+    string_push_str(&mut pre, ",");
+    string_push_i64(&mut pre, 42);
+    string_push_str(&mut pre, ",");
+    string_push_i64(&mut pre, -7);
+    string_push_str(&mut pre, ",");
+    string_push_i64(&mut pre, i64_min());
+    string_push_str(&mut pre, ",");
+    string_push_i64(&mut pre, i64_max());
+    println_str(string_as_str(&pre));
+    string_free(pre);
+
+    // string_from_i64 on boundary values
+    let z = string_from_i64(0);
+    let mn = string_from_i64(i64_min());
+    println_str(string_as_str(&z));
+    println_str(string_as_str(&mn));
+    string_free(z);
+    string_free(mn);
+}
+"#;
+    let out = run_ichor_c(src, "std_string_fast_path");
+    assert_eq!(
+        out,
+        "0\n0\n@az[`az{09\n@AZ[`AZ{09\nAbcdefghijklmnopqr\nn=0,42,-7,-9223372036854775808,9223372036854775807\n0\n-9223372036854775808\n"
+    );
+}
+
+#[test]
 fn temp_path_helper_smoke() {
     let p: PathBuf = std::env::temp_dir();
     assert!(p.exists());
