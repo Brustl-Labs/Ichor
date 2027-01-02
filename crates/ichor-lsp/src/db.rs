@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use ichor_ast::{Item, Program};
+use ichor_ast::{ImportDecl, ImportKind, Item, Program};
 use ichor_driver::{discover_source_files, locate_trusted_std_dir, SOURCE_EXTENSION};
 use ichor_lexer::Token;
 use ichor_manifest::{discover_manifest, PackageGraph, ResolveOptions};
@@ -11,7 +11,9 @@ use ichor_query::IncrementalFrontend;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::TypedProgram;
 
-use crate::index::{build_file_index, compute_folding_ranges, FileIndex, SymbolDef, SymbolKey};
+use crate::index::{
+    build_file_index, compute_folding_ranges, FileExports, FileIndex, SymbolDef, SymbolKey,
+};
 use crate::protocol::FoldingRange;
 use crate::text::{hash_str, path_to_uri, uri_to_path, LineIndex};
 
@@ -114,6 +116,7 @@ pub struct AnalysisDb {
     pub workspace_roots: Vec<PathBuf>,
     pub documents: HashMap<String, DocumentState>,
     parse_cache: HashMap<String, ParsedFile>,
+    exports_cache: HashMap<String, FileExports>,
     analysis_cache: HashMap<String, AnalyzedFile>,
     package_graphs: HashMap<PathBuf, PackageGraph>,
     frontend: IncrementalFrontend,
@@ -147,6 +150,7 @@ impl AnalysisDb {
             workspace_roots: Vec::new(),
             documents: HashMap::new(),
             parse_cache: HashMap::new(),
+            exports_cache: HashMap::new(),
             analysis_cache: HashMap::new(),
             package_graphs: HashMap::new(),
             frontend: IncrementalFrontend::new(env!("CARGO_PKG_VERSION")),
@@ -264,8 +268,9 @@ impl AnalysisDb {
         self.documents.insert(uri.to_string(), doc);
         if changed {
             self.revision += 1;
-            // Only invalidate parse cache for the edited URI; other files keep their parsed ASTs!
+            // Only invalidate parse & export cache for the edited URI; other files keep their parsed ASTs!
             self.parse_cache.remove(uri);
+            self.exports_cache.remove(uri);
             self.analysis_cache.clear();
         }
     }
@@ -280,6 +285,7 @@ impl AnalysisDb {
                     DocumentState::new(uri.to_string(), None, disk_text, false),
                 );
                 self.parse_cache.remove(uri);
+                self.exports_cache.remove(uri);
                 self.analysis_cache.clear();
                 self.revision += 1;
                 return;
@@ -287,6 +293,7 @@ impl AnalysisDb {
         }
         self.documents.remove(uri);
         self.parse_cache.remove(uri);
+        self.exports_cache.remove(uri);
         self.analysis_cache.clear();
         self.revision += 1;
     }
@@ -326,6 +333,7 @@ impl AnalysisDb {
         if !is_open {
             for u in &uris_to_invalidate {
                 self.parse_cache.remove(u);
+                self.exports_cache.remove(u);
                 self.documents.remove(u);
             }
             if change_type != crate::protocol::FILE_CHANGE_TYPE_DELETED {
@@ -409,13 +417,7 @@ impl AnalysisDb {
 
         let mut imports = Vec::new();
         let mut mod_decls = Vec::new();
-        for it in &program.items {
-            match it {
-                Item::Import(imp) => imports.push((imp.path.clone(), imp.span)),
-                Item::Mod(m) if m.items.is_none() => mod_decls.push((m.name.clone(), m.span)),
-                _ => {}
-            }
-        }
+        collect_item_imports(&program.items, &mut imports, &mut mod_decls);
         let folding_ranges = compute_folding_ranges(&doc.text, &doc.line_index, &program);
 
         let parsed = ParsedFile {
@@ -427,8 +429,33 @@ impl AnalysisDb {
             mod_decls,
             folding_ranges,
         };
+        let exports = FileExports::from_program(parsed.content_hash, &parsed.program);
+        self.exports_cache.insert(uri.to_string(), exports);
         self.parse_cache.insert(uri.to_string(), parsed.clone());
         Some(parsed)
+    }
+
+    /// Returns the cached lightweight per-file export table derived from `ParsedFile`
+    /// without running workspace typechecking.
+    pub fn file_exports(&mut self, uri: &str) -> Option<FileExports> {
+        if !self.ensure_loaded(uri) {
+            return None;
+        }
+        let content_hash = self.documents.get(uri)?.content_hash;
+        if let Some(cached) = self.exports_cache.get(uri) {
+            if cached.content_hash == content_hash {
+                return Some(cached.clone());
+            }
+        }
+        let parsed = self.parsed_file(uri)?;
+        if let Some(cached) = self.exports_cache.get(uri) {
+            if cached.content_hash == parsed.content_hash {
+                return Some(cached.clone());
+            }
+        }
+        let exports = FileExports::from_program(parsed.content_hash, &parsed.program);
+        self.exports_cache.insert(uri.to_string(), exports.clone());
+        Some(exports)
     }
 
     /// Resolves an `import`, `use`, or `mod` path relative to `current_uri`, `PackageGraph`
@@ -673,6 +700,27 @@ impl AnalysisDb {
             }
         }
 
+        // Collect lightweight export summaries for the current file and all imported dependencies
+        // so `build_file_index` can qualify every symbol with its defining module URI.
+        let mut exports_by_uri: HashMap<String, FileExports> = HashMap::new();
+        if let Some(root_exports) = self.file_exports(uri) {
+            exports_by_uri.insert(uri.to_string(), root_exports);
+        }
+        for dep_uri in &dep_uris {
+            if !exports_by_uri.contains_key(dep_uri) {
+                if let Some(ex) = self.file_exports(dep_uri) {
+                    exports_by_uri.insert(dep_uri.clone(), ex);
+                }
+            }
+        }
+        for target_uri in resolved_imports.values() {
+            if !exports_by_uri.contains_key(target_uri) {
+                if let Some(ex) = self.file_exports(target_uri) {
+                    exports_by_uri.insert(target_uri.clone(), ex);
+                }
+            }
+        }
+
         let is_external = self.is_external_uri(uri);
         let index = build_file_index(
             uri,
@@ -681,6 +729,7 @@ impl AnalysisDb {
             &typed,
             is_external,
             &resolved_imports,
+            &exports_by_uri,
         );
 
         let analyzed = AnalyzedFile {
@@ -702,30 +751,158 @@ impl AnalysisDb {
         uris
     }
 
-    /// Searches for the defining `SymbolDef` of `key` across the current file, its transitive
-    /// imports, and all workspace files.
+    /// Returns all workspace URIs that define or import (directly or transitively) `target_uri`.
+    /// Uses cached `ParsedFile` imports without running full workspace typechecking on unrelated files.
+    pub fn candidate_uris_for_module(&mut self, target_uri: &str) -> Vec<String> {
+        let all = self.all_uris();
+        // Build reverse adjacency map: imported_uri -> Vec<importer_uri>
+        let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
+        for u in &all {
+            let Some(parsed) = self.parsed_file(u) else {
+                continue;
+            };
+            let cur_path = uri_to_path(u).unwrap_or_else(|| PathBuf::from(u));
+            let graph = self.package_graph_for_path(&cur_path);
+            let mut direct_targets: Vec<String> = Vec::new();
+            for (mod_path, span) in &parsed.imports {
+                if let Ok(resolved) = resolve_module_path_flexible(
+                    &cur_path,
+                    mod_path,
+                    *span,
+                    graph.as_ref(),
+                    &self.workspace_roots,
+                    &self.documents,
+                ) {
+                    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                    let dep_uri = path_to_uri(&canon);
+                    if !direct_targets.contains(&dep_uri) {
+                        direct_targets.push(dep_uri);
+                    }
+                }
+            }
+            for (mod_name, span) in &parsed.mod_decls {
+                let seg = vec![mod_name.clone()];
+                if let Ok(resolved) = resolve_module_path_flexible(
+                    &cur_path,
+                    &seg,
+                    *span,
+                    graph.as_ref(),
+                    &self.workspace_roots,
+                    &self.documents,
+                ) {
+                    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                    let dep_uri = path_to_uri(&canon);
+                    if !direct_targets.contains(&dep_uri) {
+                        direct_targets.push(dep_uri);
+                    }
+                }
+            }
+            for dep in direct_targets {
+                reverse_deps.entry(dep).or_default().push(u.clone());
+            }
+        }
+
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        visited.insert(target_uri.to_string());
+        queue.push_back(target_uri.to_string());
+        while let Some(cur) = queue.pop_front() {
+            if let Some(importers) = reverse_deps.get(&cur) {
+                for imp in importers {
+                    if visited.insert(imp.clone()) {
+                        queue.push_back(imp.clone());
+                    }
+                }
+            }
+        }
+
+        let mut result: Vec<String> = visited.into_iter().collect();
+        result.sort();
+        result
+    }
+
+    /// Searches for the defining `SymbolDef` of `key`, preferring direct lookup in the defining URI
+    /// encoded in `SymbolKey` before using any fallback search.
     pub fn find_definition(
         &mut self,
         origin_uri: &str,
         key: &SymbolKey,
         token: &CancellationToken,
     ) -> Result<Option<SymbolDef>, Cancelled> {
+        if key.is_builtin() {
+            return Ok(None);
+        }
+
         let matches_key = |def: &SymbolDef| -> bool {
             if &def.key == key {
                 return true;
             }
-            // Allow type references (`SymbolKey::Struct(name)` from unresolved type annotations)
-            // to match `Enum`, `TypeAlias`, or `Trait` definitions of the same name.
-            if let SymbolKey::Struct(target_name) = key {
-                return matches!(
-                    &def.key,
-                    SymbolKey::Enum(n) | SymbolKey::TypeAlias(n) | SymbolKey::Trait(n)
-                        if n == target_name
-                );
+            // Allow type references (`SymbolKey::Struct`) to match `Enum`, `TypeAlias`, or `Trait`
+            // definitions in the same module (or any module when unresolved, e.g. auto-import).
+            if let SymbolKey::Struct {
+                module: target_mod,
+                name: target_name,
+            } = key
+            {
+                return match &def.key {
+                    SymbolKey::Struct { module, name }
+                    | SymbolKey::Enum { module, name }
+                    | SymbolKey::TypeAlias { module, name }
+                    | SymbolKey::Trait { module, name } => {
+                        name == target_name
+                            && (module == target_mod || target_mod.is_unresolved())
+                    }
+                    _ => false,
+                };
+            }
+            // Allow unresolved function keys (e.g. E0227 auto-import code actions) to match any defining module.
+            if let SymbolKey::Function {
+                module: target_mod,
+                name: target_name,
+            } = key
+            {
+                if target_mod.is_unresolved() {
+                    if let SymbolKey::Function { name, .. } = &def.key {
+                        return name == target_name;
+                    }
+                }
             }
             false
         };
 
+        // 0. Direct lookup in the defining URI encoded in `SymbolKey`.
+        if let Some(target_uri) = key.defining_uri() {
+            if let Some(analyzed) = self.analyze_file(target_uri, token)? {
+                if let Some(def) = analyzed.index.defs.iter().find(|d| matches_key(d)) {
+                    return Ok(Some(def.clone()));
+                }
+            }
+            // Methods may be defined in an `impl` block in another file (e.g. origin or its imports).
+            if matches!(key, SymbolKey::Method { .. }) && origin_uri != target_uri {
+                if let Some(analyzed) = self.analyze_file(origin_uri, token)? {
+                    if let Some(def) = analyzed.index.defs.iter().find(|d| matches_key(d)) {
+                        return Ok(Some(def.clone()));
+                    }
+                    let imported_uris: Vec<String> =
+                        analyzed.resolved_imports.values().cloned().collect();
+                    for dep_uri in imported_uris {
+                        if dep_uri == target_uri {
+                            continue;
+                        }
+                        if let Some(dep_analyzed) = self.analyze_file(&dep_uri, token)? {
+                            if let Some(def) =
+                                dep_analyzed.index.defs.iter().find(|d| matches_key(d))
+                            {
+                                return Ok(Some(def.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        // Fallback search for `ModuleScope::Unresolved` (e.g. auto-import quickfixes or incomplete buffers):
         // 1. Check origin file first
         if let Some(analyzed) = self.analyze_file(origin_uri, token)? {
             if let Some(def) = analyzed.index.defs.iter().find(|d| matches_key(d)) {
@@ -793,6 +970,7 @@ impl AnalysisDb {
                 if let SymbolKey::Method {
                     type_name: ref tn,
                     method_name: ref mn,
+                    ..
                 } = def.key
                 {
                     if tn == type_name && seen_names.insert(mn.clone()) {
@@ -910,9 +1088,48 @@ fn candidate_exists(candidate: &Path, docs: &HashMap<String, DocumentState>) -> 
     docs.contains_key(&path_to_uri(candidate))
 }
 
+fn collect_item_imports(
+    items: &[Item],
+    imports: &mut Vec<(Vec<String>, Span)>,
+    mod_decls: &mut Vec<(String, Span)>,
+) {
+    for it in items {
+        match it {
+            Item::Import(imp) => {
+                collect_import_paths(&[], imp, imports);
+            }
+            Item::Mod(m) => {
+                if let Some(sub) = &m.items {
+                    collect_item_imports(sub, imports, mod_decls);
+                } else {
+                    mod_decls.push((m.name.clone(), m.span));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_import_paths(
+    prefix: &[String],
+    decl: &ImportDecl,
+    out: &mut Vec<(Vec<String>, Span)>,
+) {
+    let mut full_path = prefix.to_vec();
+    full_path.extend(decl.path.iter().cloned());
+    if !full_path.is_empty() {
+        out.push((full_path.clone(), decl.span));
+    }
+    if let ImportKind::Group(children) = &decl.kind {
+        for child in children {
+            collect_import_paths(&full_path, child, out);
+        }
+    }
+}
+
 /// Resolves an `import`, `use`, or `mod` path flexibly, matching `ichor-driver`:
-/// tries the full `module_path` first, and if that fails and `module_path.len() >= 2`,
-/// retries with the parent module path (`&module_path[..len - 1]`) for `use module::Symbol`.
+/// tries progressively shorter prefixes from `module_path.len()` down to 1 so
+/// `use module::Symbol` and `use module::inline_mod::Symbol` both resolve to `module.ichor`.
 fn resolve_module_path_flexible(
     current_file: &Path,
     module_path: &[String],
@@ -921,20 +1138,10 @@ fn resolve_module_path_flexible(
     workspace_roots: &[PathBuf],
     docs: &HashMap<String, DocumentState>,
 ) -> Result<PathBuf, Diagnostic> {
-    if let Ok(p) = resolve_module_path_exact(
-        current_file,
-        module_path,
-        span,
-        graph,
-        workspace_roots,
-        docs,
-    ) {
-        return Ok(p);
-    }
-    if module_path.len() >= 2 {
+    for prefix_len in (1..=module_path.len()).rev() {
         if let Ok(p) = resolve_module_path_exact(
             current_file,
-            &module_path[..module_path.len() - 1],
+            &module_path[..prefix_len],
             span,
             graph,
             workspace_roots,

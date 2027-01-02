@@ -9,8 +9,8 @@ use ichor_typeck::Type;
 use crate::db::{AnalysisDb, CancellationToken, Cancelled, DocumentState};
 use crate::index::{
     builtin_signature, find_ident_span_in, format_impl_title, format_type_expr,
-    is_valid_identifier, unwrap_struct_name, FileIndex, SymbolKey, SymbolKindTag, ALL_BUILTINS,
-    ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
+    is_valid_identifier, unwrap_struct_name, FileIndex, ModuleScope, SymbolKey, SymbolKindTag,
+    ALL_BUILTINS, ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
 };
 use crate::protocol::*;
 use crate::text::{path_to_uri, uri_to_path, LineIndex};
@@ -186,7 +186,11 @@ pub fn handle_hover(
         let range = doc.line_index.span_to_range(&doc.text, occ.span);
 
         // Builtin intrinsic hover
-        if let SymbolKey::Function(ref fname) = occ.key {
+        if let SymbolKey::Function {
+            module: ModuleScope::Builtin,
+            name: ref fname,
+        } = occ.key
+        {
             if let Some((sig, docs)) = builtin_signature(fname) {
                 return Ok(Some(Hover {
                     contents: MarkupContent {
@@ -198,12 +202,21 @@ pub fn handle_hover(
             }
         }
 
-        // Module import hover
-        if let SymbolKey::Module(ref target) = occ.key {
+        // Module import or inline module hover
+        if let SymbolKey::Module { ref target } = occ.key {
+            let resolved_desc = match target {
+                ModuleScope::File { uri, mod_path } if mod_path.is_empty() => uri.clone(),
+                ModuleScope::File { uri, mod_path } => format!("{}::{}", uri, mod_path.join("::")),
+                ModuleScope::Builtin => "builtin".to_string(),
+                ModuleScope::Unresolved => occ.name.clone(),
+            };
             return Ok(Some(Hover {
                 contents: MarkupContent {
                     kind: "markdown".to_string(),
-                    value: format!("```ichor\nimport {};\n```\n\nResolved module: `{}`", occ.name, target),
+                    value: format!(
+                        "```ichor\nimport {};\n```\n\nResolved module: `{}`",
+                        occ.name, resolved_desc
+                    ),
                 },
                 range: Some(range),
             }));
@@ -286,14 +299,27 @@ pub fn handle_definition(
         return Ok(None);
     };
 
-    if let SymbolKey::Module(ref target_uri) = occ.key {
-        if target_uri.starts_with("file://") {
-            return Ok(Some(Location {
-                uri: target_uri.clone(),
-                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-            }));
+    if let SymbolKey::Module { ref target } = occ.key {
+        match target {
+            ModuleScope::File {
+                uri: target_uri,
+                mod_path,
+            } if mod_path.is_empty() => {
+                if target_uri.starts_with("file://") {
+                    return Ok(Some(Location {
+                        uri: target_uri.clone(),
+                        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    }));
+                }
+                return Ok(None);
+            }
+            ModuleScope::File { .. } => {
+                // Inline module — fall through to `db.find_definition`.
+            }
+            ModuleScope::Builtin | ModuleScope::Unresolved => {
+                return Ok(None);
+            }
         }
-        return Ok(None);
     }
 
     let Some(def) = db.find_definition(uri, &occ.key, token)? else {
@@ -1052,19 +1078,21 @@ fn split_trailing_ident(s: &str) -> (&str, &str) {
     (&s[i..], &s[..i])
 }
 
-pub fn handle_references(
+fn collect_references(
     db: &mut AnalysisDb,
-    params: &ReferenceParams,
+    uri: &str,
+    position: Position,
+    include_declaration: bool,
+    include_aliases: bool,
     token: &CancellationToken,
 ) -> Result<Vec<Location>, Cancelled> {
-    let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(Vec::new());
     };
     let Some(doc) = db.get_document(uri).cloned() else {
         return Ok(Vec::new());
     };
-    let offset = doc.line_index.position_to_offset(&doc.text, params.position);
+    let offset = doc.line_index.position_to_offset(&doc.text, position);
 
     let Some(occ) = analyzed.index.occurrence_at(offset).cloned() else {
         return Ok(Vec::new());
@@ -1074,7 +1102,18 @@ pub fn handle_references(
         SymbolKey::Local { uri: def_uri, .. } | SymbolKey::Param { uri: def_uri, .. } => {
             vec![def_uri.clone()]
         }
-        _ => db.all_uris(),
+        key if key.is_unresolved() || key.is_builtin() => vec![uri.to_string()],
+        key => {
+            if let Some(def_uri) = key.defining_uri() {
+                let mut uris = db.candidate_uris_for_module(def_uri);
+                if !uris.iter().any(|u| u == uri) {
+                    uris.push(uri.to_string());
+                }
+                uris
+            } else {
+                vec![uri.to_string()]
+            }
+        }
     };
 
     let mut locations = Vec::new();
@@ -1089,7 +1128,10 @@ pub fn handle_references(
             continue;
         };
         for item in &file_analyzed.index.occurrences {
-            if item.key == occ.key && (params.context.include_declaration || !item.is_definition) {
+            if item.key == occ.key
+                && (include_declaration || !item.is_definition)
+                && (include_aliases || !item.is_alias)
+            {
                 locations.push(Location {
                     uri: target_uri.clone(),
                     range: file_doc.line_index.span_to_range(&file_doc.text, item.span),
@@ -1099,6 +1141,21 @@ pub fn handle_references(
     }
 
     Ok(locations)
+}
+
+pub fn handle_references(
+    db: &mut AnalysisDb,
+    params: &ReferenceParams,
+    token: &CancellationToken,
+) -> Result<Vec<Location>, Cancelled> {
+    collect_references(
+        db,
+        &params.text_document.uri,
+        params.position,
+        params.context.include_declaration,
+        true,
+        token,
+    )
 }
 
 pub fn handle_prepare_rename(
@@ -1122,20 +1179,32 @@ pub fn handle_prepare_rename(
         )));
     };
 
-    if matches!(occ.key, SymbolKey::Module(_)) {
+    if matches!(occ.key, SymbolKey::Module { .. }) {
         return Ok(Err((
             ERR_REQUEST_FAILED,
             "renaming module import paths is not supported".to_string(),
         )));
     }
 
-    if let SymbolKey::Function(ref fname) = occ.key {
-        if builtin_signature(fname).is_some() {
-            return Ok(Err((
-                ERR_REQUEST_FAILED,
-                format!("cannot rename built-in intrinsic `{}`", fname),
-            )));
-        }
+    if occ.is_alias {
+        return Ok(Err((
+            ERR_REQUEST_FAILED,
+            format!("cannot rename local import alias `{}`", occ.name),
+        )));
+    }
+
+    if occ.key.is_builtin() {
+        return Ok(Err((
+            ERR_REQUEST_FAILED,
+            format!("cannot rename built-in intrinsic `{}`", occ.name),
+        )));
+    }
+
+    if occ.key.is_unresolved() {
+        return Ok(Err((
+            ERR_REQUEST_FAILED,
+            format!("cannot resolve definition for `{}`", occ.name),
+        )));
     }
 
     let Some(def) = db.find_definition(uri, &occ.key, token)? else {
@@ -1188,16 +1257,14 @@ pub fn handle_rename(
         Err(e) => return Ok(Err(e)),
     }
 
-    let ref_params = ReferenceParams {
-        text_document: TextDocumentIdentifier {
-            uri: params.text_document.uri.clone(),
-        },
-        position: params.position,
-        context: ReferenceContext {
-            include_declaration: true,
-        },
-    };
-    let locations = handle_references(db, &ref_params, token)?;
+    let locations = collect_references(
+        db,
+        &params.text_document.uri,
+        params.position,
+        true,
+        false,
+        token,
+    )?;
 
     let mut changes: HashMap<String, Vec<TextEdit>> = HashMap::new();
     for loc in locations {
@@ -1426,9 +1493,15 @@ pub fn handle_code_action(
             "E0202" | "E0227" => {
                 if let Some(sym_name) = extract_backticked(&diag.message) {
                     let key = if code == "E0202" {
-                        SymbolKey::Struct(sym_name.to_string())
+                        SymbolKey::Struct {
+                            module: ModuleScope::Unresolved,
+                            name: sym_name.to_string(),
+                        }
                     } else {
-                        SymbolKey::Function(sym_name.to_string())
+                        SymbolKey::Function {
+                            module: ModuleScope::Unresolved,
+                            name: sym_name.to_string(),
+                        }
                     };
                     if let Some(def) = db.find_definition(uri, &key, token)? {
                         if def.uri != *uri {
@@ -1693,14 +1766,19 @@ pub fn handle_semantic_tokens_full(
                             0
                         };
                         let ty = match &occ.key {
-                            SymbolKey::Module(_) => SEM_TYPE_NAMESPACE,
-                            SymbolKey::Struct(_) => SEM_TYPE_STRUCT,
-                            SymbolKey::Enum(_) => SEM_TYPE_ENUM,
+                            SymbolKey::Module { .. } => SEM_TYPE_NAMESPACE,
+                            SymbolKey::Struct { .. } => SEM_TYPE_STRUCT,
+                            SymbolKey::Enum { .. } => SEM_TYPE_ENUM,
                             SymbolKey::EnumVariant { .. } => SEM_TYPE_ENUM_MEMBER,
-                            SymbolKey::Trait(_) | SymbolKey::Effect(_) => SEM_TYPE_INTERFACE,
-                            SymbolKey::TypeAlias(_) => SEM_TYPE_TYPE,
-                            SymbolKey::Function(fname) => {
-                                if builtin_signature(fname).is_some() {
+                            SymbolKey::Trait { .. } | SymbolKey::Effect { .. } => {
+                                SEM_TYPE_INTERFACE
+                            }
+                            SymbolKey::TypeAlias { .. } => SEM_TYPE_TYPE,
+                            SymbolKey::Function {
+                                module,
+                                name: fname,
+                            } => {
+                                if module.is_builtin() || builtin_signature(fname).is_some() {
                                     mods |= SEM_MOD_DEFAULT_LIBRARY;
                                 }
                                 SEM_TYPE_FUNCTION
@@ -1710,12 +1788,12 @@ pub fn handle_semantic_tokens_full(
                             | SymbolKey::EffectOp { .. } => SEM_TYPE_METHOD,
                             SymbolKey::Field { .. } => SEM_TYPE_PROPERTY,
                             SymbolKey::Param { .. } => SEM_TYPE_PARAMETER,
-                            SymbolKey::Const(_) => {
+                            SymbolKey::Const { .. } => {
                                 mods |= SEM_MOD_READONLY;
                                 SEM_TYPE_VARIABLE
                             }
-                            SymbolKey::Local { .. } | SymbolKey::Static(_) => SEM_TYPE_VARIABLE,
-                            SymbolKey::Impl(_) => SEM_TYPE_TYPE,
+                            SymbolKey::Local { .. } | SymbolKey::Static { .. } => SEM_TYPE_VARIABLE,
+                            SymbolKey::Impl { .. } => SEM_TYPE_TYPE,
                         };
                         Some((ty, mods))
                     } else {
@@ -2055,6 +2133,39 @@ pub fn handle_signature_help(
         return Ok(None);
     }
 
+    let callee_start = before_generics.len().saturating_sub(callee_name.len());
+    let is_dot_call = prefix_before_callee.trim_end().ends_with('.');
+
+    // Prefer module-qualified resolution from the indexed symbol occurrence at the callee site.
+    if let Some(occ) = analyzed.index.occurrence_at(callee_start).cloned() {
+        match &occ.key {
+            SymbolKey::Function {
+                module: ModuleScope::Builtin,
+                name: fname,
+            } => {
+                if let Some((sig, docs)) = builtin_signature(fname) {
+                    return Ok(Some(build_signature_help_from_label(
+                        sig,
+                        Some(docs),
+                        active_param,
+                        false,
+                    )));
+                }
+            }
+            SymbolKey::Function { .. } | SymbolKey::Method { .. } if !occ.key.is_unresolved() => {
+                if let Some(def) = db.find_definition(uri, &occ.key, token)? {
+                    return Ok(Some(build_signature_help_from_label(
+                        &def.detail,
+                        None,
+                        active_param,
+                        is_dot_call,
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Case 1: Dot-method call `recv.method(`
     if let Some(before_dot) = prefix_before_callee.trim_end().strip_suffix('.') {
         let (recv_ident, _) = split_trailing_ident(before_dot.trim_end());
@@ -2090,18 +2201,56 @@ pub fn handle_signature_help(
         return Ok(None);
     }
 
-    // Case 2: Path call `head::tail(`
+    // Case 2: Path call `head::tail(` (mid-edit fallback when AST has no Call/PathCall node)
     if let Some(before_colons) = prefix_before_callee.trim_end().strip_suffix("::") {
         let (head, _) = split_trailing_ident(before_colons.trim_end());
-        if !head.is_empty() && analyzed.typed.structs.contains_key(head) {
-            for mdef in db.find_methods_for_type(uri, head, token)? {
-                if mdef.name == callee_name {
+        if !head.is_empty() {
+            // Check if `head` is an imported module qualifier
+            let mut matched_mod_uri: Option<String> = None;
+            for (imp_path, target_uri) in &analyzed.resolved_imports {
+                if imp_path.last().map(String::as_str) == Some(head) {
+                    matched_mod_uri = Some(target_uri.clone());
+                    break;
+                }
+            }
+            if let Some(target_uri) = matched_mod_uri {
+                let qkey = SymbolKey::Function {
+                    module: ModuleScope::file_root(target_uri),
+                    name: callee_name.to_string(),
+                };
+                if let Some(def) = db.find_definition(uri, &qkey, token)? {
                     return Ok(Some(build_signature_help_from_label(
-                        &mdef.detail,
+                        &def.detail,
                         None,
                         active_param,
                         false,
                     )));
+                }
+            }
+            // Check if `head` is a local inline `mod`
+            let inline_key = SymbolKey::Function {
+                module: ModuleScope::file_mod(uri.to_string(), vec![head.to_string()]),
+                name: callee_name.to_string(),
+            };
+            if let Some(def) = db.find_definition(uri, &inline_key, token)? {
+                return Ok(Some(build_signature_help_from_label(
+                    &def.detail,
+                    None,
+                    active_param,
+                    false,
+                )));
+            }
+            // Otherwise check associated methods on a struct
+            if analyzed.typed.structs.contains_key(head) {
+                for mdef in db.find_methods_for_type(uri, head, token)? {
+                    if mdef.name == callee_name {
+                        return Ok(Some(build_signature_help_from_label(
+                            &mdef.detail,
+                            None,
+                            active_param,
+                            false,
+                        )));
+                    }
                 }
             }
         }
@@ -2161,7 +2310,10 @@ pub fn handle_signature_help(
 
     if let Some(def) = db.find_definition(
         uri,
-        &SymbolKey::Function(callee_name.to_string()),
+        &SymbolKey::Function {
+            module: ModuleScope::Unresolved,
+            name: callee_name.to_string(),
+        },
         token,
     )? {
         return Ok(Some(build_signature_help_from_label(
