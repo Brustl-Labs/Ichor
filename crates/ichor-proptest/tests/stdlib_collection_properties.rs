@@ -97,7 +97,7 @@ fn prop_vec_state_machine_and_algebraic_laws() {
                 VecOp::Clear => {
                     model.clear();
                     sut.clear();
-                    if !sut.is_empty() || sut.len() != 0 {
+                    if !sut.is_empty() {
                         return Err("clear did not leave vec empty".into());
                     }
                 }

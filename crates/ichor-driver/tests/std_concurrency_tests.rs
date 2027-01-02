@@ -294,7 +294,7 @@ fn main() {
 
 fn find_tsan_c_compiler() -> &'static str {
     static TSAN_COMPILER: OnceLock<&'static str> = OnceLock::new();
-    *TSAN_COMPILER.get_or_init(|| {
+    TSAN_COMPILER.get_or_init(|| {
         for driver in ["clang", "gcc"] {
             let probe_id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_bin = std::env::temp_dir().join(format!(

@@ -439,7 +439,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     .unwrap();
 
     // 1. JSON format on failing file
-    let out_json = Command::new(&bin)
+    let out_json = Command::new(bin)
         .args(["check", bad_file.to_str().unwrap(), "--format", "json"])
         .output_retry()
         .expect("run ichor check --format json");
@@ -451,7 +451,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     assert!(json_val["diagnostics"].as_array().unwrap().len() >= 4);
 
     // 2. SARIF format on failing file
-    let out_sarif = Command::new(&bin)
+    let out_sarif = Command::new(bin)
         .args(["check", bad_file.to_str().unwrap(), "--format=sarif"])
         .output_retry()
         .expect("run ichor check --format=sarif");
@@ -462,7 +462,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     assert!(sarif_val["runs"][0]["results"].as_array().unwrap().len() >= 4);
 
     // 3. Compact format with --max-errors=2
-    let out_compact = Command::new(&bin)
+    let out_compact = Command::new(bin)
         .args([
             "check",
             bad_file.to_str().unwrap(),
@@ -476,7 +476,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     assert_eq!(stderr_str.lines().count(), 2);
 
     // 4. TTY format with NO_COLOR=1 must not contain ANSI escapes
-    let out_tty = Command::new(&bin)
+    let out_tty = Command::new(bin)
         .env("NO_COLOR", "1")
         .args(["check", bad_file.to_str().unwrap(), "--format=tty"])
         .output_retry()
@@ -489,7 +489,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     // 5. JSON format on valid file returns ok: true and exit 0
     let ok_file = tmp_dir.join("ok.ichor");
     std::fs::write(&ok_file, "fn main() {\n    let x: i64 = 42;\n    println_i64(x);\n}\n").unwrap();
-    let out_ok = Command::new(&bin)
+    let out_ok = Command::new(bin)
         .args(["check", ok_file.to_str().unwrap(), "--format", "json"])
         .output_retry()
         .expect("run ichor check on valid file");

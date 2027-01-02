@@ -265,6 +265,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn formats_templates_and_escapes() {
         let rendered = format_template(
             "{{val}}={:04x}, pi={:.2}, ok={}",

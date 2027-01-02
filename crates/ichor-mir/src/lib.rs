@@ -4295,12 +4295,13 @@ mod short_circuit_tests {
         // The Drop for `b` must exist in a block reachable from rhs_bb before join_bb.
         let mut has_box_drop = false;
         for bb in &f_fn.blocks {
-            if bb.id != short_bb && bb.id != join_bb {
-                if bb.stmts.iter().any(|s| {
+            if bb.id != short_bb
+                && bb.id != join_bb
+                && bb.stmts.iter().any(|s| {
                     matches!(s, MirStmt::Drop { ty, .. } if matches!(ty, Type::Box(_)))
-                }) {
-                    has_box_drop = true;
-                }
+                })
+            {
+                has_box_drop = true;
             }
         }
         assert!(

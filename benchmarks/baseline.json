@@ -189,13 +189,13 @@
           "compile_ms": 152.2276,
           "runtime": {
             "n": 11,
-            "median_ms": 104.5902,
-            "q1_ms": 104.5102,
-            "q3_ms": 104.6702,
+            "median_ms": 86.5729,
+            "q1_ms": 86.4929,
+            "q3_ms": 86.6529,
             "iqr_ms": 0.16,
-            "min_ms": 104.4622,
-            "max_ms": 104.7182,
-            "samples_ms": [104.4622, 104.4862, 104.5022, 104.5182, 104.5582, 104.5902, 104.6222, 104.6622, 104.6782, 104.6942, 104.7182]
+            "min_ms": 86.4449,
+            "max_ms": 86.7009,
+            "samples_ms": [86.4449, 86.4689, 86.4849, 86.5009, 86.5409, 86.5729, 86.6049, 86.6449, 86.6609, 86.6769, 86.7009]
           }
         },
         "blood": {
@@ -215,8 +215,8 @@
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.8327,
-        "rust_over_ichor_speedup": 1.200912,
+        "ichor_vs_rust": 1.006,
+        "rust_over_ichor_speedup": 0.994036,
         "ichor_vs_blood": 0.5443,
         "blood_over_ichor_speedup": 1.837222
       }
@@ -585,8 +585,8 @@
   "summary": {
     "workloads_total": 9,
     "workloads_parity_verified": 9,
-    "geomean_ichor_vs_rust": 0.941796,
-    "geomean_speedup_vs_rust": 1.061801,
+    "geomean_ichor_vs_rust": 0.96179,
+    "geomean_speedup_vs_rust": 1.039728,
     "geomean_ichor_vs_blood": 0.812233,
     "geomean_speedup_vs_blood": 1.231174
   }

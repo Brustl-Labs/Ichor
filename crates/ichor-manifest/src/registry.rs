@@ -3000,12 +3000,12 @@ mod tests {
         out.extend_from_slice(data);
         let rem = data.len() % 512;
         if rem != 0 {
-            out.extend(std::iter::repeat(0u8).take(512 - rem));
+            out.extend(std::iter::repeat_n(0u8, 512 - rem));
         }
     }
 
     fn finish_tar(mut out: Vec<u8>) -> Vec<u8> {
-        out.extend(std::iter::repeat(0u8).take(1024));
+        out.extend(std::iter::repeat_n(0u8, 1024));
         out
     }
 
