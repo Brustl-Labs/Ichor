@@ -1,0 +1,488 @@
+/// Fast growable byte buffer, i64 vector, and flat packed string list for `igrep`.
+/// Designed for zero-per-line allocation and buffered stdout writes.
+import std::sys::ffi;
+
+pub struct Buf {
+    pub ptr: u64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+pub fn buf_new() -> Buf {
+    Buf { ptr: 0 as u64, len: 0, cap: 0 }
+}
+
+pub fn buf_with_cap(cap: i64) -> Buf {
+    if cap <= 0 {
+        return buf_new();
+    }
+    // SAFETY: `ichor_rt_alloc` allocates `cap` bytes via `malloc`.
+    let p = unsafe { ichor_rt_alloc(cap) };
+    if p == (0 as u64) {
+        return buf_new();
+    }
+    Buf { ptr: p, len: 0, cap: cap }
+}
+
+pub fn buf_free(b: Buf) {
+    if b.ptr != (0 as u64) {
+        // SAFETY: `b.ptr` was allocated by `ichor_rt_alloc`/`ichor_rt_realloc` and `b` is consumed.
+        unsafe { ichor_rt_free(b.ptr); }
+    }
+}
+
+pub fn buf_clear(b: &mut Buf) {
+    b.len = 0;
+}
+
+pub fn buf_reserve(b: &mut Buf, additional: i64) {
+    if additional <= 0 {
+        return;
+    }
+    let needed = b.len + additional;
+    if needed <= b.cap {
+        return;
+    }
+    let mut new_cap = if b.cap < 64 { 64 } else { b.cap * 2 };
+    while new_cap < needed {
+        new_cap = new_cap * 2;
+    }
+    // SAFETY: `b.ptr` is either null or a live heap buffer from `ichor_rt_alloc`/`ichor_rt_realloc`.
+    let p = unsafe { ichor_rt_realloc(b.ptr, new_cap) };
+    if p == (0 as u64) {
+        // SAFETY: Fatal out-of-memory terminates process with exit code 2.
+        unsafe { ichor_rt_exit(2); }
+        return;
+    }
+    b.ptr = p;
+    b.cap = new_cap;
+}
+
+pub fn buf_push_byte(b: &mut Buf, byte: i64) {
+    if b.len >= b.cap {
+        buf_reserve(&mut *b, 1);
+    }
+    // SAFETY: `b.len < b.cap` and `b.ptr` is non-null after `buf_reserve`.
+    unsafe { *((b.ptr + (b.len as u64)) as *mut u8) = byte as u8; }
+    b.len += 1;
+}
+
+pub fn buf_push_raw(b: &mut Buf, src: u64, n: i64) {
+    if n <= 0 {
+        return;
+    }
+    if src == (0 as u64) {
+        return;
+    }
+    buf_reserve(&mut *b, n);
+    // SAFETY: `[b.ptr + b.len, b.ptr + b.len + n)` is within `b.cap` and `[src, src + n)` is valid.
+    unsafe { ichor_rt_memcpy(b.ptr + (b.len as u64), src, n); }
+    b.len += n;
+}
+
+pub fn buf_push_str(b: &mut Buf, s: str) {
+    let n = str_len(s);
+    if n > 0 {
+        buf_push_raw(&mut *b, str_ptr(s), n);
+    }
+}
+
+pub fn buf_push_jkey(b: &mut Buf, key: str) {
+    buf_push_byte(&mut *b, 34);
+    buf_push_str(&mut *b, key);
+    buf_push_byte(&mut *b, 34);
+    buf_push_byte(&mut *b, 58);
+}
+
+pub fn buf_push_jstr(b: &mut Buf, val: str) {
+    buf_push_byte(&mut *b, 34);
+    buf_push_str(&mut *b, val);
+    buf_push_byte(&mut *b, 34);
+}
+
+pub fn buf_push_i64(b: &mut Buf, val: i64) {
+    let mut v = val;
+    if v == 0 {
+        buf_push_byte(&mut *b, 48);
+        return;
+    }
+    if v < 0 {
+        buf_push_byte(&mut *b, 45);
+        v = 0 - v;
+    }
+    buf_reserve(&mut *b, 24);
+    let start = b.len;
+    while v > 0 {
+        let d = v % 10;
+        write_byte_raw(b.ptr, b.len, 48 + d);
+        b.len += 1;
+        v = v / 10;
+    }
+    let mut lo = start;
+    let mut hi = b.len - 1;
+    while lo < hi {
+        let a = read_byte_raw(b.ptr, lo);
+        let c = read_byte_raw(b.ptr, hi);
+        write_byte_raw(b.ptr, lo, c);
+        write_byte_raw(b.ptr, hi, a);
+        lo += 1;
+        hi -= 1;
+    }
+}
+
+pub fn buf_push_json_escaped(b: &mut Buf, src: u64, n: i64) {
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < n {
+        let c = read_byte_raw(src, i);
+        let need_esc = if c == 34 || c == 92 || c < 32 { true } else { false };
+        if need_esc {
+            if i > chunk_start {
+                buf_push_raw(&mut *b, src + (chunk_start as u64), i - chunk_start);
+            }
+            if c == 34 {
+                buf_push_str(&mut *b, "\\\"");
+            } else if c == 92 {
+                buf_push_str(&mut *b, "\\\\");
+            } else if c == 10 {
+                buf_push_str(&mut *b, "\\n");
+            } else if c == 13 {
+                buf_push_str(&mut *b, "\\r");
+            } else if c == 9 {
+                buf_push_str(&mut *b, "\\t");
+            } else if c == 8 {
+                buf_push_str(&mut *b, "\\b");
+            } else if c == 12 {
+                buf_push_str(&mut *b, "\\f");
+            } else {
+                buf_push_str(&mut *b, "\\u00");
+                let hi = (c / 16) % 16;
+                let lo = c % 16;
+                buf_push_byte(&mut *b, if hi < 10 { 48 + hi } else { 87 + hi });
+                buf_push_byte(&mut *b, if lo < 10 { 48 + lo } else { 87 + lo });
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if n > chunk_start {
+        buf_push_raw(&mut *b, src + (chunk_start as u64), n - chunk_start);
+    }
+}
+
+pub fn write_all_fd(fd: i64, ptr: u64, len: i64) {
+    let mut off = 0;
+    while off < len {
+        // SAFETY: `ptr + off` has `len - off` readable bytes.
+        let n = unsafe { ichor_rt_write(fd, ptr + (off as u64), len - off) };
+        if n <= 0 {
+            return;
+        }
+        off += n;
+    }
+}
+
+pub fn buf_flush_fd(b: &mut Buf, fd: i64) {
+    if b.len > 0 {
+        write_all_fd(fd, b.ptr, b.len);
+        b.len = 0;
+    }
+}
+
+pub fn read_byte_raw(ptr: u64, idx: i64) -> i64 {
+    // SAFETY: Caller ensures `0 <= idx < len` for valid buffer `ptr`.
+    return unsafe { *((ptr + (idx as u64)) as *const u8) as i64 };
+}
+
+pub fn write_byte_raw(ptr: u64, idx: i64, val: i64) {
+    // SAFETY: Caller ensures `0 <= idx < cap` for valid buffer `ptr`.
+    unsafe { *((ptr + (idx as u64)) as *mut u8) = val as u8; }
+}
+
+pub fn ascii_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    c
+}
+
+pub fn is_word_byte(c: i64) -> bool {
+    if c >= 97 && c <= 122 {
+        return true;
+    }
+    if c >= 65 && c <= 90 {
+        return true;
+    }
+    if c >= 48 && c <= 57 {
+        return true;
+    }
+    c == 95
+}
+
+pub fn raw_eq_str(ptr: u64, len: i64, lit: str) -> bool {
+    let lit_len = str_len(lit);
+    if len != lit_len {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    // SAFETY: Both pointers have at least `len` readable bytes.
+    let cmp = unsafe { ichor_rt_memcmp(ptr, str_ptr(lit), len) };
+    return cmp == 0;
+}
+
+pub fn raw_starts_with_str(ptr: u64, len: i64, lit: str) -> bool {
+    let lit_len = str_len(lit);
+    if len < lit_len {
+        return false;
+    }
+    if lit_len == 0 {
+        return true;
+    }
+    // SAFETY: Both pointers have at least `lit_len` readable bytes.
+    let cmp = unsafe { ichor_rt_memcmp(ptr, str_ptr(lit), lit_len) };
+    return cmp == 0;
+}
+
+pub fn raw_ends_with_str(ptr: u64, len: i64, lit: str) -> bool {
+    let lit_len = str_len(lit);
+    if len < lit_len {
+        return false;
+    }
+    if lit_len == 0 {
+        return true;
+    }
+    // SAFETY: `ptr + (len - lit_len)` and `str_ptr(lit)` each have `lit_len` readable bytes.
+    let cmp = unsafe { ichor_rt_memcmp(ptr + ((len - lit_len) as u64), str_ptr(lit), lit_len) };
+    return cmp == 0;
+}
+
+pub fn parse_nonneg_i64(ptr: u64, len: i64) -> i64 {
+    if len <= 0 {
+        return -1;
+    }
+    let mut val = 0;
+    let mut i = 0;
+    while i < len {
+        let c = read_byte_raw(ptr, i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        val = val * 10 + (c - 48);
+        i += 1;
+    }
+    val
+}
+
+pub struct I64Vec {
+    pub ptr: u64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+pub fn i64vec_new() -> I64Vec {
+    I64Vec { ptr: 0 as u64, len: 0, cap: 0 }
+}
+
+pub fn i64vec_with_cap(cap: i64) -> I64Vec {
+    if cap <= 0 {
+        return i64vec_new();
+    }
+    // SAFETY: Allocates `cap * 8` bytes for `i64` elements.
+    let p = unsafe { ichor_rt_alloc(cap * 8) };
+    if p == (0 as u64) {
+        return i64vec_new();
+    }
+    I64Vec { ptr: p, len: 0, cap: cap }
+}
+
+pub fn i64vec_free(v: I64Vec) {
+    if v.ptr != (0 as u64) {
+        // SAFETY: `v.ptr` was allocated by `ichor_rt_alloc`/`ichor_rt_realloc` and `v` is consumed.
+        unsafe { ichor_rt_free(v.ptr); }
+    }
+}
+
+pub fn i64vec_clear(v: &mut I64Vec) {
+    v.len = 0;
+}
+
+pub fn i64vec_reserve(v: &mut I64Vec, additional: i64) {
+    if additional <= 0 {
+        return;
+    }
+    let needed = v.len + additional;
+    if needed <= v.cap {
+        return;
+    }
+    let mut new_cap = if v.cap < 16 { 16 } else { v.cap * 2 };
+    while new_cap < needed {
+        new_cap = new_cap * 2;
+    }
+    // SAFETY: Reallocates `v.ptr` to `new_cap * 8` bytes.
+    let p = unsafe { ichor_rt_realloc(v.ptr, new_cap * 8) };
+    if p == (0 as u64) {
+        // SAFETY: Fatal out-of-memory exits with code 2.
+        unsafe { ichor_rt_exit(2); }
+        return;
+    }
+    v.ptr = p;
+    v.cap = new_cap;
+}
+
+pub fn i64vec_push(v: &mut I64Vec, val: i64) {
+    if v.len >= v.cap {
+        i64vec_reserve(&mut *v, 1);
+    }
+    // SAFETY: `v.len < v.cap` within allocated `i64` array.
+    unsafe { *((v.ptr + ((v.len * 8) as u64)) as *mut i64) = val; }
+    v.len += 1;
+}
+
+pub fn i64vec_get(v: &I64Vec, idx: i64) -> i64 {
+    // SAFETY: Caller ensures `0 <= idx < v.len`.
+    return unsafe { *((v.ptr + ((idx * 8) as u64)) as *const i64) };
+}
+
+pub fn i64vec_set(v: &mut I64Vec, idx: i64, val: i64) {
+    // SAFETY: Caller ensures `0 <= idx < v.cap`.
+    unsafe { *((v.ptr + ((idx * 8) as u64)) as *mut i64) = val; }
+}
+
+/// Flat packed list of byte strings in a single contiguous buffer.
+pub struct StrList {
+    pub data: Buf,
+    pub offsets: I64Vec,
+    pub lens: I64Vec,
+    pub flags: I64Vec,
+}
+
+pub fn strlist_new() -> StrList {
+    StrList {
+        data: buf_new(),
+        offsets: i64vec_new(),
+        lens: i64vec_new(),
+        flags: i64vec_new(),
+    }
+}
+
+pub fn strlist_with_cap(items: i64, bytes: i64) -> StrList {
+    StrList {
+        data: buf_with_cap(bytes),
+        offsets: i64vec_with_cap(items),
+        lens: i64vec_with_cap(items),
+        flags: i64vec_with_cap(items),
+    }
+}
+
+pub fn strlist_free(list: StrList) {
+    buf_free(list.data);
+    i64vec_free(list.offsets);
+    i64vec_free(list.lens);
+    i64vec_free(list.flags);
+}
+
+pub fn strlist_len(list: &StrList) -> i64 {
+    list.offsets.len
+}
+
+pub fn strlist_push_raw(list: &mut StrList, ptr: u64, len: i64, flag: i64) {
+    let off = list.data.len;
+    if len > 0 {
+        buf_push_raw(&mut list.data, ptr, len);
+    }
+    i64vec_push(&mut list.offsets, off);
+    i64vec_push(&mut list.lens, len);
+    i64vec_push(&mut list.flags, flag);
+}
+
+pub fn strlist_push_str(list: &mut StrList, s: str, flag: i64) {
+    strlist_push_raw(&mut *list, str_ptr(s), str_len(s), flag);
+}
+
+pub fn strlist_ptr(list: &StrList, idx: i64) -> u64 {
+    let off = i64vec_get(&list.offsets, idx);
+    list.data.ptr + (off as u64)
+}
+
+pub fn strlist_item_len(list: &StrList, idx: i64) -> i64 {
+    i64vec_get(&list.lens, idx)
+}
+
+pub fn strlist_flag(list: &StrList, idx: i64) -> i64 {
+    i64vec_get(&list.flags, idx)
+}
+
+fn cmp_strlist_items(list: &StrList, a_idx: i64, b_idx: i64) -> i64 {
+    let a_ptr = strlist_ptr(list, a_idx);
+    let a_len = strlist_item_len(list, a_idx);
+    let b_ptr = strlist_ptr(list, b_idx);
+    let b_len = strlist_item_len(list, b_idx);
+    let min_len = if a_len < b_len { a_len } else { b_len };
+    if min_len > 0 {
+        // SAFETY: Both slices have at least `min_len` readable bytes in `list.data`.
+        let c = unsafe { ichor_rt_memcmp(a_ptr, b_ptr, min_len) };
+        if c != 0 {
+            return c;
+        }
+    }
+    if a_len < b_len {
+        return -1;
+    }
+    if a_len > b_len {
+        return 1;
+    }
+    0
+}
+
+fn strlist_swap_meta(list: &mut StrList, i: i64, j: i64) {
+    if i == j {
+        return;
+    }
+    let o_i = i64vec_get(&list.offsets, i);
+    let l_i = i64vec_get(&list.lens, i);
+    let f_i = i64vec_get(&list.flags, i);
+    let o_j = i64vec_get(&list.offsets, j);
+    let l_j = i64vec_get(&list.lens, j);
+    let f_j = i64vec_get(&list.flags, j);
+    i64vec_set(&mut list.offsets, i, o_j);
+    i64vec_set(&mut list.lens, i, l_j);
+    i64vec_set(&mut list.flags, i, f_j);
+    i64vec_set(&mut list.offsets, j, o_i);
+    i64vec_set(&mut list.lens, j, l_i);
+    i64vec_set(&mut list.flags, j, f_i);
+}
+
+fn strlist_qsort_range(list: &mut StrList, lo: i64, hi: i64, desc: bool) {
+    if lo >= hi {
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    strlist_swap_meta(&mut *list, mid, hi);
+    let mut store = lo;
+    let mut i = lo;
+    while i < hi {
+        let c = cmp_strlist_items(&*list, i, hi);
+        let take = if desc { c > 0 } else { c < 0 };
+        if take {
+            strlist_swap_meta(&mut *list, i, store);
+            store += 1;
+        }
+        i += 1;
+    }
+    strlist_swap_meta(&mut *list, store, hi);
+    if store > lo {
+        strlist_qsort_range(&mut *list, lo, store - 1, desc);
+    }
+    if store < hi {
+        strlist_qsort_range(&mut *list, store + 1, hi, desc);
+    }
+}
+
+pub fn strlist_sort(list: &mut StrList, desc: bool) {
+    let n = strlist_len(&*list);
+    if n > 1 {
+        strlist_qsort_range(&mut *list, 0, n - 1, desc);
+    }
+}

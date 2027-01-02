@@ -16,7 +16,11 @@
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if !defined(__APPLE__) && !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -490,4 +494,524 @@ int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out) {
     *(int64_t*)(uintptr_t)secs_out = (int64_t)ts.tv_sec;
     *(int64_t*)(uintptr_t)nanos_out = (int64_t)ts.tv_nsec;
     return 0;
+}
+
+/* --- Directory traversal, terminal detection, and fast byte scanning --- */
+
+uint64_t ichor_rt_dir_open(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        ichor_rt_saved_errno = EINVAL;
+        return 0;
+    }
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    DIR* d = opendir(path_buf);
+    if (d == NULL) {
+        ichor_rt_saved_errno = errno;
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)d;
+}
+
+int64_t ichor_rt_dir_next(uint64_t dir_handle, uint64_t name_buf, int64_t name_cap, uint64_t type_out) {
+    if (dir_handle == 0 || name_buf == 0 || name_cap <= 0) {
+        ichor_rt_saved_errno = EINVAL;
+        return -1;
+    }
+    DIR* d = (DIR*)(uintptr_t)dir_handle;
+    errno = 0;
+    struct dirent* ent = readdir(d);
+    if (ent == NULL) {
+        if (errno != 0) {
+            ichor_rt_saved_errno = errno;
+            return -1;
+        }
+        return 0;
+    }
+    size_t len = strlen(ent->d_name);
+    if ((int64_t)len > name_cap) {
+        len = (size_t)name_cap;
+    }
+    if (len > 0) {
+        memcpy((void*)(uintptr_t)name_buf, ent->d_name, len);
+    }
+    if (type_out != 0) {
+        int64_t kind = 0;
+#ifdef DT_REG
+        if (ent->d_type == DT_REG) kind = 1;
+        else if (ent->d_type == DT_DIR) kind = 2;
+        else if (ent->d_type == DT_LNK) kind = 3;
+#endif
+        *(int64_t*)(uintptr_t)type_out = kind;
+    }
+    return (int64_t)len;
+}
+
+void ichor_rt_dir_close(uint64_t dir_handle) {
+    if (dir_handle != 0) {
+        closedir((DIR*)(uintptr_t)dir_handle);
+    }
+}
+
+int64_t ichor_rt_is_dir(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) return 0;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    struct stat st;
+    if (stat(path_buf, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 1;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_is_symlink(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) return 0;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    struct stat st;
+    if (lstat(path_buf, &st) == 0 && S_ISLNK(st.st_mode)) {
+        return 1;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_isatty(int64_t fd) {
+    if (fd < 0) return 0;
+    return isatty((int)fd) ? 1 : 0;
+}
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static inline int ichor_rt_ctz32(uint32_t m) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(m);
+#else
+    int c = 0;
+    while ((m & 1u) == 0u) { m >>= 1; c++; }
+    return c;
+#endif
+}
+
+static inline int ichor_rt_clz32(uint32_t m) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clz(m);
+#else
+    int c = 0;
+    for (int i = 31; i >= 0; i--) {
+        if ((m & (1u << i)) != 0u) return 31 - i;
+        c++;
+    }
+    return c;
+#endif
+}
+
+int64_t ichor_rt_memchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return -1;
+    const uint8_t* base = (const uint8_t*)(uintptr_t)hay;
+    const void* found = memchr(base, (int)(byte_val & 0xFF), (size_t)hay_len);
+    if (found == NULL) return -1;
+    return (int64_t)((const uint8_t*)found - base);
+}
+
+int64_t ichor_rt_memrchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return -1;
+    const uint8_t* base = (const uint8_t*)(uintptr_t)hay;
+    uint8_t target = (uint8_t)(byte_val & 0xFF);
+    int64_t i = hay_len;
+#if defined(__AVX2__)
+    if (i >= 32) {
+        __m256i vtarget = _mm256_set1_epi8((char)target);
+        while (i >= 32) {
+            i -= 32;
+            __m256i chunk = _mm256_loadu_si256((const __m256i*)(base + i));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vtarget));
+            if (m != 0u) {
+                return i + (31 - ichor_rt_clz32(m));
+            }
+        }
+    }
+#elif defined(__SSE2__)
+    if (i >= 16) {
+        __m128i vtarget = _mm_set1_epi8((char)target);
+        while (i >= 16) {
+            i -= 16;
+            __m128i chunk = _mm_loadu_si128((const __m128i*)(base + i));
+            uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vtarget));
+            if (m != 0u) {
+                return i + (31 - ichor_rt_clz32(m));
+            }
+        }
+    }
+#endif
+    for (int64_t j = i - 1; j >= 0; j--) {
+        if (base[j] == target) return j;
+    }
+    return -1;
+}
+
+int64_t ichor_rt_memcmp(uint64_t a, uint64_t b, int64_t len) {
+    if (len <= 0) return 0;
+    if (a == 0 || b == 0) return (a < b) ? -1 : (a > b ? 1 : 0);
+    return (int64_t)memcmp((const void*)(uintptr_t)a, (const void*)(uintptr_t)b, (size_t)len);
+}
+
+int64_t ichor_rt_memmem(uint64_t hay, int64_t hay_len, uint64_t needle, int64_t needle_len) {
+    if (needle_len <= 0) return 0;
+    if (hay == 0 || needle == 0 || hay_len < needle_len) return -1;
+    const uint8_t* h = (const uint8_t*)(uintptr_t)hay;
+    const uint8_t* n = (const uint8_t*)(uintptr_t)needle;
+    if (needle_len == 1) {
+        const void* f = memchr(h, (int)n[0], (size_t)hay_len);
+        return f ? (int64_t)((const uint8_t*)f - h) : -1;
+    }
+    uint8_t first = n[0];
+    uint8_t last = n[needle_len - 1];
+    size_t nlen = (size_t)needle_len;
+    size_t off2 = nlen - 1;
+    size_t max_start = (size_t)(hay_len - needle_len);
+    size_t pos = 0;
+
+#if defined(__AVX2__)
+    if (max_start + 1 >= 32) {
+        __m256i vfirst = _mm256_set1_epi8((char)first);
+        __m256i vlast = _mm256_set1_epi8((char)last);
+        while (pos + 32 <= max_start + 1) {
+            __m256i b0 = _mm256_loadu_si256((const __m256i*)(h + pos));
+            __m256i b1 = _mm256_loadu_si256((const __m256i*)(h + pos + off2));
+            __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi8(b0, vfirst), _mm256_cmpeq_epi8(b1, vlast));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+            while (m != 0u) {
+                int bit = ichor_rt_ctz32(m);
+                size_t idx = pos + (size_t)bit;
+                if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                    return (int64_t)idx;
+                }
+                m &= (m - 1u);
+            }
+            pos += 32;
+        }
+    }
+#elif defined(__SSE2__)
+    if (max_start + 1 >= 16) {
+        __m128i vfirst = _mm_set1_epi8((char)first);
+        __m128i vlast = _mm_set1_epi8((char)last);
+        while (pos + 16 <= max_start + 1) {
+            __m128i b0 = _mm_loadu_si128((const __m128i*)(h + pos));
+            __m128i b1 = _mm_loadu_si128((const __m128i*)(h + pos + off2));
+            __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(b0, vfirst), _mm_cmpeq_epi8(b1, vlast));
+            uint32_t m = (uint32_t)_mm_movemask_epi8(eq);
+            while (m != 0u) {
+                int bit = ichor_rt_ctz32(m);
+                size_t idx = pos + (size_t)bit;
+                if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                    return (int64_t)idx;
+                }
+                m &= (m - 1u);
+            }
+            pos += 16;
+        }
+    }
+#elif defined(__ARM_NEON)
+    if (max_start + 1 >= 16) {
+        uint8x16_t vfirst = vdupq_n_u8(first);
+        uint8x16_t vlast = vdupq_n_u8(last);
+        while (pos + 16 <= max_start + 1) {
+            uint8x16_t b0 = vld1q_u8(h + pos);
+            uint8x16_t b1 = vld1q_u8(h + pos + off2);
+            uint8x16_t eq = vandq_u8(vceqq_u8(b0, vfirst), vceqq_u8(b1, vlast));
+            uint64x2_t eq64 = vreinterpretq_u64_u8(eq);
+            if ((vgetq_lane_u64(eq64, 0) | vgetq_lane_u64(eq64, 1)) != 0ULL) {
+                for (size_t b = 0; b < 16; b++) {
+                    size_t idx = pos + b;
+                    if (h[idx] == first && h[idx + off2] == last) {
+                        if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                            return (int64_t)idx;
+                        }
+                    }
+                }
+            }
+            pos += 16;
+        }
+    }
+#endif
+
+    while (pos <= max_start) {
+        const uint8_t* hit = (const uint8_t*)memchr(h + pos, (int)first, max_start - pos + 1);
+        if (hit == NULL) return -1;
+        size_t idx = (size_t)(hit - h);
+        if (h[idx + off2] == last) {
+            if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                return (int64_t)idx;
+            }
+        }
+        pos = idx + 1;
+    }
+    return -1;
+}
+
+static inline uint8_t ichor_rt_ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+
+static inline int ichor_rt_ci_verify(const uint8_t* h, const uint8_t* n, size_t nlen) {
+    for (size_t k = 1; k + 1 < nlen; k++) {
+        if (ichor_rt_ascii_lower(h[k]) != ichor_rt_ascii_lower(n[k])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower, int64_t needle_len) {
+    if (needle_len <= 0) return 0;
+    if (hay == 0 || needle_lower == 0 || hay_len < needle_len) return -1;
+    const uint8_t* h = (const uint8_t*)(uintptr_t)hay;
+    const uint8_t* n = (const uint8_t*)(uintptr_t)needle_lower;
+    size_t nlen = (size_t)needle_len;
+    size_t off2 = nlen - 1;
+    size_t max_start = (size_t)(hay_len - needle_len);
+
+    uint8_t first_lo = ichor_rt_ascii_lower(n[0]);
+    uint8_t last_lo = ichor_rt_ascii_lower(n[off2]);
+    uint8_t mask0_b = (first_lo >= 'a' && first_lo <= 'z') ? 0x20u : 0x00u;
+    uint8_t mask1_b = (last_lo >= 'a' && last_lo <= 'z') ? 0x20u : 0x00u;
+    size_t pos = 0;
+
+#if defined(__AVX2__)
+    if (max_start + 1 >= 32) {
+        __m256i vpat0 = _mm256_set1_epi8((char)first_lo);
+        __m256i vpat1 = _mm256_set1_epi8((char)last_lo);
+        __m256i vmask0 = _mm256_set1_epi8((char)mask0_b);
+        __m256i vmask1 = _mm256_set1_epi8((char)mask1_b);
+        while (pos + 32 <= max_start + 1) {
+            __m256i b0 = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(h + pos)), vmask0);
+            __m256i b1 = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(h + pos + off2)), vmask1);
+            __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi8(b0, vpat0), _mm256_cmpeq_epi8(b1, vpat1));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+            while (m != 0u) {
+                int bit = ichor_rt_ctz32(m);
+                size_t idx = pos + (size_t)bit;
+                if (nlen <= 2 || ichor_rt_ci_verify(h + idx, n, nlen)) {
+                    return (int64_t)idx;
+                }
+                m &= (m - 1u);
+            }
+            pos += 32;
+        }
+    }
+#elif defined(__SSE2__)
+    if (max_start + 1 >= 16) {
+        __m128i vpat0 = _mm_set1_epi8((char)first_lo);
+        __m128i vpat1 = _mm_set1_epi8((char)last_lo);
+        __m128i vmask0 = _mm_set1_epi8((char)mask0_b);
+        __m128i vmask1 = _mm_set1_epi8((char)mask1_b);
+        while (pos + 16 <= max_start + 1) {
+            __m128i b0 = _mm_or_si128(_mm_loadu_si128((const __m128i*)(h + pos)), vmask0);
+            __m128i b1 = _mm_or_si128(_mm_loadu_si128((const __m128i*)(h + pos + off2)), vmask1);
+            __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(b0, vpat0), _mm_cmpeq_epi8(b1, vpat1));
+            uint32_t m = (uint32_t)_mm_movemask_epi8(eq);
+            while (m != 0u) {
+                int bit = ichor_rt_ctz32(m);
+                size_t idx = pos + (size_t)bit;
+                if (nlen <= 2 || ichor_rt_ci_verify(h + idx, n, nlen)) {
+                    return (int64_t)idx;
+                }
+                m &= (m - 1u);
+            }
+            pos += 16;
+        }
+    }
+#elif defined(__ARM_NEON)
+    if (max_start + 1 >= 16) {
+        uint8x16_t vpat0 = vdupq_n_u8(first_lo);
+        uint8x16_t vpat1 = vdupq_n_u8(last_lo);
+        uint8x16_t vmask0 = vdupq_n_u8(mask0_b);
+        uint8x16_t vmask1 = vdupq_n_u8(mask1_b);
+        while (pos + 16 <= max_start + 1) {
+            uint8x16_t b0 = vorrq_u8(vld1q_u8(h + pos), vmask0);
+            uint8x16_t b1 = vorrq_u8(vld1q_u8(h + pos + off2), vmask1);
+            uint8x16_t eq = vandq_u8(vceqq_u8(b0, vpat0), vceqq_u8(b1, vpat1));
+            uint64x2_t eq64 = vreinterpretq_u64_u8(eq);
+            if ((vgetq_lane_u64(eq64, 0) | vgetq_lane_u64(eq64, 1)) != 0ULL) {
+                for (size_t b = 0; b < 16; b++) {
+                    size_t idx = pos + b;
+                    if (((h[idx] | mask0_b) == first_lo) && ((h[idx + off2] | mask1_b) == last_lo)) {
+                        if (nlen <= 2 || ichor_rt_ci_verify(h + idx, n, nlen)) {
+                            return (int64_t)idx;
+                        }
+                    }
+                }
+            }
+            pos += 16;
+        }
+    }
+#else
+    /* Portable 64-bit SWAR two-byte prefilter */
+    uint64_t pat0_8 = (uint64_t)first_lo * 0x0101010101010101ULL;
+    uint64_t pat1_8 = (uint64_t)last_lo * 0x0101010101010101ULL;
+    uint64_t mask0_8 = (uint64_t)mask0_b * 0x0101010101010101ULL;
+    uint64_t mask1_8 = (uint64_t)mask1_b * 0x0101010101010101ULL;
+    while (pos + 8 <= max_start + 1) {
+        uint64_t w0 = 0, w1 = 0;
+        memcpy(&w0, h + pos, 8);
+        memcpy(&w1, h + pos + off2, 8);
+        uint64_t x0 = (w0 | mask0_8) ^ pat0_8;
+        uint64_t x1 = (w1 | mask1_8) ^ pat1_8;
+        uint64_t z0 = (x0 - 0x0101010101010101ULL) & ~x0 & 0x8080808080808080ULL;
+        uint64_t z1 = (x1 - 0x0101010101010101ULL) & ~x1 & 0x8080808080808080ULL;
+        if ((z0 & z1) != 0ULL) {
+            for (size_t b = 0; b < 8; b++) {
+                size_t idx = pos + b;
+                if (((h[idx] | mask0_b) == first_lo) && ((h[idx + off2] | mask1_b) == last_lo)) {
+                    if (nlen <= 2 || ichor_rt_ci_verify(h + idx, n, nlen)) {
+                        return (int64_t)idx;
+                    }
+                }
+            }
+        }
+        pos += 8;
+    }
+#endif
+
+    for (; pos <= max_start; pos++) {
+        if (((h[pos] | mask0_b) == first_lo) && ((h[pos + off2] | mask1_b) == last_lo)) {
+            if (nlen <= 2 || ichor_rt_ci_verify(h + pos, n, nlen)) {
+                return (int64_t)pos;
+            }
+        }
+    }
+    return -1;
+}
+
+int64_t ichor_rt_count_byte(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return 0;
+    const uint8_t* p = (const uint8_t*)(uintptr_t)hay;
+    size_t rem = (size_t)hay_len;
+    uint8_t target = (uint8_t)(byte_val & 0xFF);
+    int64_t count = 0;
+
+#if defined(__AVX2__)
+    if (rem >= 32) {
+        __m256i vtarget = _mm256_set1_epi8((char)target);
+        __m256i vzero = _mm256_setzero_si256();
+        while (rem >= 32) {
+            size_t chunk_iters = rem / 32;
+            if (chunk_iters > 255) chunk_iters = 255;
+            __m256i acc = _mm256_setzero_si256();
+            for (size_t k = 0; k < chunk_iters; k++) {
+                __m256i v = _mm256_loadu_si256((const __m256i*)p);
+                acc = _mm256_sub_epi8(acc, _mm256_cmpeq_epi8(v, vtarget));
+                p += 32;
+            }
+            rem -= chunk_iters * 32;
+            __m256i sad = _mm256_sad_epu8(acc, vzero);
+            __m128i lo = _mm256_castsi256_si128(sad);
+            __m128i hi = _mm256_extracti128_si256(sad, 1);
+            __m128i sum = _mm_add_epi64(lo, hi);
+            count += (int64_t)(uint32_t)_mm_cvtsi128_si32(sum)
+                   + (int64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(sum, 8));
+        }
+    }
+#elif defined(__SSE2__)
+    if (rem >= 16) {
+        __m128i vtarget = _mm_set1_epi8((char)target);
+        __m128i vzero = _mm_setzero_si128();
+        while (rem >= 16) {
+            size_t chunk_iters = rem / 16;
+            if (chunk_iters > 255) chunk_iters = 255;
+            __m128i acc = _mm_setzero_si128();
+            for (size_t k = 0; k < chunk_iters; k++) {
+                __m128i v = _mm_loadu_si128((const __m128i*)p);
+                acc = _mm_sub_epi8(acc, _mm_cmpeq_epi8(v, vtarget));
+                p += 16;
+            }
+            rem -= chunk_iters * 16;
+            __m128i sad = _mm_sad_epu8(acc, vzero);
+            count += (int64_t)(uint32_t)_mm_cvtsi128_si32(sad)
+                   + (int64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
+        }
+    }
+#elif defined(__ARM_NEON)
+    if (rem >= 16) {
+        uint8x16_t vtarget = vdupq_n_u8(target);
+        while (rem >= 16) {
+            size_t chunk_iters = rem / 16;
+            if (chunk_iters > 255) chunk_iters = 255;
+            uint8x16_t acc = vdupq_n_u8(0);
+            for (size_t k = 0; k < chunk_iters; k++) {
+                uint8x16_t v = vld1q_u8(p);
+                acc = vsubq_u8(acc, vceqq_u8(v, vtarget));
+                p += 16;
+            }
+            rem -= chunk_iters * 16;
+            count += (int64_t)vaddlvq_u8(acc);
+        }
+    }
+#else
+    uint64_t pat8 = (uint64_t)target * 0x0101010101010101ULL;
+    while (rem >= 8) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8);
+        uint64_t x = w ^ pat8;
+        uint64_t z = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        count += (int64_t)(((z >> 7) * 0x0101010101010101ULL) >> 56);
+        p += 8;
+        rem -= 8;
+    }
+#endif
+
+    for (size_t i = 0; i < rem; i++) {
+        if (p[i] == target) count++;
+    }
+    return count;
+}
+
+#ifndef _WIN32
+typedef struct {
+    int64_t (*fn)(uint64_t);
+    uint64_t ctx;
+} ichor_rt_par_arg_t;
+
+static void* ichor_rt_par_tramp(void* p) {
+    ichor_rt_par_arg_t* a = (ichor_rt_par_arg_t*)p;
+    (void)a->fn(a->ctx);
+    return NULL;
+}
+#endif
+
+int64_t ichor_rt_parallel_run(int64_t num_threads, uint64_t fn_ptr, uint64_t ctx_raw) {
+    if (fn_ptr == 0 || num_threads <= 0) return -EINVAL;
+    int64_t (*fn)(uint64_t) = (int64_t (*)(uint64_t))(uintptr_t)fn_ptr;
+#ifdef _WIN32
+    return fn(ctx_raw);
+#else
+    if (num_threads == 1) {
+        return fn(ctx_raw);
+    }
+    if (num_threads > 64) num_threads = 64;
+    ichor_rt_par_arg_t arg;
+    arg.fn = fn;
+    arg.ctx = ctx_raw;
+    pthread_t tids[64];
+    int64_t spawned = 0;
+    for (int64_t i = 0; i < num_threads - 1; i++) {
+        if (pthread_create(&tids[spawned], NULL, ichor_rt_par_tramp, &arg) == 0) {
+            spawned++;
+        }
+    }
+    (void)fn(ctx_raw);
+    for (int64_t i = 0; i < spawned; i++) {
+        (void)pthread_join(tids[i], NULL);
+    }
+    return 0;
+#endif
 }

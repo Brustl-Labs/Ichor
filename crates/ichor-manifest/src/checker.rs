@@ -61,6 +61,12 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
             | "ichor_rt_cstr_len"
             | "ichor_rt_cstr_ptr"
             | "ichor_rt_panic_str"
+            | "ichor_rt_memchr"
+            | "ichor_rt_memrchr"
+            | "ichor_rt_memcmp"
+            | "ichor_rt_memmem"
+            | "ichor_rt_memmem_ci"
+            | "ichor_rt_count_byte"
     ) {
         return None;
     }
@@ -77,6 +83,11 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
                 | "ichor_rt_mkdir"
                 | "ichor_rt_remove"
                 | "ichor_rt_unlink"
+                | "ichor_rt_dir_open"
+                | "ichor_rt_dir_next"
+                | "ichor_rt_dir_close"
+                | "ichor_rt_is_dir"
+                | "ichor_rt_is_symlink"
         )
     {
         return Some(HostCapability::Fs);
@@ -1251,6 +1262,12 @@ mod tests {
             "ichor_rt_cstr_len",
             "ichor_rt_cstr_ptr",
             "ichor_rt_panic_str",
+            "ichor_rt_memchr",
+            "ichor_rt_memrchr",
+            "ichor_rt_memcmp",
+            "ichor_rt_memmem",
+            "ichor_rt_memmem_ci",
+            "ichor_rt_count_byte",
         ];
         for name in pure_helpers {
             assert_eq!(
@@ -1270,6 +1287,11 @@ mod tests {
             "ichor_rt_file_size",
             "ichor_rt_file_exists",
             "ichor_rt_unlink",
+            "ichor_rt_dir_open",
+            "ichor_rt_dir_next",
+            "ichor_rt_dir_close",
+            "ichor_rt_is_dir",
+            "ichor_rt_is_symlink",
         ] {
             assert_eq!(
                 intrinsic_required_capability(fs_fn),

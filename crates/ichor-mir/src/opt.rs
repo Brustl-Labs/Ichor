@@ -60,7 +60,7 @@ pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
     let (inline_rounds, max_inline_blocks, max_inline_stmts) = if config.opt_level == 1 {
         (1usize, 1usize, 8usize)
     } else {
-        (2usize, 8usize, 20usize)
+        (3usize, 8usize, 20usize)
     };
 
     // Run bounded inlining rounds (level 1: single-block tiny helpers; level 2+: helper chains like a -> b -> c)
@@ -4731,6 +4731,99 @@ mod tests {
             f_ok.blocks[0].stmts[0],
             MirStmt::Assign(Place::Local(0), Rvalue::StructInit { .. })
         ));
+    }
+
+    #[test]
+    fn optimize_mir_inlines_three_level_helper_chain_at_opt_level_2() {
+        let f_leaf = mk_simple_fn(
+            "leaf",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(1),
+                    Rvalue::Binary(
+                        BinaryOp::Add,
+                        Operand::Copy(Place::Local(0)),
+                        Operand::ConstInt(7, Type::I64),
+                    ),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_mid1 = mk_simple_fn(
+            "mid1",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "leaf".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_mid2 = mk_simple_fn(
+            "mid2",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "mid1".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_top = mk_simple_fn(
+            "top",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "mid2".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let mut mir = mk_program(vec![f_leaf, f_mid1, f_mid2, f_top]);
+        optimize_mir_with_config(
+            &mut mir,
+            MirOptConfig {
+                opt_level: 2,
+                overflow_checks: false,
+            },
+        );
+        let top = mir.functions.iter().find(|f| f.name == "top").unwrap();
+        let has_calls = top
+            .blocks
+            .iter()
+            .any(|bb| bb.stmts.iter().any(|s| matches!(s, MirStmt::Call { .. })));
+        assert!(
+            !has_calls,
+            "3-round MIR inlining at opt_level=2 must eliminate all calls in top -> mid2 -> mid1 -> leaf"
+        );
     }
 }
 
