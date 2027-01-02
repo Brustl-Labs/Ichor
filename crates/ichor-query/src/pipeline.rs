@@ -3616,30 +3616,31 @@ impl IncrementalFrontend {
         self.index_dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Computes a deterministic fingerprint over all generic template bodies and
-    /// struct/enum/type-alias definitions across `topo_order` (for specialization object cache keys).
+    /// Computes a deterministic fingerprint over every module's path identity and full
+    /// semantic signature (structs, enums, type aliases, traits, impls, effects, constants,
+    /// function/extern/static signatures, trait impls, and generic templates) across
+    /// `topo_order` (for specialization object cache keys).
     pub fn project_generic_templates_fingerprint(&self, topo_order: &[ModuleId]) -> Fingerprint {
         let mut h = Hasher128::new();
+        h.write_usize(topo_order.len());
         for &mid in topo_order {
-            self.ensure_module_signature_loaded(mid);
-            if let Some(sig) = self.module_signatures.get_cloned(mid) {
-                h.write_fingerprint(sig.generic_template_fingerprint);
-                for s in &sig.structs {
-                    if !s.generics.is_empty() {
-                        h.write_str(&s.name);
-                        h.write_usize(s.fields.len());
-                    }
+            match self.module_path_str(mid) {
+                Some(p) => {
+                    h.write_u8(1);
+                    h.write_str(&p);
                 }
-                for e in &sig.enums {
-                    if !e.generics.is_empty() {
-                        h.write_str(&e.name);
-                        h.write_usize(e.variants.len());
-                    }
-                }
-                for ta in &sig.type_aliases {
-                    h.write_str(&ta.name);
-                }
+                None => h.write_u8(0),
             }
+            let sig_fp = if let Some(fp) = self.module_signature_fingerprint(mid) {
+                fp
+            } else {
+                self.ensure_module_signature_loaded(mid);
+                self.module_signatures
+                    .get_cloned(mid)
+                    .map(|sig| fingerprint_module_signature(&sig))
+                    .unwrap_or(Fingerprint::ZERO)
+            };
+            h.write_fingerprint(sig_fp);
         }
         h.finish()
     }

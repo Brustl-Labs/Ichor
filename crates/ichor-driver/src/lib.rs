@@ -3698,14 +3698,14 @@ pub fn compute_full_bin_cache_key(
 fn compute_specialization_object_key(
     build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
-    tmpl_fp: Fingerprint,
+    project_sig_fp: Fingerprint,
     hybrid_c_active: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-spec-obj-v3");
+    h.write_str("ichor-spec-obj-v4");
     build_cfg.write_to_hasher(&mut h);
     h.write_str(spec_fn_name);
-    h.write_fingerprint(tmpl_fp);
+    h.write_fingerprint(project_sig_fp);
     h.write_bool(hybrid_c_active);
     h.finish()
 }
@@ -3713,13 +3713,28 @@ fn compute_specialization_object_key(
 fn compute_specialization_native_key(
     build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
-    tmpl_fp: Fingerprint,
+    project_sig_fp: Fingerprint,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-spec-nat-v2");
+    h.write_str("ichor-spec-nat-v3");
     build_cfg.write_to_hasher(&mut h);
     h.write_str(spec_fn_name);
-    h.write_fingerprint(tmpl_fp);
+    h.write_fingerprint(project_sig_fp);
+    h.finish()
+}
+
+fn compute_specialization_project_sig_fingerprint(
+    frontend: &IncrementalFrontend,
+    entry_id: ModuleId,
+    topo_order: &[ModuleId],
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-spec-sig-v1");
+    let nr_fp = frontend
+        .name_resolution_fingerprint(entry_id)
+        .unwrap_or(Fingerprint::ZERO);
+    h.write_fingerprint(nr_fp);
+    h.write_fingerprint(frontend.project_generic_templates_fingerprint(topo_order));
     h.finish()
 }
 
@@ -4801,16 +4816,20 @@ fn try_compile_incremental_native_with_frontend(
             spec_owners.entry(spec_name).or_insert(mid);
         }
     }
-    let tmpl_fp = if spec_owners.is_empty() {
+    let spec_sig_fp = if spec_owners.is_empty() {
         Fingerprint::ZERO
     } else {
-        frontend.project_generic_templates_fingerprint(&check_out.topo_order)
+        compute_specialization_project_sig_fingerprint(
+            frontend,
+            check_out.entry_id,
+            &check_out.topo_order,
+        )
     };
     let mut spec_artifacts: Vec<NativeModuleArtifact> = Vec::with_capacity(spec_owners.len());
     let mut spec_art_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
     for (spec_fn_name, owner_mid) in &spec_owners {
-        let spec_key = compute_specialization_native_key(build_cfg, spec_fn_name, tmpl_fp);
+        let spec_key = compute_specialization_native_key(build_cfg, spec_fn_name, spec_sig_fp);
         let spec_path = native_dir.join(format!("spec_{:016x}{:016x}.nat", spec_key.0, spec_key.1));
         if let Ok(bytes) = std::fs::read(&spec_path) {
             if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
@@ -5435,16 +5454,20 @@ fn try_compile_incremental_cranelift(
             spec_owners.entry(spec_name).or_insert(mid);
         }
     }
-    let tmpl_fp = if spec_owners.is_empty() {
+    let spec_sig_fp = if spec_owners.is_empty() {
         Fingerprint::ZERO
     } else {
-        frontend.project_generic_templates_fingerprint(&check_out.topo_order)
+        compute_specialization_project_sig_fingerprint(
+            frontend,
+            check_out.entry_id,
+            &check_out.topo_order,
+        )
     };
     let mut spec_obj_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
     for (spec_fn_name, owner_mid) in &spec_owners {
         let spec_key =
-            compute_specialization_object_key(build_cfg, spec_fn_name, tmpl_fp, hybrid_c_active);
+            compute_specialization_object_key(build_cfg, spec_fn_name, spec_sig_fp, hybrid_c_active);
         let spec_path = objects_dir.join(format!("spec_{:016x}{:016x}.o", spec_key.0, spec_key.1));
         if is_valid_cached_object(&spec_path) {
             touch_cache_file(&spec_path);
@@ -6298,6 +6321,170 @@ mod cache_unit_tests {
             split_b.fingerprint(),
             "length-prefixed hashing must distinguish [\"ab\", \"c\"] from [\"a\", \"bc\"]"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specialization_keys_change_when_any_module_signature_changes() {
+        let base_cfg = BuildConfigFingerprint::from_compile_options(
+            "0.1.0",
+            &CompileOptions::default(),
+            None,
+        );
+        let sig_a = fingerprint_bytes(b"project-sig-a");
+        let sig_b = fingerprint_bytes(b"project-sig-b");
+        assert_ne!(
+            compute_specialization_object_key(&base_cfg, "eval__i64", sig_a, false),
+            compute_specialization_object_key(&base_cfg, "eval__i64", sig_b, false),
+            "compute_specialization_object_key must change when project signature changes"
+        );
+        assert_ne!(
+            compute_specialization_object_key(&base_cfg, "eval__i64", sig_a, true),
+            compute_specialization_object_key(&base_cfg, "eval__i64", sig_b, true),
+            "compute_specialization_object_key (hybrid-C) must change when project signature changes"
+        );
+        assert_ne!(
+            compute_specialization_native_key(&base_cfg, "eval__i64", sig_a),
+            compute_specialization_native_key(&base_cfg, "eval__i64", sig_b),
+            "compute_specialization_native_key must change when project signature changes"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_spec_sig_unit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let types_f = dir.join("types.ichor");
+        let gen_f = dir.join("gen.ichor");
+        let helper_f = dir.join("helper.ichor");
+        let main_f = dir.join("main.ichor");
+
+        let types_base = "const BONUS: i64 = 10;\n\
+            struct Pair { a: i64, b: i64 }\n\
+            enum Tag { A, B }\n\
+            struct Box1 { first: i64, second: i64 }\n\
+            struct Box2 { second: i64, first: i64 }\n\
+            type BoxAlias = Box1;\n\
+            fn make_box() -> BoxAlias {\n\
+                return Box1 { first: 23, second: 29 };\n\
+            }\n";
+        let gen_base = "import types;\n\
+            struct Holder<T> { first: T, second: i64 }\n\
+            fn eval<T>(p: Pair, h: Holder<T>, bx: BoxAlias) -> i64 {\n\
+                return p.a + h.second + BONUS + bx.first;\n\
+            }\n";
+        let helper_base = "fn helper_offset() -> i64 {\n    return 1;\n}\n";
+        let main_base = "import types;\n\
+            import gen;\n\
+            import helper;\n\
+            fn main() {\n\
+                let p = Pair { a: 3, b: 7 };\n\
+                let h = Holder::<i64> { first: 11, second: 17 };\n\
+                let bx = make_box();\n\
+                println(eval::<i64>(p, h, bx) + helper_offset());\n\
+            }\n";
+
+        std::fs::write(&types_f, types_base).unwrap();
+        std::fs::write(&gen_f, gen_base).unwrap();
+        std::fs::write(&helper_f, helper_base).unwrap();
+        std::fs::write(&main_f, main_base).unwrap();
+
+        let compute_keys = |frontend: &IncrementalFrontend| {
+            let resolver = |cur: &Path, mod_path: &[String], span: Span| {
+                resolve_import_path_flexible(cur, mod_path, span, None)
+            };
+            let query_opts = FrontendCheckOptions::default();
+            let out = frontend.check_project(&main_f, &resolver, &query_opts);
+            assert!(
+                out.diagnostics.is_empty(),
+                "expected clean check, got {:?}",
+                out.diagnostics
+            );
+            let spec_sig = compute_specialization_project_sig_fingerprint(
+                frontend,
+                out.entry_id,
+                &out.topo_order,
+            );
+            (
+                spec_sig,
+                compute_specialization_object_key(&base_cfg, "eval__i64", spec_sig, false),
+                compute_specialization_native_key(&base_cfg, "eval__i64", spec_sig),
+            )
+        };
+
+        let frontend = IncrementalFrontend::new("0.1.0");
+        let (base_sig, base_obj, base_nat) = compute_keys(&frontend);
+
+        // Non-generic function body edit must preserve specialization keys.
+        frontend.next_revision();
+        std::fs::write(&helper_f, "fn helper_offset() -> i64 {\n    return 99;\n}\n").unwrap();
+        let (body_sig, body_obj, body_nat) = compute_keys(&frontend);
+        assert_eq!(base_sig, body_sig, "body-only edit must keep project signature stable");
+        assert_eq!(base_obj, body_obj, "body-only edit must keep spec object key stable");
+        assert_eq!(base_nat, body_nat, "body-only edit must keep spec native key stable");
+
+        // Each module signature change must invalidate both specialization keys.
+        let mutations: Vec<(&str, &PathBuf, String)> = vec![
+            (
+                "non-generic struct field reorder",
+                &types_f,
+                types_base.replace("struct Pair { a: i64, b: i64 }", "struct Pair { b: i64, a: i64 }"),
+            ),
+            (
+                "enum variant reorder",
+                &types_f,
+                types_base.replace("enum Tag { A, B }", "enum Tag { B, A }"),
+            ),
+            (
+                "const initializer edit",
+                &types_f,
+                types_base.replace("const BONUS: i64 = 10;", "const BONUS: i64 = 42;"),
+            ),
+            (
+                "type alias target edit",
+                &types_f,
+                types_base
+                    .replace("type BoxAlias = Box1;", "type BoxAlias = Box2;")
+                    .replace(
+                        "return Box1 { first: 23, second: 29 };",
+                        "return Box2 { second: 29, first: 23 };",
+                    ),
+            ),
+            (
+                "generic struct field reorder",
+                &gen_f,
+                gen_base.replace(
+                    "struct Holder<T> { first: T, second: i64 }",
+                    "struct Holder<T> { second: i64, first: T }",
+                ),
+            ),
+        ];
+
+        for (label, target_file, mutated_src) in mutations {
+            std::fs::write(&types_f, types_base).unwrap();
+            std::fs::write(&gen_f, gen_base).unwrap();
+            std::fs::write(target_file, mutated_src).unwrap();
+            frontend.next_revision();
+            let (mut_sig, mut_obj, mut_nat) = compute_keys(&frontend);
+            assert_ne!(
+                base_sig, mut_sig,
+                "specialization project signature must change on `{}`",
+                label
+            );
+            assert_ne!(
+                base_obj, mut_obj,
+                "compute_specialization_object_key must change on `{}`",
+                label
+            );
+            assert_ne!(
+                base_nat, mut_nat,
+                "compute_specialization_native_key must change on `{}`",
+                label
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
