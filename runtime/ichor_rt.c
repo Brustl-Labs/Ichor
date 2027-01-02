@@ -39,8 +39,8 @@
 #include <windows.h>
 #else
 #include <pthread.h>
-#ifdef __linux__
 #include <sched.h>
+#ifdef __linux__
 #include <sys/syscall.h>
 extern long syscall(long number, ...);
 #endif
@@ -597,6 +597,8 @@ int64_t ichor_rt_openat(int64_t dirfd, uint64_t path_ptr, int64_t path_len, int6
     memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
     path_buf[path_len] = '\0';
 #ifdef _WIN32
+    (void)dirfd;
+    (void)is_dir;
     int fd = open(path_buf, O_RDONLY);
 #else
     int dfd = (dirfd < 0) ? AT_FDCWD : (int)dirfd;
@@ -729,9 +731,7 @@ int64_t ichor_rt_dir_read_batch(
 }
 
 void ichor_rt_thread_yield(void) {
-#ifdef __linux__
-    sched_yield();
-#elif !defined(_WIN32)
+#ifndef _WIN32
     sched_yield();
 #endif
 }
