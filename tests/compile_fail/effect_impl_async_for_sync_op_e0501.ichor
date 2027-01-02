@@ -1,0 +1,23 @@
+// category: effect-safety
+// description: Implementing a synchronous effect operation with an async fn handler must emit E0501
+// expect-error: E0501
+// expect-substring: async fn
+
+effect SyncOp {
+    fn compute() -> i64
+}
+
+struct AsyncHandler {}
+
+impl SyncOp for AsyncHandler {
+    async fn compute(&self) -> i64 {
+        42
+    }
+}
+
+fn main() {
+    let h = AsyncHandler {};
+    provide SyncOp = h {
+        let _ = SyncOp::compute();
+    }
+}
