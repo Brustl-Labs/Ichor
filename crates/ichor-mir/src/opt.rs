@@ -2185,7 +2185,7 @@ fn step_range_stmt(
                 }
             }
         }
-        MirStmt::Call { dest: Some(d), .. } => {
+        MirStmt::Call { dest: Some(d), .. } | MirStmt::CallIndirect { dest: Some(d), .. } => {
             let d = *d;
             cmp_env.remove(&d);
             cmp_env.retain(|_, info| info.var != d);
@@ -2234,6 +2234,7 @@ fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool 
     }
 
     let num_blocks = func.blocks.len();
+    let dom = crate::dom::DomTree::from_mir(func);
     let initial_state: Vec<RangeFact> = func
         .locals
         .iter()
@@ -2255,7 +2256,10 @@ fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool 
         if target >= block_in.len() {
             return false;
         }
-        let is_back_edge = from_bb >= target;
+        let is_back_edge = match (dom.rpo_index[target], dom.rpo_index[from_bb]) {
+            (Some(target_rpo), Some(from_rpo)) => target_rpo <= from_rpo,
+            _ => false,
+        };
         if is_back_edge {
             match &mut block_in[target] {
                 None => {
@@ -2299,9 +2303,10 @@ fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool 
     };
 
     // Fixed-point forward dataflow analysis
+    let mut converged = false;
     for _ in 0..32 {
         let mut any_change = false;
-        for bb_idx in 0..num_blocks {
+        for &bb_idx in &dom.rpo {
             let Some(mut state) = block_in[bb_idx].clone() else {
                 continue;
             };
@@ -2344,13 +2349,18 @@ fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool 
             }
         }
         if !any_change {
+            converged = true;
             break;
         }
     }
 
+    if !converged {
+        return false;
+    }
+
     // Eliminate provably safe BoundsCheck statements
     let mut changed = false;
-    for bb_idx in 0..num_blocks {
+    for &bb_idx in &dom.rpo {
         let Some(mut state) = block_in[bb_idx].clone() else {
             continue;
         };
@@ -5211,6 +5221,285 @@ mod tests {
         prune_unreachable_functions(&mut bin_mir);
         let names: Vec<&str> = bin_mir.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["live_helper", "indirect_cb", "main"]);
+    }
+
+    #[test]
+    fn bounds_check_retained_across_36_deep_reverse_numbered_if_else_chain() {
+        // Build a 36-deep nested if/else chain where merge blocks are numbered in
+        // descending block-ID order (innermost merge has highest ID, outermost merge has
+        // lowest ID) so ascending block-ID traversal would stall after 32 sweeps.
+        // The innermost branch assigns an out-of-bounds index (10) while the outer path
+        // initializes index = 0; the final merge checks index < 4.
+        const DEPTH: usize = 36;
+        // Layout:
+        //   0: entry (idx = 0; branch cond -> 1 else 2)
+        //   For level k in 0..DEPTH:
+        //     then_bb(k)  = 1 + 2 * k        (if k == DEPTH - 1: idx = 10; goto merge_bb(k))
+        //     else_bb(k)  = 2 + 2 * k        (goto merge_bb(k))
+        //     merge_bb(k) = 1 + 2 * DEPTH + k
+        //   Merge chain flows in strictly decreasing block-ID order:
+        //     merge_bb(DEPTH - 1) -> merge_bb(DEPTH - 2) -> ... -> merge_bb(0).
+        let total_blocks = 1 + 3 * DEPTH;
+        let merge_bb = |k: usize| 1 + 2 * DEPTH + k;
+        let mut blocks = Vec::with_capacity(total_blocks);
+
+        // Block 0: idx = 0; branch cond -> branch_bb(0) else else_bb(0)
+        blocks.push(BasicBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                Place::Local(1),
+                Rvalue::Use(Operand::ConstInt(0, Type::I64)),
+            )],
+            terminator: Terminator::Branch {
+                cond: Operand::Copy(Place::Local(0)),
+                then_bb: 1,
+                else_bb: 2,
+            },
+            is_loop_header: false,
+            loop_latch_target: None,
+        });
+
+        for k in 0..DEPTH {
+            let then_id = 1 + 2 * k;
+            let else_id = 2 + 2 * k;
+            if k + 1 < DEPTH {
+                let next_then = 1 + 2 * (k + 1);
+                let next_else = 2 + 2 * (k + 1);
+                blocks.push(BasicBlock {
+                    id: then_id,
+                    stmts: vec![],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(0)),
+                        then_bb: next_then,
+                        else_bb: next_else,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                });
+            } else {
+                // Innermost then-branch sets idx = 10 (out of bounds for len = 4).
+                blocks.push(BasicBlock {
+                    id: then_id,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::ConstInt(10, Type::I64)),
+                    )],
+                    terminator: Terminator::Goto(merge_bb(k)),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                });
+            }
+            blocks.push(BasicBlock {
+                id: else_id,
+                stmts: vec![],
+                terminator: Terminator::Goto(merge_bb(k)),
+                is_loop_header: false,
+                loop_latch_target: None,
+            });
+        }
+
+        // Merge blocks in ascending index order: merge_bb(0) .. merge_bb(DEPTH - 1).
+        // Each merge_bb(k) for k > 0 jumps to merge_bb(k - 1) (strictly decreasing block ID!).
+        for k in 0..DEPTH {
+            let id = merge_bb(k);
+            if k == 0 {
+                blocks.push(BasicBlock {
+                    id,
+                    stmts: vec![MirStmt::BoundsCheck {
+                        index: Operand::Copy(Place::Local(1)),
+                        len: 4,
+                    }],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                });
+            } else {
+                blocks.push(BasicBlock {
+                    id,
+                    stmts: vec![],
+                    terminator: Terminator::Goto(merge_bb(k - 1)),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                });
+            }
+        }
+
+        let func = mk_simple_fn(
+            "deep_if_else_oob",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "cond", Type::Bool), mk_local(1, "idx", Type::I64)],
+            blocks,
+        );
+
+        let mut direct_fn = func.clone();
+        let addr_taken = vec![false; direct_fn.locals.len()];
+        let changed = eliminate_bounds_checks(&mut direct_fn, &addr_taken);
+        assert!(
+            !changed,
+            "eliminate_bounds_checks must not delete out-of-bounds check across 36-deep reverse-numbered merge chain"
+        );
+        assert!(
+            direct_fn.blocks[merge_bb(0)]
+                .stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::BoundsCheck { .. })),
+            "BoundsCheck must remain in final merge block"
+        );
+
+        for opt_level in [1u8, 2u8] {
+            let mut mir = mk_program(vec![func.clone()]);
+            optimize_mir_with_config(
+                &mut mir,
+                MirOptConfig {
+                    opt_level,
+                    overflow_checks: false,
+                },
+            );
+            let remaining_checks: usize = mir.functions[0]
+                .blocks
+                .iter()
+                .flat_map(|bb| bb.stmts.iter())
+                .filter(|s| matches!(s, MirStmt::BoundsCheck { .. }))
+                .count();
+            assert_eq!(
+                remaining_checks, 1,
+                "opt_level={opt_level} must retain BoundsCheck on 36-deep OOB branch"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_check_retained_after_call_indirect_overwrites_index() {
+        // idx is initialized to 0 (in bounds for len 4), then overwritten by CallIndirect.
+        // BoundsCheck on idx must NOT be eliminated.
+        let func = mk_simple_fn(
+            "call_indirect_overwrite",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "fp", Type::I64), mk_local(1, "idx", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::ConstInt(0, Type::I64)),
+                    ),
+                    MirStmt::CallIndirect {
+                        dest: Some(1),
+                        callee: Operand::Copy(Place::Local(0)),
+                        args: vec![],
+                    },
+                    MirStmt::BoundsCheck {
+                        index: Operand::Copy(Place::Local(1)),
+                        len: 4,
+                    },
+                ],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let mut mir = mk_program(vec![func]);
+        optimize_mir_with_config(
+            &mut mir,
+            MirOptConfig {
+                opt_level: 2,
+                overflow_checks: false,
+            },
+        );
+        let remaining_checks: usize = mir.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.stmts.iter())
+            .filter(|s| matches!(s, MirStmt::BoundsCheck { .. }))
+            .count();
+        assert_eq!(
+            remaining_checks, 1,
+            "CallIndirect overwriting a bounded index local must invalidate its RangeFact"
+        );
+    }
+
+    #[test]
+    fn bounds_check_eliminated_for_bounded_loop_induction_variable() {
+        // Standard bounded loop: i = 0; while i < 8 { bounds_check(i, 8); i = i + 1; }
+        // With RPO traversal and retreat-edge widening, the loop check must still be eliminated.
+        let func = mk_simple_fn(
+            "bounded_loop",
+            vec![],
+            Type::I64,
+            vec![mk_local(0, "i", Type::I64), mk_local(1, "cond", Type::Bool)],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::ConstInt(0, Type::I64)),
+                    )],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Binary(
+                            BinaryOp::Lt,
+                            Operand::Copy(Place::Local(0)),
+                            Operand::ConstInt(8, Type::I64),
+                        ),
+                    )],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(1)),
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                    is_loop_header: true,
+                    loop_latch_target: Some(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![
+                        MirStmt::BoundsCheck {
+                            index: Operand::Copy(Place::Local(0)),
+                            len: 8,
+                        },
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::ConstInt(1, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        let mut direct_fn = func.clone();
+        let addr_taken = vec![false; direct_fn.locals.len()];
+        let changed = eliminate_bounds_checks(&mut direct_fn, &addr_taken);
+        assert!(changed, "bounded loop induction variable check must be eliminated");
+        let remaining_checks: usize = direct_fn
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.stmts.iter())
+            .filter(|s| matches!(s, MirStmt::BoundsCheck { .. }))
+            .count();
+        assert_eq!(remaining_checks, 0);
     }
 }
 
