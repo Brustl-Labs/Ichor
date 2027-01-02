@@ -3241,3 +3241,273 @@ fn sibling_module_signature_change_invalidates_check_and_dev_build_with_e0225() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn list_spec_cache_filenames(cache_dir: &std::path::Path, native: bool) -> Vec<String> {
+    let subdir = if native { "native-objects" } else { "objects" };
+    let ext = if native { ".nat" } else { ".o" };
+    let mut names: Vec<String> = std::fs::read_dir(cache_dir.join(subdir))
+        .expect("spec cache subdir should exist")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("spec_") && n.ends_with(ext))
+        .collect();
+    names.sort();
+    names
+}
+
+fn run_specialization_signature_invalidation_suite(
+    name: &str,
+    backend: Backend,
+    expect_native: bool,
+) {
+    let dir = make_temp_dir(name);
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_inc");
+    let clean_bin = dir.join("app_clean");
+
+    let types_f = dir.join("types.ichor");
+    let gen_f = dir.join("gen.ichor");
+    let helper_f = dir.join("helper.ichor");
+    let main_f = dir.join("main.ichor");
+
+    // Native ELF64 supports aggregate params/returns up to 8 bytes (e.g. two i32 fields)
+    // and falls back when a module defines `const`/`static` items.
+    let const_decl = if expect_native {
+        ""
+    } else {
+        "const BONUS: i64 = 10;\n"
+    };
+    let types_v1 = format!(
+        "{const_decl}struct Pair {{ a: i32, b: i32 }}\n\
+        enum Tag {{ A, B }}\n\
+        struct Box1 {{ first: i32, second: i32 }}\n\
+        struct Box2 {{ second: i32, first: i32 }}\n\
+        type BoxAlias = Box1;\n\
+        fn make_box() -> BoxAlias {{\n\
+            return Box1 {{ first: 23, second: 29 }};\n\
+        }}\n"
+    );
+
+    let gen_v1 = "import types;\n\
+        struct Holder<T> { first: T, second: i32 }\n\
+        fn eval<T>(p: Pair, tag: Tag, h: Holder<T>, bx: BoxAlias) -> i64 {\n\
+            let tag_val: i64 = match tag {\n\
+                Tag::A => 100,\n\
+                Tag::B => 200,\n\
+            };\n\
+            return (p.a as i64) + tag_val + (h.second as i64) + (bx.first as i64);\n\
+        }\n";
+
+    let helper_v1 = "fn helper_offset() -> i64 {\n    return 1;\n}\n";
+
+    let main_src = "import types;\n\
+        import gen;\n\
+        import helper;\n\
+        fn main() {\n\
+            let p = Pair { a: 3, b: 7 };\n\
+            let tag = Tag::A;\n\
+            let h = Holder::<i32> { first: 11, second: 17 };\n\
+            let bx = make_box();\n\
+            println_i64(eval::<i32>(p, tag, h, bx) + helper_offset());\n\
+        }\n";
+
+    std::fs::write(&types_f, &types_v1).unwrap();
+    std::fs::write(&gen_f, gen_v1).unwrap();
+    std::fs::write(&helper_f, helper_v1).unwrap();
+    std::fs::write(&main_f, main_src).unwrap();
+
+    let inc_opts = CompileOptions {
+        backend,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    let clean_opts = CompileOptions {
+        backend,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(clean_bin.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+
+    // 1. Cold build populates specialization cache and matches clean uncached build.
+    let res1 = compile_file(&main_f, &inc_opts).expect("cold incremental build should succeed");
+    if expect_native {
+        assert_eq!(res1.backend_used, Some(Backend::Native));
+    }
+    compile_file(&main_f, &clean_opts).expect("cold clean build should succeed");
+    let out1 = run_binary_stdout(&out_bin);
+    assert_eq!(out1, run_binary_stdout(&clean_bin));
+    assert_eq!(out1, "144"); // 3 + 100 + 17 + 23 + 1
+
+    let spec_files_after_cold = list_spec_cache_filenames(&cache_dir, expect_native);
+    assert!(
+        !spec_files_after_cold.is_empty(),
+        "expected cached specialization artifacts after cold build"
+    );
+
+    // 2. Non-generic function body edit in helper.ichor must reuse cached specialization artifacts.
+    std::fs::write(&helper_f, "fn helper_offset() -> i64 {\n    return 5;\n}\n").unwrap();
+    let res_body =
+        compile_file(&main_f, &inc_opts).expect("warm non-generic body edit should succeed");
+    if expect_native {
+        assert_eq!(res_body.backend_used, Some(Backend::Native));
+    }
+    assert_eq!(res_body.timings.modules_recompiled, 1);
+    assert_eq!(res_body.timings.modules_cached, 3);
+    assert_eq!(
+        list_spec_cache_filenames(&cache_dir, expect_native),
+        spec_files_after_cold,
+        "non-generic function body edit must reuse cached specialization artifacts without creating new spec keys"
+    );
+    compile_file(&main_f, &clean_opts).expect("clean build after body edit should succeed");
+    let out_body = run_binary_stdout(&out_bin);
+    assert_eq!(out_body, run_binary_stdout(&clean_bin));
+    assert_eq!(out_body, "148");
+
+    let mut prev_spec_count = spec_files_after_cold.len();
+
+    // 3. Reorder non-generic `struct Pair` fields (a, b -> b, a).
+    let types_pair =
+        types_v1.replace("struct Pair { a: i32, b: i32 }", "struct Pair { b: i32, a: i32 }");
+    std::fs::write(&types_f, &types_pair).unwrap();
+    let res_pair =
+        compile_file(&main_f, &inc_opts).expect("rebuild after Pair reorder should succeed");
+    if expect_native {
+        assert_eq!(res_pair.backend_used, Some(Backend::Native));
+    }
+    let after_pair = list_spec_cache_filenames(&cache_dir, expect_native);
+    assert!(
+        after_pair.len() > prev_spec_count,
+        "non-generic struct field reorder must generate a new specialization cache key"
+    );
+    prev_spec_count = after_pair.len();
+    compile_file(&main_f, &clean_opts).expect("clean build after Pair reorder should succeed");
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        run_binary_stdout(&clean_bin),
+        "incremental output must match clean build after non-generic struct field reordering"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "148");
+
+    // 4. Reorder `enum Tag` variants (A, B -> B, A).
+    let types_enum = types_pair.replace("enum Tag { A, B }", "enum Tag { B, A }");
+    std::fs::write(&types_f, &types_enum).unwrap();
+    let res_enum =
+        compile_file(&main_f, &inc_opts).expect("rebuild after Tag reorder should succeed");
+    if expect_native {
+        assert_eq!(res_enum.backend_used, Some(Backend::Native));
+    }
+    let after_enum = list_spec_cache_filenames(&cache_dir, expect_native);
+    assert!(
+        after_enum.len() > prev_spec_count,
+        "enum variant reorder must generate a new specialization cache key"
+    );
+    prev_spec_count = after_enum.len();
+    compile_file(&main_f, &clean_opts).expect("clean build after Tag reorder should succeed");
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        run_binary_stdout(&clean_bin),
+        "incremental output must match clean build after enum variant reordering"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "148");
+
+    // 5. Reorder generic `struct Holder<T>` fields (first, second -> second, first).
+    let gen_holder = gen_v1.replace(
+        "struct Holder<T> { first: T, second: i32 }",
+        "struct Holder<T> { second: i32, first: T }",
+    );
+    std::fs::write(&gen_f, &gen_holder).unwrap();
+    let res_holder =
+        compile_file(&main_f, &inc_opts).expect("rebuild after Holder<T> reorder should succeed");
+    if expect_native {
+        assert_eq!(res_holder.backend_used, Some(Backend::Native));
+    }
+    let after_holder = list_spec_cache_filenames(&cache_dir, expect_native);
+    assert!(
+        after_holder.len() > prev_spec_count,
+        "generic struct field reorder must generate a new specialization cache key"
+    );
+    prev_spec_count = after_holder.len();
+    compile_file(&main_f, &clean_opts).expect("clean build after Holder<T> reorder should succeed");
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        run_binary_stdout(&clean_bin),
+        "incremental output must match clean build after generic struct field reordering"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "148");
+
+    // 6. Edit `type BoxAlias` target (Box1 -> Box2, which swaps field layout).
+    let types_alias = types_enum
+        .replace("type BoxAlias = Box1;", "type BoxAlias = Box2;")
+        .replace(
+            "return Box1 { first: 23, second: 29 };",
+            "return Box2 { second: 29, first: 23 };",
+        );
+    std::fs::write(&types_f, &types_alias).unwrap();
+    let res_alias =
+        compile_file(&main_f, &inc_opts).expect("rebuild after type alias edit should succeed");
+    if expect_native {
+        assert_eq!(res_alias.backend_used, Some(Backend::Native));
+    }
+    let after_alias = list_spec_cache_filenames(&cache_dir, expect_native);
+    assert!(
+        after_alias.len() > prev_spec_count,
+        "type alias target edit must generate a new specialization cache key"
+    );
+    prev_spec_count = after_alias.len();
+    compile_file(&main_f, &clean_opts).expect("clean build after type alias edit should succeed");
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        run_binary_stdout(&clean_bin),
+        "incremental output must match clean build after type alias target edit"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "148");
+
+    // 7. Edit `const BONUS` initializer (10 -> 50).
+    let types_const = if expect_native {
+        format!("const BONUS: i64 = 50;\n{}", types_alias)
+    } else {
+        types_alias.replace("const BONUS: i64 = 10;", "const BONUS: i64 = 50;")
+    };
+    std::fs::write(&types_f, &types_const).unwrap();
+    compile_file(&main_f, &inc_opts).expect("rebuild after const edit should succeed");
+    if !expect_native {
+        let after_const = list_spec_cache_filenames(&cache_dir, false);
+        assert!(
+            after_const.len() > prev_spec_count,
+            "const initializer edit must generate a new specialization cache key"
+        );
+    }
+    compile_file(&main_f, &clean_opts).expect("clean build after const edit should succeed");
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        run_binary_stdout(&clean_bin),
+        "incremental output must match clean build after const initializer edit"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "148");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn specialization_cache_invalidates_on_type_const_alias_edits_cranelift() {
+    run_specialization_signature_invalidation_suite(
+        "spec_sig_invalidation_cranelift",
+        Backend::Cranelift,
+        false,
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn specialization_cache_invalidates_on_type_const_alias_edits_native() {
+    run_specialization_signature_invalidation_suite(
+        "spec_sig_invalidation_native",
+        Backend::Auto,
+        true,
+    );
+}
