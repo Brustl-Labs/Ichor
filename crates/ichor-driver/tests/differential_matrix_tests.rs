@@ -1137,3 +1137,181 @@ fn main() -> i64 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// =========================================================================
+// 12. Float-to-Integer Casts (f32/f64 -> u8/u16/i8/i16/u32 boundary values)
+// =========================================================================
+
+#[test]
+fn diff_matrix_float_to_int_casts() {
+    let src = r#"
+        fn f64_to_u8(x: f64) -> u8 { x as u8 }
+        fn f64_to_u16(x: f64) -> u16 { x as u16 }
+        fn f64_to_i8(x: f64) -> i8 { x as i8 }
+        fn f64_to_i16(x: f64) -> i16 { x as i16 }
+        fn f64_to_u32(x: f64) -> u32 { x as u32 }
+
+        fn f32_to_u8(x: f32) -> u8 { x as u8 }
+        fn f32_to_u16(x: f32) -> u16 { x as u16 }
+        fn f32_to_i8(x: f32) -> i8 { x as i8 }
+        fn f32_to_i16(x: f32) -> i16 { x as i16 }
+        fn f32_to_u32(x: f32) -> u32 { x as u32 }
+
+        fn main() -> i64 {
+            // f64 -> u8 boundaries (including >= 128.0 high-bit values)
+            println_i64(f64_to_u8(0.0) as i64);
+            println_i64(f64_to_u8(127.0) as i64);
+            println_i64(f64_to_u8(128.0) as i64);
+            println_i64(f64_to_u8(200.0) as i64);
+            println_i64(f64_to_u8(255.0) as i64);
+
+            // f64 -> u16 boundaries (including >= 32768.0 high-bit values)
+            println_i64(f64_to_u16(0.0) as i64);
+            println_i64(f64_to_u16(32767.0) as i64);
+            println_i64(f64_to_u16(32768.0) as i64);
+            println_i64(f64_to_u16(40000.0) as i64);
+            println_i64(f64_to_u16(65535.0) as i64);
+
+            // f64 -> i8 boundaries
+            println_i64(f64_to_i8(-128.0) as i64);
+            println_i64(f64_to_i8(0.0) as i64);
+            println_i64(f64_to_i8(127.0) as i64);
+
+            // f64 -> i16 boundaries
+            println_i64(f64_to_i16(-32768.0) as i64);
+            println_i64(f64_to_i16(0.0) as i64);
+            println_i64(f64_to_i16(32767.0) as i64);
+
+            // f64 -> u32 boundaries
+            println_i64(f64_to_u32(0.0) as i64);
+            println_i64(f64_to_u32(65535.0) as i64);
+
+            // f32 -> u8 boundaries
+            println_i64(f32_to_u8(0.0 as f32) as i64);
+            println_i64(f32_to_u8(127.0 as f32) as i64);
+            println_i64(f32_to_u8(128.0 as f32) as i64);
+            println_i64(f32_to_u8(200.0 as f32) as i64);
+            println_i64(f32_to_u8(255.0 as f32) as i64);
+
+            // f32 -> u16 boundaries
+            println_i64(f32_to_u16(0.0 as f32) as i64);
+            println_i64(f32_to_u16(32767.0 as f32) as i64);
+            println_i64(f32_to_u16(32768.0 as f32) as i64);
+            println_i64(f32_to_u16(40000.0 as f32) as i64);
+            println_i64(f32_to_u16(65535.0 as f32) as i64);
+
+            // f32 -> i8 boundaries
+            println_i64(f32_to_i8(-128.0 as f32) as i64);
+            println_i64(f32_to_i8(0.0 as f32) as i64);
+            println_i64(f32_to_i8(127.0 as f32) as i64);
+
+            // f32 -> i16 boundaries
+            println_i64(f32_to_i16(-32768.0 as f32) as i64);
+            println_i64(f32_to_i16(0.0 as f32) as i64);
+            println_i64(f32_to_i16(32767.0 as f32) as i64);
+
+            // f32 -> u32 boundaries
+            println_i64(f32_to_u32(0.0 as f32) as i64);
+            println_i64(f32_to_u32(65535.0 as f32) as i64);
+
+            return 0;
+        }
+    "#;
+
+    let expected = concat!(
+        "0\n127\n128\n200\n255\n",
+        "0\n32767\n32768\n40000\n65535\n",
+        "-128\n0\n127\n",
+        "-32768\n0\n32767\n",
+        "0\n65535\n",
+        "0\n127\n128\n200\n255\n",
+        "0\n32767\n32768\n40000\n65535\n",
+        "-128\n0\n127\n",
+        "-32768\n0\n32767\n",
+        "0\n65535\n",
+    );
+
+    let backends = full_language_backends();
+    assert_differential_matrix(
+        "float_to_int_casts",
+        src,
+        &backends,
+        &OPT_LEVELS,
+        None,
+        0,
+        expected,
+        "",
+    );
+}
+
+#[test]
+fn cranelift_sub32_float_to_int_saturation() {
+    let src = r#"
+        fn f64_to_u8(x: f64) -> u8 { x as u8 }
+        fn f64_to_u16(x: f64) -> u16 { x as u16 }
+        fn f64_to_i8(x: f64) -> i8 { x as i8 }
+        fn f64_to_i16(x: f64) -> i16 { x as i16 }
+        fn f32_to_u8(x: f32) -> u8 { x as u8 }
+        fn f32_to_u16(x: f32) -> u16 { x as u16 }
+        fn f32_to_i8(x: f32) -> i8 { x as i8 }
+        fn f32_to_i16(x: f32) -> i16 { x as i16 }
+
+        fn main() -> i64 {
+            let zero: f64 = 0.0;
+            let nan64: f64 = zero / zero;
+            let nan32: f32 = (0.0 as f32) / (0.0 as f32);
+
+            // u8 saturation: negative, NaN, overflow
+            println_i64(f64_to_u8(-1.0) as i64);
+            println_i64(f64_to_u8(nan64) as i64);
+            println_i64(f64_to_u8(300.0) as i64);
+            println_i64(f32_to_u8(-5.0 as f32) as i64);
+            println_i64(f32_to_u8(nan32) as i64);
+            println_i64(f32_to_u8(1000.0 as f32) as i64);
+
+            // u16 saturation: negative, NaN, overflow
+            println_i64(f64_to_u16(-1.0) as i64);
+            println_i64(f64_to_u16(nan64) as i64);
+            println_i64(f64_to_u16(70000.0) as i64);
+            println_i64(f32_to_u16(-5.0 as f32) as i64);
+            println_i64(f32_to_u16(nan32) as i64);
+            println_i64(f32_to_u16(100000.0 as f32) as i64);
+
+            // i8 saturation: underflow, NaN, overflow
+            println_i64(f64_to_i8(-200.0) as i64);
+            println_i64(f64_to_i8(nan64) as i64);
+            println_i64(f64_to_i8(200.0) as i64);
+            println_i64(f32_to_i8(-500.0 as f32) as i64);
+            println_i64(f32_to_i8(nan32) as i64);
+            println_i64(f32_to_i8(500.0 as f32) as i64);
+
+            // i16 saturation: underflow, NaN, overflow
+            println_i64(f64_to_i16(-40000.0) as i64);
+            println_i64(f64_to_i16(nan64) as i64);
+            println_i64(f64_to_i16(40000.0) as i64);
+            println_i64(f32_to_i16(-100000.0 as f32) as i64);
+            println_i64(f32_to_i16(nan32) as i64);
+            println_i64(f32_to_i16(100000.0 as f32) as i64);
+
+            return 0;
+        }
+    "#;
+
+    let expected = concat!(
+        "0\n0\n255\n0\n0\n255\n",
+        "0\n0\n65535\n0\n0\n65535\n",
+        "-128\n0\n127\n-128\n0\n127\n",
+        "-32768\n0\n32767\n-32768\n0\n32767\n",
+    );
+
+    assert_differential_matrix(
+        "cranelift_sub32_float_to_int_saturation",
+        src,
+        &[Backend::Cranelift],
+        &OPT_LEVELS,
+        None,
+        0,
+        expected,
+        "",
+    );
+}

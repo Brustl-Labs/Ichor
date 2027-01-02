@@ -1142,10 +1142,29 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
             }
             (a, b) if a.is_float() && b.is_integer() => {
                 let dst_clif = clif_scalar_type(dst, self.ptr_ty);
-                if b.is_unsigned() {
-                    self.builder.ins().fcvt_to_uint_sat(dst_clif, val)
-                } else {
-                    self.builder.ins().fcvt_to_sint_sat(dst_clif, val)
+                match b {
+                    Type::U8 | Type::U16 => {
+                        let wide = self.builder.ins().fcvt_to_uint_sat(types::I32, val);
+                        let max_imm = if matches!(b, Type::U8) { 255 } else { 65535 };
+                        let max_val = self.builder.ins().iconst(types::I32, max_imm);
+                        let clamped = self.builder.ins().umin(wide, max_val);
+                        self.builder.ins().ireduce(dst_clif, clamped)
+                    }
+                    Type::I8 | Type::I16 => {
+                        let wide = self.builder.ins().fcvt_to_sint_sat(types::I32, val);
+                        let (min_imm, max_imm) = if matches!(b, Type::I8) {
+                            (-128, 127)
+                        } else {
+                            (-32768, 32767)
+                        };
+                        let min_val = self.builder.ins().iconst(types::I32, min_imm);
+                        let max_val = self.builder.ins().iconst(types::I32, max_imm);
+                        let clamped_lo = self.builder.ins().smax(wide, min_val);
+                        let clamped = self.builder.ins().smin(clamped_lo, max_val);
+                        self.builder.ins().ireduce(dst_clif, clamped)
+                    }
+                    _ if b.is_unsigned() => self.builder.ins().fcvt_to_uint_sat(dst_clif, val),
+                    _ => self.builder.ins().fcvt_to_sint_sat(dst_clif, val),
                 }
             }
             (Type::Bool, b) if b.is_integer() => {
