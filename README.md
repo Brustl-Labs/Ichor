@@ -134,9 +134,14 @@ Ichor includes an in-house host-language property testing harness (`crates/ichor
 ### Latest Verified Results (`main`)
 
 - **General Ichor Benchmark Suite (`ichor-bench-runner` vs `rustc` & `anomalyco/blood` `0.0.30`)**:
-  - **`Ichor / Rust`**: **`0.9744x`** (**1.026x faster than Rust**)
-  - **`Ichor / Blood 0.0.30`**: **`0.8975x`** (**1.114x faster than Blood 0.0.30**)
+  - **`Ichor / Rust`**: **`0.9720x`** (**1.029x faster than Rust**)
+  - **`Ichor / Blood 0.0.30`**: **`0.8898x`** (**1.124x faster than Blood 0.0.30**)
   - **Parity**: **13/13** apples-to-apples stdout & checksum parity PASS across `benchmarks/workloads/` (CI regression baseline tracked in [`benchmarks/baseline.json`](benchmarks/baseline.json)).
+- **Collections (`std/collections` `HashMap` / `HashSet` vs `rustc -O` `std::collections`)**:
+  - **`create_50k`**: **2.02 ms** (**56.8x faster** than prior 114.61 ms via thread-local CSPRNG-seeded SplitMix64 seed generation).
+  - **`insert_100k`**: **8.76 ms** vs Rust **7.62 ms** (`1.15x`, **1.83x faster** than prior 16.04 ms).
+  - **`lookup_100k`**: **3.14 ms** vs Rust **2.59 ms** (`1.21x`, **2.52x faster** than prior 7.92 ms).
+  - **`hashset_100k`**: **11.38 ms** vs Rust **7.61 ms** (`1.50x`, **2.07x faster** than prior 23.53 ms).
 - **Real-World Application Benchmark ([`apps/igrep`](apps/igrep/README.md) vs `bgrep 0.1.10` & `ripgrep 14.1.0`)**:
   - **Speedup vs `bgrep 0.1.10`**: **1.12x** geometric mean speedup, winning **7/7** repository search workloads with 100% exact sorted-output & exit-code parity.
   - **Speedup vs `ripgrep 14.1.0`**: **1.8x–2.8x faster** across all 7 workloads.

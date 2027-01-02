@@ -179,6 +179,35 @@ fn collect_rvalue_fn_refs(
     }
 }
 
+fn is_inline_lowered_builtin(callee: &str) -> bool {
+    matches!(
+        callee,
+        "buf_read_i64"
+            | "buf_read_u64"
+            | "buf_write_i64"
+            | "buf_write_u64"
+            | "buf_read_u8"
+            | "buf_write_u8"
+            | "buf_as_slice"
+            | "buf_as_slice_mut"
+            | "buf_as_slice_u8"
+            | "buf_as_slice_u8_mut"
+            | "buf_read"
+            | "buf_write"
+            | "buf_ref"
+            | "buf_ref_mut"
+            | "buf_copy_bytes"
+            | "buf_zero_bytes"
+            | "wrapping_add_u64"
+            | "wrapping_sub_u64"
+            | "wrapping_mul_u64"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "hash_map_ctz16"
+    )
+}
+
 fn collect_referenced_user_fns(
     func: &MirFunction,
     fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
@@ -211,7 +240,7 @@ fn collect_referenced_user_fns(
                         if fn_sigs.contains_key(wname) {
                             refs.insert(wname.to_string());
                         }
-                    } else if fn_sigs.contains_key(callee) {
+                    } else if !is_inline_lowered_builtin(callee) && fn_sigs.contains_key(callee) {
                         refs.insert(callee.clone());
                     }
                     for arg in args {
@@ -614,13 +643,13 @@ fn generate_llvm_ir_for_cgu_target(
                 if let Some(target_fn) = fn_by_name.get(fname.as_str()) {
                     let is_tiny_leaf = target_fn.name != "main"
                         && target_fn.multiversion.is_none()
-                        && target_fn.blocks.len() <= 2
+                        && target_fn.blocks.len() <= 6
                         && target_fn
                             .blocks
                             .iter()
                             .map(|bb| bb.stmts.len())
                             .sum::<usize>()
-                            <= 16
+                            <= 96
                         && {
                             let mut nested = BTreeSet::new();
                             collect_referenced_user_fns(target_fn, &fn_sigs, &mut nested);
@@ -2601,6 +2630,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, ") {} {{\nentry:", attr_group);
 
         // Allocate stack slots only for live locals that require stack storage
+        let mut has_lifetime_locals = false;
         for decl in &self.func.locals {
             if self.local_storage[decl.id] != LocalStorage::Stack {
                 continue;
@@ -2611,6 +2641,34 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  %_l{} = alloca {}, align {}",
                 decl.id, ll_ty, align
+            );
+        }
+        // Emit @llvm.lifetime.start.p0 for non-parameter aggregate stack slots so LLVM can
+        // overlap stack frames aggressively when inlining functions into loops.
+        for decl in &self.func.locals {
+            if self.local_storage[decl.id] != LocalStorage::Stack
+                || self.func.params.contains(&decl.id)
+                || !is_aggregate(&decl.ty)
+                || matches!(decl.ty, Type::Simd { .. })
+            {
+                continue;
+            }
+            let size = self.layout(&decl.ty).size;
+            if size > 0 {
+                has_lifetime_locals = true;
+                let _ = writeln!(
+                    self.out,
+                    "  call void @llvm.lifetime.start.p0(i64 {}, ptr %_l{})",
+                    size, decl.id
+                );
+            }
+        }
+        if has_lifetime_locals {
+            self.intrinsics.insert(
+                "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)".to_string(),
+            );
+            self.intrinsics.insert(
+                "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)".to_string(),
             );
         }
 
@@ -2734,6 +2792,7 @@ impl<'a> FnEmitter<'a> {
             }
             Terminator::Return(opt) => {
                 if self.func.return_type == Type::Unit {
+                    self.emit_lifetime_ends();
                     self.out.push_str("  ret void\n");
                 } else if matches!(self.func.return_type, Type::Simd { .. }) {
                     if let Some(op) = opt {
@@ -2747,6 +2806,7 @@ impl<'a> FnEmitter<'a> {
                             l.align
                         );
                     }
+                    self.emit_lifetime_ends();
                     self.out.push_str("  ret void\n");
                 } else if is_aggregate(&self.func.return_type) {
                     if let Some(op) = opt {
@@ -2758,9 +2818,11 @@ impl<'a> FnEmitter<'a> {
                             l.align, l.align, src_ptr, l.size
                         );
                     }
+                    self.emit_lifetime_ends();
                     self.out.push_str("  ret void\n");
                 } else if let Some(op) = opt {
                     let (v, _) = self.emit_scalar_operand(op);
+                    self.emit_lifetime_ends();
                     let _ = writeln!(
                         self.out,
                         "  ret {} {}",
@@ -2768,6 +2830,7 @@ impl<'a> FnEmitter<'a> {
                         v
                     );
                 } else {
+                    self.emit_lifetime_ends();
                     let _ = writeln!(
                         self.out,
                         "  ret {} zeroinitializer",
@@ -3867,7 +3930,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", done_bb);
                 true
             }
-            "mem_read_i64" | "mem_read_u64" => {
+            "mem_read_i64" | "mem_read_u64" | "buf_read_i64" | "buf_read_u64" => {
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
                 let idx_v = self.emit_offset_as_i64(&args[1]);
                 let base = self.fresh();
@@ -3885,7 +3948,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_write_i64" | "mem_write_u64" => {
+            "mem_write_i64" | "mem_write_u64" | "buf_write_i64" | "buf_write_u64" => {
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
                 let idx_v = self.emit_offset_as_i64(&args[1]);
                 let (val_v, _) = self.emit_scalar_operand(&args[2]);
@@ -3900,7 +3963,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i64 {}, ptr {}, align 8", val_v, gep);
                 true
             }
-            "mem_read_u8" => {
+            "mem_read_u8" | "buf_read_u8" => {
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
                 let idx_v = self.emit_offset_as_i64(&args[1]);
                 let base = self.fresh();
@@ -3924,7 +3987,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_write_u8" => {
+            "mem_write_u8" | "buf_write_u8" => {
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
                 let idx_v = self.emit_offset_as_i64(&args[1]);
                 let (val_v, val_ty) = self.emit_scalar_operand(&args[2]);
@@ -3946,7 +4009,8 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i8 {}, ptr {}, align 1", byte_v, gep);
                 true
             }
-            "mem_slice" | "mem_slice_mut" => {
+            "mem_slice" | "mem_slice_mut" | "buf_as_slice" | "buf_as_slice_mut"
+            | "buf_as_slice_u8" | "buf_as_slice_u8_mut" => {
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
                 let len_v = self.emit_offset_as_i64(&args[1]);
                 let p = self.fresh();
@@ -3968,7 +4032,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_read" => {
+            "mem_read" | "buf_read" => {
                 if let Some(d) = dest {
                     let dst_ty = self.func.locals[d].ty.clone();
                     let elem_l = self.layout(&dst_ty);
@@ -3999,7 +4063,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_write" => {
+            "mem_write" | "buf_write" => {
                 let val_ty = self.infer_operand_type(&args[2]);
                 let elem_l = self.layout(&val_ty);
                 let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
@@ -4028,7 +4092,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_ref" | "mem_ref_mut" => {
+            "mem_ref" | "mem_ref_mut" | "buf_ref" | "buf_ref_mut" => {
                 if let Some(d) = dest {
                     let dst_ty = self.func.locals[d].ty.clone();
                     let inner_ty = match &dst_ty {
@@ -4052,7 +4116,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 true
             }
-            "mem_copy_bytes" => {
+            "mem_copy_bytes" | "buf_copy_bytes" => {
                 let (dst_v, _) = self.emit_scalar_operand(&args[0]);
                 let (src_v, _) = self.emit_scalar_operand(&args[1]);
                 let len_v = self.emit_offset_as_i64(&args[2]);
@@ -4080,7 +4144,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", done_bb);
                 true
             }
-            "mem_zero_bytes" => {
+            "mem_zero_bytes" | "buf_zero_bytes" => {
                 let (dst_v, _) = self.emit_scalar_operand(&args[0]);
                 let len_v = self.emit_offset_as_i64(&args[1]);
                 self.intrinsics.insert(
@@ -4104,6 +4168,84 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  br label %{}", done_bb);
                 let _ = writeln!(self.out, "{}:", done_bb);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_lifetime_ends(&mut self) {
+        for decl in &self.func.locals {
+            if self.local_storage[decl.id] != LocalStorage::Stack
+                || self.func.params.contains(&decl.id)
+                || !is_aggregate(&decl.ty)
+                || matches!(decl.ty, Type::Simd { .. })
+            {
+                continue;
+            }
+            let size = self.layout(&decl.ty).size;
+            if size > 0 {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @llvm.lifetime.end.p0(i64 {}, ptr %_l{})",
+                    size, decl.id
+                );
+            }
+        }
+    }
+
+    fn emit_fast_arith_intrinsic(
+        &mut self,
+        dest: Option<LocalId>,
+        callee: &str,
+        args: &[Operand],
+    ) -> bool {
+        match callee {
+            "wrapping_add_u64" | "wrapping_add" if args.len() == 2 => {
+                let (a, _) = self.emit_scalar_operand(&args[0]);
+                let (b, _) = self.emit_scalar_operand(&args[1]);
+                let r = self.fresh();
+                let _ = writeln!(self.out, "  {} = add i64 {}, {}", r, a, b);
+                if let Some(d) = dest {
+                    self.emit_store_local(d, "i64", &r, 8);
+                }
+                true
+            }
+            "wrapping_sub_u64" | "wrapping_sub" if args.len() == 2 => {
+                let (a, _) = self.emit_scalar_operand(&args[0]);
+                let (b, _) = self.emit_scalar_operand(&args[1]);
+                let r = self.fresh();
+                let _ = writeln!(self.out, "  {} = sub i64 {}, {}", r, a, b);
+                if let Some(d) = dest {
+                    self.emit_store_local(d, "i64", &r, 8);
+                }
+                true
+            }
+            "wrapping_mul_u64" | "wrapping_mul" if args.len() == 2 => {
+                let (a, _) = self.emit_scalar_operand(&args[0]);
+                let (b, _) = self.emit_scalar_operand(&args[1]);
+                let r = self.fresh();
+                let _ = writeln!(self.out, "  {} = mul i64 {}, {}", r, a, b);
+                if let Some(d) = dest {
+                    self.emit_store_local(d, "i64", &r, 8);
+                }
+                true
+            }
+            "hash_map_ctz16" if args.len() == 1 => {
+                let (bits, _) = self.emit_scalar_operand(&args[0]);
+                self.intrinsics
+                    .insert("declare i64 @llvm.cttz.i64(i64, i1 immarg)".to_string());
+                let guarded = self.fresh();
+                let r = self.fresh();
+                let _ = writeln!(self.out, "  {} = or i64 {}, 65536", guarded, bits);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call i64 @llvm.cttz.i64(i64 {}, i1 true)",
+                    r, guarded
+                );
+                if let Some(d) = dest {
+                    self.emit_store_local(d, "i64", &r, 8);
+                }
                 true
             }
             _ => false,
@@ -4886,7 +5028,13 @@ impl<'a> FnEmitter<'a> {
             return;
         }
 
-        if callee.starts_with("mem_") && self.emit_mem_intrinsic(dest, callee, args) {
+        if (callee.starts_with("mem_") || callee.starts_with("buf_"))
+            && self.emit_mem_intrinsic(dest, callee, args)
+        {
+            return;
+        }
+
+        if self.emit_fast_arith_intrinsic(dest, callee, args) {
             return;
         }
 
@@ -5442,8 +5590,27 @@ impl<'a> FnEmitter<'a> {
                 if *len == 0 {
                     return;
                 }
-                let arr_ll = format!("[{} x {}]", len, llvm_type(elem_ty));
                 let elem_l = self.layout(elem_ty);
+                let is_const_zero = match value {
+                    Operand::ConstInt(0, _) | Operand::ConstBool(false) => true,
+                    Operand::ConstFloat(f, _) => f.to_bits() == 0,
+                    _ => false,
+                };
+                if is_const_zero && elem_l.size > 0 {
+                    self.intrinsics.insert(
+                        "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)"
+                            .to_string(),
+                    );
+                    let total_bytes = (*len as u64).saturating_mul(elem_l.size as u64);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @llvm.memset.p0.i64(ptr align {} {}, i8 0, i64 {}, i1 false)",
+                        elem_l.align, dst_ptr, total_bytes
+                    );
+                    return;
+                }
+
+                let arr_ll = format!("[{} x {}]", len, llvm_type(elem_ty));
                 let val_repr = if is_aggregate(elem_ty) && !matches!(elem_ty, Type::Simd { .. }) {
                     let (p, _) = self.emit_aggregate_ptr(value);
                     p
@@ -5454,16 +5621,21 @@ impl<'a> FnEmitter<'a> {
 
                 let uid = self.next_reg;
                 self.next_reg += 1;
+                let loop_pre = format!("rep_pre_{}", uid);
                 let loop_hdr = format!("rep_hdr_{}", uid);
                 let loop_exit = format!("rep_exit_{}", uid);
-                let idx_alloca = self.fresh();
-                let _ = writeln!(self.out, "  {} = alloca i64, align 8", idx_alloca);
-                let _ = writeln!(self.out, "  store i64 0, ptr {}, align 8", idx_alloca);
+                let cur = self.fresh();
+                let next_i = self.fresh();
+                let _ = writeln!(self.out, "  br label %{}", loop_pre);
+                let _ = writeln!(self.out, "{}:", loop_pre);
                 let _ = writeln!(self.out, "  br label %{}", loop_hdr);
 
                 let _ = writeln!(self.out, "{}:", loop_hdr);
-                let cur = self.fresh();
-                let _ = writeln!(self.out, "  {} = load i64, ptr {}, align 8", cur, idx_alloca);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = phi i64 [ 0, %{} ], [ {}, %{} ]",
+                    cur, loop_pre, next_i, loop_hdr
+                );
                 let eptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -5486,9 +5658,7 @@ impl<'a> FnEmitter<'a> {
                         elem_l.align
                     );
                 }
-                let next_i = self.fresh();
-                let _ = writeln!(self.out, "  {} = add i64 {}, 1", next_i, cur);
-                let _ = writeln!(self.out, "  store i64 {}, ptr {}, align 8", next_i, idx_alloca);
+                let _ = writeln!(self.out, "  {} = add nuw nsw i64 {}, 1", next_i, cur);
                 let cmp = self.fresh();
                 let _ = writeln!(self.out, "  {} = icmp ult i64 {}, {}", cmp, next_i, len);
                 let _ = writeln!(

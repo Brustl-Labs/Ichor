@@ -23,8 +23,8 @@ struct HasherConfig {
 fn hasher_default_secure() -> HasherConfig {
     return HasherConfig {
         kind: 0,
-        k0: os_random_u64(),
-        k1: os_random_u64(),
+        k0: os_hash_seed_u64(),
+        k1: os_hash_seed_u64(),
     };
 }
 
@@ -63,48 +63,54 @@ fn hash_secure_i64(key: i64, k0: u64, k1: u64) -> u64 {
     let mut v2 = (0x6c7967656e657261 as u64) ^ k0;
     let mut v3 = (0x7465646279746573 as u64) ^ k1;
 
-    // Absorb 8-byte message block + length tag
+    // Absorb 8-byte message block + length tag (SipHash-1-3, matching Rust std HashMap)
     v3 = v3 ^ m;
-    let mut r = 0;
-    while r < 2 {
-        v0 = wrapping_add_u64(v0, v1);
-        v1 = rotl64(v1, 13 as u64);
-        v1 = v1 ^ v0;
-        v0 = rotl64(v0, 32 as u64);
-        v2 = wrapping_add_u64(v2, v3);
-        v3 = rotl64(v3, 16 as u64);
-        v3 = v3 ^ v2;
-        v0 = wrapping_add_u64(v0, v3);
-        v3 = rotl64(v3, 21 as u64);
-        v3 = v3 ^ v0;
-        v2 = wrapping_add_u64(v2, v1);
-        v1 = rotl64(v1, 17 as u64);
-        v1 = v1 ^ v2;
-        v2 = rotl64(v2, 32 as u64);
-        r += 1;
-    }
+    v0 = wrapping_add_u64(v0, v1); v1 = rotl64(v1, 13 as u64); v1 = v1 ^ v0; v0 = rotl64(
+        v0,
+        32 as u64
+    );
+    v2 = wrapping_add_u64(v2, v3); v3 = rotl64(v3, 16 as u64); v3 = v3 ^ v2;
+    v0 = wrapping_add_u64(v0, v3); v3 = rotl64(v3, 21 as u64); v3 = v3 ^ v0;
+    v2 = wrapping_add_u64(v2, v1); v1 = rotl64(v1, 17 as u64); v1 = v1 ^ v2; v2 = rotl64(
+        v2,
+        32 as u64
+    );
     v0 = v0 ^ m;
 
-    // Finalization (4 SipRounds)
+    // Finalization (3 unrolled SipRounds)
     v2 = v2 ^ (0xff as u64);
-    r = 0;
-    while r < 4 {
-        v0 = wrapping_add_u64(v0, v1);
-        v1 = rotl64(v1, 13 as u64);
-        v1 = v1 ^ v0;
-        v0 = rotl64(v0, 32 as u64);
-        v2 = wrapping_add_u64(v2, v3);
-        v3 = rotl64(v3, 16 as u64);
-        v3 = v3 ^ v2;
-        v0 = wrapping_add_u64(v0, v3);
-        v3 = rotl64(v3, 21 as u64);
-        v3 = v3 ^ v0;
-        v2 = wrapping_add_u64(v2, v1);
-        v1 = rotl64(v1, 17 as u64);
-        v1 = v1 ^ v2;
-        v2 = rotl64(v2, 32 as u64);
-        r += 1;
-    }
+    v0 = wrapping_add_u64(v0, v1); v1 = rotl64(v1, 13 as u64); v1 = v1 ^ v0; v0 = rotl64(
+        v0,
+        32 as u64
+    );
+    v2 = wrapping_add_u64(v2, v3); v3 = rotl64(v3, 16 as u64); v3 = v3 ^ v2;
+    v0 = wrapping_add_u64(v0, v3); v3 = rotl64(v3, 21 as u64); v3 = v3 ^ v0;
+    v2 = wrapping_add_u64(v2, v1); v1 = rotl64(v1, 17 as u64); v1 = v1 ^ v2; v2 = rotl64(
+        v2,
+        32 as u64
+    );
+
+    v0 = wrapping_add_u64(v0, v1); v1 = rotl64(v1, 13 as u64); v1 = v1 ^ v0; v0 = rotl64(
+        v0,
+        32 as u64
+    );
+    v2 = wrapping_add_u64(v2, v3); v3 = rotl64(v3, 16 as u64); v3 = v3 ^ v2;
+    v0 = wrapping_add_u64(v0, v3); v3 = rotl64(v3, 21 as u64); v3 = v3 ^ v0;
+    v2 = wrapping_add_u64(v2, v1); v1 = rotl64(v1, 17 as u64); v1 = v1 ^ v2; v2 = rotl64(
+        v2,
+        32 as u64
+    );
+
+    v0 = wrapping_add_u64(v0, v1); v1 = rotl64(v1, 13 as u64); v1 = v1 ^ v0; v0 = rotl64(
+        v0,
+        32 as u64
+    );
+    v2 = wrapping_add_u64(v2, v3); v3 = rotl64(v3, 16 as u64); v3 = v3 ^ v2;
+    v0 = wrapping_add_u64(v0, v3); v3 = rotl64(v3, 21 as u64); v3 = v3 ^ v0;
+    v2 = wrapping_add_u64(v2, v1); v1 = rotl64(v1, 17 as u64); v1 = v1 ^ v2; v2 = rotl64(
+        v2,
+        32 as u64
+    );
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
@@ -197,6 +203,24 @@ fn next_pow2(n: i64) -> i64 {
     return p;
 }
 
+fn hash_map_ctrl_bytes(cap: i64) -> i64 {
+    if cap >= 16 {
+        return cap + 16;
+    }
+    return cap;
+}
+
+fn hash_map_table_layout(cap: i64) -> Layout {
+    return layout_new(cap * 16 + hash_map_ctrl_bytes(cap), 8);
+}
+
+fn hash_map_set_ctrl(ctrl: u64, cap: i64, idx: i64, tag: i64) {
+    buf_write_u8(ctrl, idx, tag);
+    if cap >= 16 && idx < 16 {
+        buf_write_u8(ctrl, cap + idx, tag);
+    }
+}
+
 fn hash_map_try_with_capacity_in(
     min_cap: i64,
     hasher: HasherConfig,
@@ -227,30 +251,22 @@ fn hash_map_is_empty(m: &HashMap) -> bool {
 }
 
 fn hash_map_try_rehash(m: &mut HashMap, new_cap: i64) -> i64 {
-    if new_cap <= 0 || (new_cap & (new_cap - 1)) != 0 {
+    if new_cap <= 0 || new_cap > 536_870_912 || (new_cap & (new_cap - 1)) != 0 {
         return alloc_err_invalid_layout();
     }
-    let ctrl_lay = layout_array_u8(new_cap);
-    let kv_lay = layout_array_i64(new_cap);
-    if !ctrl_lay.valid || !kv_lay.valid {
+    let table_lay = hash_map_table_layout(new_cap);
+    if !table_lay.valid {
         return alloc_err_overflow();
     }
 
-    let r_ctrl = alloc_allocate_zeroed(&mut m.alloc, ctrl_lay);
-    if r_ctrl.err != 0 {
-        return r_ctrl.err;
+    let r_buf = alloc_allocate(&mut m.alloc, table_lay);
+    if r_buf.err != 0 {
+        return r_buf.err;
     }
-    let r_keys = alloc_allocate(&mut m.alloc, layout_array_i64(new_cap));
-    if r_keys.err != 0 {
-        alloc_deallocate(&mut m.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
-        return r_keys.err;
-    }
-    let r_vals = alloc_allocate(&mut m.alloc, layout_array_i64(new_cap));
-    if r_vals.err != 0 {
-        alloc_deallocate(&mut m.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
-        alloc_deallocate(&mut m.alloc, r_keys.ptr, layout_array_i64(new_cap));
-        return r_vals.err;
-    }
+    let new_keys = r_buf.ptr;
+    let new_vals = r_buf.ptr + ((new_cap * 8) as u64);
+    let new_ctrl = r_buf.ptr + ((new_cap * 16) as u64);
+    buf_zero_bytes(new_ctrl, hash_map_ctrl_bytes(new_cap));
 
     let mask = (new_cap - 1) as u64;
     let old_cap = m.cap;
@@ -267,25 +283,23 @@ fn hash_map_try_rehash(m: &mut HashMap, new_cap: i64) -> i64 {
             let h = hash_key(&m.hasher, k);
             let tag = ctrl_tag(h);
             let mut slot = (h & mask) as i64;
-            while buf_read_u8(r_ctrl.ptr, slot) != 0 {
+            while buf_read_u8(new_ctrl, slot) != 0 {
                 slot = (slot + 1) & (new_cap - 1);
             }
-            buf_write_u8(r_ctrl.ptr, slot, tag);
-            buf_write_i64(r_keys.ptr, slot, k);
-            buf_write_i64(r_vals.ptr, slot, v);
+            hash_map_set_ctrl(new_ctrl, new_cap, slot, tag);
+            buf_write_i64(new_keys, slot, k);
+            buf_write_i64(new_vals, slot, v);
         }
         i += 1;
     }
 
     if old_cap > 0 {
-        alloc_deallocate(&mut m.alloc, old_ctrl, layout_array_u8(old_cap));
-        alloc_deallocate(&mut m.alloc, old_keys, layout_array_i64(old_cap));
-        alloc_deallocate(&mut m.alloc, old_vals, layout_array_i64(old_cap));
+        alloc_deallocate(&mut m.alloc, old_keys, hash_map_table_layout(old_cap));
     }
 
-    m.ctrl = r_ctrl.ptr;
-    m.keys = r_keys.ptr;
-    m.vals = r_vals.ptr;
+    m.ctrl = new_ctrl;
+    m.keys = new_keys;
+    m.vals = new_vals;
     m.cap = new_cap;
     m.tombstones = 0;
     return alloc_ok();
@@ -320,18 +334,23 @@ fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult
         }
     }
 
-    let h = hash_key(&m.hasher, key);
+    let h = if m.hasher.kind == 1 {
+        hash_fast_i64(key, m.hasher.k0)
+    } else {
+        hash_secure_i64(key, m.hasher.k0, m.hasher.k1)
+    };
     let tag = ctrl_tag(h);
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut first_tombstone = -1;
-    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
-    let tag_vec = Simd<u8, 16>::splat(tag as u8);
-    let empty_vec = Simd<u8, 16>::splat(0 as u8);
-    let tomb_vec = Simd<u8, 16>::splat(1 as u8);
 
-    while true {
-        if m.cap >= 16 && slot + 16 <= m.cap {
+    if m.cap >= 16 {
+        let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap + 16);
+        let tag_vec = Simd<u8, 16>::splat(tag as u8);
+        let empty_vec = Simd<u8, 16>::splat(0 as u8);
+        let tomb_vec = Simd<u8, 16>::splat(1 as u8);
+
+        while true {
             let grp = Simd<u8, 16>::load(ctrl_sl, slot);
             let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
             let mut limit_lane = 16;
@@ -344,9 +363,10 @@ fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult
                 if lane >= limit_lane {
                     break;
                 }
-                if buf_read_i64(m.keys, slot + lane) == key {
-                    let prev = buf_read_i64(m.vals, slot + lane);
-                    buf_write_i64(m.vals, slot + lane, value);
+                let idx = (slot + lane) & mask;
+                if buf_read_i64(m.keys, idx) == key {
+                    let prev = buf_read_i64(m.vals, idx);
+                    buf_write_i64(m.vals, idx, value);
                     return MapInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
                 }
                 match_bits = match_bits & (match_bits - (1 as u64));
@@ -356,24 +376,26 @@ fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult
                 if tomb_bits != (0 as u64) {
                     let t_lane = hash_map_ctz16(tomb_bits);
                     if t_lane < limit_lane {
-                        first_tombstone = slot + t_lane;
+                        first_tombstone = (slot + t_lane) & mask;
                     }
                 }
             }
             if empty_bits != (0 as u64) {
-                let mut target = slot + limit_lane;
+                let mut target = (slot + limit_lane) & mask;
                 if first_tombstone >= 0 {
                     target = first_tombstone;
                     m.tombstones = m.tombstones - 1;
                 }
-                buf_write_u8(m.ctrl, target, tag);
+                hash_map_set_ctrl(m.ctrl, m.cap, target, tag);
                 buf_write_i64(m.keys, target, key);
                 buf_write_i64(m.vals, target, value);
                 m.len = m.len + 1;
                 return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
             }
             slot = (slot + 16) & mask;
-        } else {
+        }
+    } else {
+        while true {
             let c = buf_read_u8(m.ctrl, slot);
             if c == 0 {
                 let mut target = slot;
@@ -408,17 +430,22 @@ fn hash_map_get(m: &HashMap, key: i64) -> OptionI64 {
     if m.len == 0 || m.cap == 0 {
         return none_i64();
     }
-    let h = hash_key(&m.hasher, key);
+    let h = if m.hasher.kind == 1 {
+        hash_fast_i64(key, m.hasher.k0)
+    } else {
+        hash_secure_i64(key, m.hasher.k0, m.hasher.k1)
+    };
     let tag = ctrl_tag(h);
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut probes = 0;
-    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
-    let tag_vec = Simd<u8, 16>::splat(tag as u8);
-    let empty_vec = Simd<u8, 16>::splat(0 as u8);
 
-    while probes < m.cap {
-        if m.cap >= 16 && slot + 16 <= m.cap && probes + 16 <= m.cap {
+    if m.cap >= 16 {
+        let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap + 16);
+        let tag_vec = Simd<u8, 16>::splat(tag as u8);
+        let empty_vec = Simd<u8, 16>::splat(0 as u8);
+
+        while probes < m.cap {
             let grp = Simd<u8, 16>::load(ctrl_sl, slot);
             let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
             let mut limit_lane = 16;
@@ -431,8 +458,9 @@ fn hash_map_get(m: &HashMap, key: i64) -> OptionI64 {
                 if lane >= limit_lane {
                     break;
                 }
-                if buf_read_i64(m.keys, slot + lane) == key {
-                    return some_i64(buf_read_i64(m.vals, slot + lane));
+                let idx = (slot + lane) & mask;
+                if buf_read_i64(m.keys, idx) == key {
+                    return some_i64(buf_read_i64(m.vals, idx));
                 }
                 match_bits = match_bits & (match_bits - (1 as u64));
             }
@@ -441,7 +469,9 @@ fn hash_map_get(m: &HashMap, key: i64) -> OptionI64 {
             }
             slot = (slot + 16) & mask;
             probes += 16;
-        } else {
+        }
+    } else {
+        while probes < m.cap {
             let c = buf_read_u8(m.ctrl, slot);
             if c == 0 {
                 return none_i64();
@@ -465,17 +495,22 @@ fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
     if m.len == 0 || m.cap == 0 {
         return none_i64();
     }
-    let h = hash_key(&m.hasher, key);
+    let h = if m.hasher.kind == 1 {
+        hash_fast_i64(key, m.hasher.k0)
+    } else {
+        hash_secure_i64(key, m.hasher.k0, m.hasher.k1)
+    };
     let tag = ctrl_tag(h);
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut probes = 0;
-    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
-    let tag_vec = Simd<u8, 16>::splat(tag as u8);
-    let empty_vec = Simd<u8, 16>::splat(0 as u8);
 
-    while probes < m.cap {
-        if m.cap >= 16 && slot + 16 <= m.cap && probes + 16 <= m.cap {
+    if m.cap >= 16 {
+        let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap + 16);
+        let tag_vec = Simd<u8, 16>::splat(tag as u8);
+        let empty_vec = Simd<u8, 16>::splat(0 as u8);
+
+        while probes < m.cap {
             let grp = Simd<u8, 16>::load(ctrl_sl, slot);
             let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
             let mut limit_lane = 16;
@@ -488,9 +523,10 @@ fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
                 if lane >= limit_lane {
                     break;
                 }
-                if buf_read_i64(m.keys, slot + lane) == key {
-                    let val = buf_read_i64(m.vals, slot + lane);
-                    buf_write_u8(m.ctrl, slot + lane, 1); // TOMBSTONE
+                let idx = (slot + lane) & mask;
+                if buf_read_i64(m.keys, idx) == key {
+                    let val = buf_read_i64(m.vals, idx);
+                    hash_map_set_ctrl(m.ctrl, m.cap, idx, 1); // TOMBSTONE
                     m.len = m.len - 1;
                     m.tombstones = m.tombstones + 1;
                     return some_i64(val);
@@ -502,7 +538,9 @@ fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
             }
             slot = (slot + 16) & mask;
             probes += 16;
-        } else {
+        }
+    } else {
+        while probes < m.cap {
             let c = buf_read_u8(m.ctrl, slot);
             if c == 0 {
                 return none_i64();
@@ -523,7 +561,7 @@ fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
 
 fn hash_map_clear(m: &mut HashMap) {
     if m.cap > 0 {
-        buf_zero_bytes(m.ctrl, m.cap);
+        buf_zero_bytes(m.ctrl, hash_map_ctrl_bytes(m.cap));
     }
     m.len = 0;
     m.tombstones = 0;
@@ -550,13 +588,9 @@ fn hash_map_iter_next(m: &HashMap, it: &mut HashMapIter) -> MapEntryOption {
 
 fn hash_map_free(mut m: HashMap) -> Allocator {
     let cap = m.cap;
-    let ctrl = m.ctrl;
     let keys = m.keys;
-    let vals = m.vals;
     if cap > 0 {
-        alloc_deallocate(&mut m.alloc, ctrl, layout_array_u8(cap));
-        alloc_deallocate(&mut m.alloc, keys, layout_array_i64(cap));
-        alloc_deallocate(&mut m.alloc, vals, layout_array_i64(cap));
+        alloc_deallocate(&mut m.alloc, keys, hash_map_table_layout(cap));
     }
     return m.alloc;
 }

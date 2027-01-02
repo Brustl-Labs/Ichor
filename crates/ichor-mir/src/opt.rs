@@ -1877,6 +1877,22 @@ fn step_range_stmt(
                     }
                     state[lid] = RangeFact::unknown(is_unsigned);
                 }
+                Rvalue::Binary(BinaryOp::BitAnd, lhs, rhs) => {
+                    let mask_opt = match (lhs, rhs) {
+                        (_, Operand::ConstInt(k, _)) | (Operand::ConstInt(k, _), _) => Some(*k),
+                        _ => None,
+                    };
+                    if let Some(k) = mask_opt {
+                        if is_unsigned || k >= 0 {
+                            state[lid] = RangeFact {
+                                nonneg: true,
+                                upper_excl: (k as u64).checked_add(1),
+                            };
+                            return;
+                        }
+                    }
+                    state[lid] = RangeFact::unknown(is_unsigned);
+                }
                 Rvalue::Binary(
                     op @ (BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
                     lhs,
@@ -2190,7 +2206,17 @@ fn simplify_cfg(func: &mut MirFunction) -> bool {
 }
 
 fn is_inlineable_callee(func: &MirFunction, max_blocks: usize, max_stmts: usize) -> bool {
-    if func.name == "main" {
+    if matches!(
+        func.name.as_str(),
+        "main"
+            | "wrapping_add_u64"
+            | "wrapping_sub_u64"
+            | "wrapping_mul_u64"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "hash_map_ctz16"
+    ) {
         return false;
     }
     if func.blocks.is_empty() || func.blocks.len() > max_blocks {
