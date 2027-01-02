@@ -47,22 +47,25 @@ fn hash_insert(
 fn parse_i64_range(ptr: u64, start: i64, end: i64) -> i64 {
     let mut i = start;
     let mut neg = false;
-    if i < end && buf_read_u8(ptr, i) == 45 {
-        neg = true;
-        i += 1;
-    }
-    let mut val: i64 = 0;
-    while i < end {
-        let b = buf_read_u8(ptr, i);
-        if b >= 48 && b <= 57 {
-            val = val * 10 + (b - 48);
+    // SAFETY: Caller passes `ptr` from a live mmap slice with `0 <= start <= end <= total_len`.
+    unsafe {
+        if i < end && buf_read_u8(ptr, i) == 45 {
+            neg = true;
+            i += 1;
         }
-        i += 1;
+        let mut val: i64 = 0;
+        while i < end {
+            let b = buf_read_u8(ptr, i);
+            if b >= 48 && b <= 57 {
+                val = val * 10 + (b - 48);
+            }
+            i += 1;
+        }
+        if neg {
+            return 0 - val;
+        }
+        return val;
     }
-    if neg {
-        return 0 - val;
-    }
-    return val;
 }
 
 fn main() -> i64 {
@@ -93,7 +96,8 @@ fn main() -> i64 {
         let line_start = pos;
         let mut semi: i64 = -1;
         while pos < total_len {
-            let b = buf_read_u8(ptr, pos);
+            // SAFETY: `ptr` is from live `mmap_as_slice(&view)` and `pos < total_len`.
+            let b = unsafe { buf_read_u8(ptr, pos) };
             if b == 10 {
                 break;
             }
@@ -103,8 +107,12 @@ fn main() -> i64 {
             pos += 1;
         }
         let line_end = pos;
-        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
-            pos += 1;
+        if pos < total_len {
+            // SAFETY: `ptr` is from live `mmap_as_slice(&view)` and `pos < total_len`.
+            let nl = unsafe { buf_read_u8(ptr, pos) };
+            if nl == 10 {
+                pos += 1;
+            }
         }
         if semi > line_start + 1 && semi < line_end {
             let station = parse_i64_range(ptr, line_start + 1, semi);

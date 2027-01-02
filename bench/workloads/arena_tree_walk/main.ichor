@@ -13,22 +13,25 @@ fn is_ws(b: i64) -> bool {
 fn parse_i64_range(ptr: u64, start: i64, end: i64) -> i64 {
     let mut i = start;
     let mut neg = false;
-    if i < end && buf_read_u8(ptr, i) == 45 {
-        neg = true;
-        i += 1;
-    }
-    let mut val: i64 = 0;
-    while i < end {
-        let b = buf_read_u8(ptr, i);
-        if b >= 48 && b <= 57 {
-            val = val * 10 + (b - 48);
+    // SAFETY: Caller passes `ptr` from a live mmap slice with `0 <= start <= end <= total_len`.
+    unsafe {
+        if i < end && buf_read_u8(ptr, i) == 45 {
+            neg = true;
+            i += 1;
         }
-        i += 1;
+        let mut val: i64 = 0;
+        while i < end {
+            let b = buf_read_u8(ptr, i);
+            if b >= 48 && b <= 57 {
+                val = val * 10 + (b - 48);
+            }
+            i += 1;
+        }
+        if neg {
+            return 0 - val;
+        }
+        return val;
     }
-    if neg {
-        return 0 - val;
-    }
-    return val;
 }
 
 fn main() -> i64 {
@@ -73,54 +76,57 @@ fn main() -> i64 {
     let ptr = slice_ptr(&data);
     let total_len = slice_len(&data);
     let mut pos: i64 = 0;
-    while pos < total_len {
-        let line_start = pos;
-        while pos < total_len && buf_read_u8(ptr, pos) != 10 {
-            pos += 1;
-        }
-        let line_end = pos;
-        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
-            pos += 1;
-        }
-        if line_start >= line_end {
-            continue;
-        }
-        if buf_read_u8(ptr, line_start) == 35 {
-            continue;
-        }
+    // SAFETY: `ptr` and `total_len` come from live `mmap_as_slice(&view)` and every read checks `pos < total_len` or `p < line_end <= total_len`.
+    unsafe {
+        while pos < total_len {
+            let line_start = pos;
+            while pos < total_len && buf_read_u8(ptr, pos) != 10 {
+                pos += 1;
+            }
+            let line_end = pos;
+            if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+                pos += 1;
+            }
+            if line_start >= line_end {
+                continue;
+            }
+            if buf_read_u8(ptr, line_start) == 35 {
+                continue;
+            }
 
-        // Parse: <node_id> <parent_id> <weight>
-        let mut p = line_start;
-        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
-        let n_start = p;
-        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
-        let n_end = p;
+            // Parse: <node_id> <parent_id> <weight>
+            let mut p = line_start;
+            while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
+            let n_start = p;
+            while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
+            let n_end = p;
 
-        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
-        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
+            while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
+            while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
 
-        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
-        let w_start = p;
-        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
-            p += 1;
-        }
-        let w_end = p;
+            while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
+            let w_start = p;
+            while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+                p += 1;
+            }
+            let w_end = p;
 
-        if n_end > n_start && w_end > w_start {
-            let node_id = parse_i64_range(ptr, n_start, n_end);
-            let w = parse_i64_range(ptr, w_start, w_end);
-            if node_id >= 0 && node_id < 4096 {
-                weight[node_id] = w;
+            if n_end > n_start && w_end > w_start {
+                let node_id = parse_i64_range(ptr, n_start, n_end);
+                let w = parse_i64_range(ptr, w_start, w_end);
+                if node_id >= 0 && node_id < 4096 {
+                    weight[node_id] = w;
+                }
             }
         }
     }

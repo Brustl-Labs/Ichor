@@ -37,9 +37,12 @@ fn ichor_std_fuzz_dispatch(data_ptr: u64, len: i64) -> i64 {
     let mut ops: i64 = 0;
     // Cap operations per fuzz input to keep per-input latency bounded and deterministic.
     while pos + 2 < len && ops < 256 {
-        let op = buf_read_u8(data_ptr, pos);
-        let a = buf_read_u8(data_ptr, pos + 1);
-        let b = buf_read_u8(data_ptr, pos + 2);
+        // SAFETY: `data_ptr` is non-null (checked above) and `pos + 2 < len` guarantees `pos` is in bounds.
+        let op = unsafe { buf_read_u8(data_ptr, pos) };
+        // SAFETY: `pos + 1 < len` and `data_ptr` is valid for `len` bytes.
+        let a = unsafe { buf_read_u8(data_ptr, pos + 1) };
+        // SAFETY: `pos + 2 < len` and `data_ptr` is valid for `len` bytes.
+        let b = unsafe { buf_read_u8(data_ptr, pos + 2) };
         pos += 3;
         ops += 1;
 
