@@ -183,6 +183,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0263", 263, "async_frame_size_non_async", "`async_frame_size` requires an `async fn` target", DiagnosticCategory::Type),
     err("E0264", 264, "fn_addr_async_fn", "Cannot take raw `fn_addr` of an `async fn` directly", DiagnosticCategory::Type),
     err("E0265", 265, "private_item_access", "Item is private and cannot be accessed outside its defining module", DiagnosticCategory::Resolution),
+    err("E0266", 266, "invalid_const_initializer", "Invalid or unsupported compile-time constant initializer", DiagnosticCategory::Type),
 
     // --- Ownership & Borrow Checking (E0301..E0313) ---
     err("E0301", 301, "use_after_move", "Use or borrow of a moved value", DiagnosticCategory::Ownership),

@@ -716,7 +716,13 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
             }
             Item::Static(st) => {
                 if let Some(info) = typed.statics.get(&st.name) {
-                    let (init_int, init_float, init_bool) = eval_static_init(&st.init);
+                    let val = info.init_value.unwrap_or_else(|| {
+                        panic!(
+                            "ICE: unevaluated initializer for `static {}` reached MIR lowering",
+                            st.name
+                        )
+                    });
+                    let (init_int, init_float, init_bool) = val.to_mir_fields();
                     statics.push(MirStatic {
                         name: st.name.clone(),
                         mutable: st.mutable,
@@ -729,7 +735,13 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
             }
             Item::Const(c) => {
                 if let Some(info) = typed.statics.get(&c.name) {
-                    let (init_int, init_float, init_bool) = eval_static_init(&c.init);
+                    let val = info.init_value.unwrap_or_else(|| {
+                        panic!(
+                            "ICE: unevaluated initializer for `const {}` reached MIR lowering",
+                            c.name
+                        )
+                    });
+                    let (init_int, init_float, init_bool) = val.to_mir_fields();
                     statics.push(MirStatic {
                         name: c.name.clone(),
                         mutable: false,
@@ -841,22 +853,6 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     };
     traps::lower_arithmetic_traps(&mut mir);
     mir
-}
-
-fn eval_static_init(expr: &Expr) -> (i64, f64, bool) {
-    match &expr.kind {
-        ExprKind::IntLit(v) => (*v, *v as f64, *v != 0),
-        ExprKind::FloatLit(v) => (*v as i64, *v, *v != 0.0),
-        ExprKind::BoolLit(b) => (if *b { 1 } else { 0 }, if *b { 1.0 } else { 0.0 }, *b),
-        ExprKind::Unary {
-            op: UnaryOp::Neg,
-            expr: inner,
-        } => {
-            let (i, f, b) = eval_static_init(inner);
-            (i.wrapping_neg(), -f, b)
-        }
-        _ => (0, 0.0, false),
-    }
 }
 
 pub use opt::MirOptConfig;
@@ -4313,5 +4309,94 @@ mod short_circuit_tests {
             "rhs box drop must be emitted on the rhs path (starting at bb{})",
             rhs_bb
         );
+    }
+
+    #[test]
+    fn mir_lowers_evaluated_const_and_static_initializers_including_char() {
+        let prog = Program {
+            items: vec![
+                Item::Const(ConstDef {
+                    visibility: Visibility::Private,
+                    name: "BASE".to_string(),
+                    ty: named_ty("i64"),
+                    init: make_expr(
+                        3,
+                        ExprKind::Binary {
+                            op: BinaryOp::Shl,
+                            lhs: Box::new(make_expr(1, ExprKind::IntLit(3))),
+                            rhs: Box::new(make_expr(2, ExprKind::IntLit(4))),
+                        },
+                    ),
+                    span: Default::default(),
+                }),
+                Item::Static(StaticDef {
+                    visibility: Visibility::Private,
+                    mutable: false,
+                    name: "DERIVED".to_string(),
+                    ty: named_ty("i64"),
+                    init: make_expr(
+                        6,
+                        ExprKind::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(make_expr(4, ExprKind::Ident("BASE".to_string()))),
+                            rhs: Box::new(make_expr(5, ExprKind::IntLit(2))),
+                        },
+                    ),
+                    span: Default::default(),
+                }),
+                Item::Const(ConstDef {
+                    visibility: Visibility::Private,
+                    name: "CH".to_string(),
+                    ty: named_ty("char"),
+                    init: make_expr(7, ExprKind::CharLit('A')),
+                    span: Default::default(),
+                }),
+                Item::Static(StaticDef {
+                    visibility: Visibility::Private,
+                    mutable: false,
+                    name: "NOT_FALSE".to_string(),
+                    ty: named_ty("bool"),
+                    init: make_expr(
+                        9,
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(make_expr(8, ExprKind::BoolLit(false))),
+                        },
+                    ),
+                    span: Default::default(),
+                }),
+            ],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mir = lower_program(&prog, &typed);
+
+        let base = mir.statics.iter().find(|s| s.name == "BASE").unwrap();
+        assert_eq!(base.init_int, 48);
+        let derived = mir.statics.iter().find(|s| s.name == "DERIVED").unwrap();
+        assert_eq!(derived.init_int, 50);
+        let ch = mir.statics.iter().find(|s| s.name == "CH").unwrap();
+        assert_eq!(ch.ty, Type::Char);
+        assert_eq!(ch.init_int, 'A' as i64);
+        let nf = mir.statics.iter().find(|s| s.name == "NOT_FALSE").unwrap();
+        assert!(nf.init_bool);
+    }
+
+    #[test]
+    #[should_panic(expected = "ICE: unevaluated initializer")]
+    fn mir_panics_on_unevaluated_static_initializer() {
+        let prog = Program {
+            items: vec![Item::Static(StaticDef {
+                visibility: Visibility::Private,
+                mutable: false,
+                name: "UNINIT".to_string(),
+                ty: named_ty("i64"),
+                init: make_expr(1, ExprKind::IntLit(1)),
+                span: Default::default(),
+            })],
+        };
+        let mut typed = check_program(&prog).expect("typeck should succeed");
+        typed.statics.get_mut("UNINIT").unwrap().init_value = None;
+        let _ = lower_program(&prog, &typed);
     }
 }

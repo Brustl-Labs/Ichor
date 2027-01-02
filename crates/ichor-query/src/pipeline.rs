@@ -34,6 +34,22 @@ use crate::fingerprint::{
 /// Canonical `.ichor` source file extension.
 pub const SOURCE_EXTENSION: &str = "ichor";
 
+fn collect_const_inits_from_items<'a>(items: &'a [Item], out: &mut HashMap<String, &'a Expr>) {
+    for item in items {
+        match item {
+            Item::Const(c) => {
+                out.insert(c.name.clone(), &c.init);
+            }
+            Item::Mod(m) => {
+                if let Some(sub) = &m.items {
+                    collect_const_inits_from_items(sub, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Callback used to resolve an `import a::b;` declaration from `current_file` to a `.ichor` path.
 pub type ImportResolver<'a> =
     dyn Fn(&Path, &[String], Span) -> Result<PathBuf, Diagnostic> + Send + Sync + 'a;
@@ -2249,7 +2265,9 @@ fn resolve_symbols_from_signatures(
                 StaticInfo {
                     name: st.name.clone(),
                     mutable: st.mutable,
+                    is_const: false,
                     ty,
+                    init_value: None,
                     span: st.span,
                 },
             );
@@ -2270,7 +2288,9 @@ fn resolve_symbols_from_signatures(
                 StaticInfo {
                     name: c.name.clone(),
                     mutable: false,
+                    is_const: true,
                     ty,
+                    init_value: None,
                     span: c.span,
                 },
             );
@@ -4275,6 +4295,17 @@ impl IncrementalFrontend {
         }
 
         // Pass 4: typecheck + borrowcheck module-owned items
+        let parsed_modules: Vec<Arc<Program>> = topo_order
+            .iter()
+            .filter_map(|&mid| self.ensure_parsed_ast(mid, lex_us, parse_us))
+            .collect();
+        let mut const_inits: HashMap<String, &Expr> = HashMap::new();
+        for mp in &parsed_modules {
+            collect_const_inits_from_items(&mp.items, &mut const_inits);
+        }
+        collect_const_inits_from_items(&lowered.module_program.items, &mut const_inits);
+        let mut evaluated_statics: Vec<(String, ichor_typeck::ConstValue)> = Vec::new();
+
         for item in &lowered.module_program.items {
             match item {
                 Item::Function(f) if f.generics.is_empty() => {
@@ -4307,34 +4338,47 @@ impl IncrementalFrontend {
                     }
                 }
                 Item::Static(st) => {
-                    let (et, errs) = ichor_typeck::check_single_static_with_env(
+                    let (et, val, errs) = ichor_typeck::check_single_static_with_env_and_consts(
                         st,
                         &typed.structs,
                         &typed.functions,
                         &typed.statics,
                         &typed.trait_impls,
                         &env,
+                        &const_inits,
                     );
                     typed.expr_types.extend(et);
+                    if let Some(v) = val {
+                        evaluated_statics.push((st.name.clone(), v));
+                    }
                     for d in errs {
                         diags.push(d.with_file(file_str.to_string()));
                     }
                 }
                 Item::Const(c) => {
-                    let (et, errs) = ichor_typeck::check_single_const_with_env(
+                    let (et, val, errs) = ichor_typeck::check_single_const_with_env_and_consts(
                         c,
                         &typed.structs,
                         &typed.functions,
                         &typed.statics,
                         &typed.trait_impls,
                         &env,
+                        &const_inits,
                     );
                     typed.expr_types.extend(et);
+                    if let Some(v) = val {
+                        evaluated_statics.push((c.name.clone(), v));
+                    }
                     for d in errs {
                         diags.push(d.with_file(file_str.to_string()));
                     }
                 }
                 _ => {}
+            }
+        }
+        for (name, val) in evaluated_statics {
+            if let Some(info) = typed.statics.get_mut(&name) {
+                info.init_value = Some(val);
             }
         }
 
@@ -4494,6 +4538,73 @@ impl IncrementalFrontend {
     /// Collects the per-expression type map for all functions in `mod_id`, reusing any
     /// `expr_types` already computed during `check_project` and lazily typechecking green
     /// functions only if their `.o` needs to be regenerated.
+    pub fn populate_module_static_inits(
+        &self,
+        mod_id: ModuleId,
+        topo_order: &[ModuleId],
+        statics: &mut HashMap<String, StaticInfo>,
+    ) {
+        let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) else {
+            return;
+        };
+        let has_statics_or_consts = prog
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Static(_) | Item::Const(_)));
+        if !has_statics_or_consts {
+            return;
+        }
+        let parsed_modules: Vec<Arc<Program>> = topo_order
+            .iter()
+            .filter_map(|&mid| self.ensure_parsed_ast(mid, None, None))
+            .collect();
+        let mut const_inits: HashMap<String, &Expr> = HashMap::new();
+        for mp in &parsed_modules {
+            collect_const_inits_from_items(&mp.items, &mut const_inits);
+        }
+        collect_const_inits_from_items(&prog.items, &mut const_inits);
+        let mut evaluated: Vec<(String, ichor_typeck::ConstValue)> = Vec::new();
+        for item in &prog.items {
+            match item {
+                Item::Static(st) => {
+                    if let Some(info) = statics.get(&st.name) {
+                        let mut visiting = HashSet::new();
+                        if let Ok(val) = ichor_typeck::eval_const_expr(
+                            &st.init,
+                            &info.ty,
+                            statics,
+                            &const_inits,
+                            &mut visiting,
+                        ) {
+                            evaluated.push((st.name.clone(), val));
+                        }
+                    }
+                }
+                Item::Const(c) => {
+                    if let Some(info) = statics.get(&c.name) {
+                        let mut visiting = HashSet::new();
+                        visiting.insert(c.name.clone());
+                        if let Ok(val) = ichor_typeck::eval_const_expr(
+                            &c.init,
+                            &info.ty,
+                            statics,
+                            &const_inits,
+                            &mut visiting,
+                        ) {
+                            evaluated.push((c.name.clone(), val));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, val) in evaluated {
+            if let Some(info) = statics.get_mut(&name) {
+                info.init_value = Some(val);
+            }
+        }
+    }
+
     pub fn collect_module_expr_types(
         &self,
         mod_id: ModuleId,
@@ -5438,6 +5549,16 @@ impl IncrementalFrontend {
             let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
                 return Ok((Fingerprint::ZERO, Vec::new()));
             };
+            let parsed_modules: Vec<Arc<Program>> = topo_order
+                .iter()
+                .filter_map(|&mid| self.ensure_parsed_ast(mid, Some(lex_us), Some(parse_us)))
+                .collect();
+            let mut const_inits: HashMap<String, &Expr> = HashMap::new();
+            for mp in &parsed_modules {
+                collect_const_inits_from_items(&mp.items, &mut const_inits);
+            }
+            collect_const_inits_from_items(&prog.items, &mut const_inits);
+
             let mut h = Hasher128::new();
             let mut diags = Vec::new();
             let t_tc = Instant::now();
@@ -5445,13 +5566,14 @@ impl IncrementalFrontend {
                 match item {
                     Item::Static(st) => {
                         h.write_fingerprint(fingerprint_static_init(st));
-                        let (_et, errs) = ichor_typeck::check_single_static_with_env(
+                        let (_et, _val, errs) = ichor_typeck::check_single_static_with_env_and_consts(
                             st,
                             &symbols_arc.typed.structs,
                             &symbols_arc.typed.functions,
                             &symbols_arc.typed.statics,
                             &symbols_arc.typed.trait_impls,
                             &symbols_arc.env,
+                            &const_inits,
                         );
                         for d in errs {
                             diags.push(d.with_file(file_str.clone()));
@@ -5459,13 +5581,14 @@ impl IncrementalFrontend {
                     }
                     Item::Const(c) => {
                         h.write_fingerprint(fingerprint_const_init(c));
-                        let (_et, errs) = ichor_typeck::check_single_const_with_env(
+                        let (_et, _val, errs) = ichor_typeck::check_single_const_with_env_and_consts(
                             c,
                             &symbols_arc.typed.structs,
                             &symbols_arc.typed.functions,
                             &symbols_arc.typed.statics,
                             &symbols_arc.typed.trait_impls,
                             &symbols_arc.env,
+                            &const_inits,
                         );
                         for d in errs {
                             diags.push(d.with_file(file_str.clone()));

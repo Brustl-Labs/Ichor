@@ -3810,11 +3810,13 @@ fn compile_single_module_object(
         (mir, Some(lowered), Some(ext))
     } else {
         let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+        let mut mod_statics = typed_skeleton.statics.clone();
+        frontend.populate_module_static_inits(mid, topo_order, &mut mod_statics);
         let mod_typed = ichor_typeck::TypedProgram {
             structs: typed_skeleton.structs.clone(),
             enums: typed_skeleton.enums.clone(),
             functions: typed_skeleton.functions.clone(),
-            statics: typed_skeleton.statics.clone(),
+            statics: mod_statics,
             trait_impls: typed_skeleton.trait_impls.clone(),
             expr_types,
             pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
@@ -4054,11 +4056,13 @@ fn compile_single_module_native(
         (mir, Some(lowered))
     } else {
         let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+        let mut mod_statics = typed_skeleton.statics.clone();
+        frontend.populate_module_static_inits(mid, topo_order, &mut mod_statics);
         let mod_typed = ichor_typeck::TypedProgram {
             structs: typed_skeleton.structs.clone(),
             enums: typed_skeleton.enums.clone(),
             functions: typed_skeleton.functions.clone(),
-            statics: typed_skeleton.statics.clone(),
+            statics: mod_statics,
             trait_impls: typed_skeleton.trait_impls.clone(),
             expr_types,
             pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),

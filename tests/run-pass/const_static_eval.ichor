@@ -1,0 +1,28 @@
+// End-to-end verification of compile-time constant evaluation for const and static initializers.
+const BASE: i64 = (10 + 5) * 2 - 4 / 2;
+const SHIFTED: i64 = (1 << 5) >> 1;
+const MASKED: i64 = (0xFF & 0x0F) | 0x30;
+const CHAINED: i64 = BASE + SHIFTED;
+const NOT_FALSE: bool = !false;
+const LETTER: char = 'Z';
+const CAST_I64: i64 = (255 as u8) as i64;
+const CAST_F64: f64 = (CHAINED as f64) + 0.5;
+
+static DERIVED_STATIC: i64 = CHAINED + MASKED;
+static STATIC_FLAG: bool = NOT_FALSE && (BASE == 28);
+static STATIC_CHAR: char = LETTER;
+
+fn main() {
+    assert_eq(BASE, 28);
+    assert_eq(SHIFTED, 16);
+    assert_eq(MASKED, 63);
+    assert_eq(CHAINED, 44);
+    assert(NOT_FALSE);
+    assert(LETTER == 'Z');
+    assert_eq(CAST_I64, 255);
+    assert(CAST_F64 == 44.5);
+    assert_eq(DERIVED_STATIC, 107);
+    assert(STATIC_FLAG);
+    assert(STATIC_CHAR == 'Z');
+    println_i64(DERIVED_STATIC);
+}

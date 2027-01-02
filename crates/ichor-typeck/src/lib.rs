@@ -7,6 +7,7 @@ use ichor_span::{
 };
 
 pub mod concurrency;
+pub mod const_eval;
 mod exhaustiveness;
 pub mod lower;
 mod eco_builtins;
@@ -14,6 +15,7 @@ pub use concurrency::{
     build_trait_violation_diagnostic, check_type_send, check_type_sync, ConcurrencyCtx,
     TraitImplInfo, TraitViolation,
 };
+pub use const_eval::{eval_const_expr, ConstEvalError, ConstValue};
 pub use lower::{
     lower_high_level_program, lower_module_with_env, mangle_type_expr, program_needs_lowering,
     ExternalLoweringEnv, ModuleLoweringOutput,
@@ -329,7 +331,9 @@ pub struct StructInfo {
 pub struct StaticInfo {
     pub name: String,
     pub mutable: bool,
+    pub is_const: bool,
     pub ty: Type,
+    pub init_value: Option<ConstValue>,
     pub span: Span,
 }
 
@@ -730,7 +734,17 @@ pub fn check_single_static(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
 ) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
-    check_single_static_inner(st, structs, functions, statics, trait_impls, None)
+    let empty_consts = HashMap::new();
+    let (et, _val, errs) = check_single_static_inner(
+        st,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        None,
+        &empty_consts,
+    );
+    (et, errs)
 }
 
 /// Checks a single `static` initializer expression against a pre-resolved symbol table and `TypeEnv`.
@@ -742,7 +756,46 @@ pub fn check_single_static_with_env(
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
 ) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
-    check_single_static_inner(st, structs, functions, statics, trait_impls, Some(env))
+    let empty_consts = HashMap::new();
+    let (et, _val, errs) = check_single_static_inner(
+        st,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        Some(env),
+        &empty_consts,
+    );
+    (et, errs)
+}
+
+/// Return value of single-item `static`/`const` checking with constant evaluation.
+pub type SingleStaticCheckResult = (
+    HashMap<(ModuleId, LocalExprId), Type>,
+    Option<ConstValue>,
+    Vec<Diagnostic>,
+);
+
+/// Checks a single `static` initializer expression against a pre-resolved symbol table, `TypeEnv`,
+/// and `const` initializer map, returning the evaluated constant value on success.
+pub fn check_single_static_with_env_and_consts(
+    st: &StaticDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+    const_inits: &HashMap<String, &Expr>,
+) -> SingleStaticCheckResult {
+    check_single_static_inner(
+        st,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        Some(env),
+        const_inits,
+    )
 }
 
 fn check_single_static_inner(
@@ -752,9 +805,10 @@ fn check_single_static_inner(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: Option<&TypeEnv>,
-) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
+    const_inits: &HashMap<String, &Expr>,
+) -> SingleStaticCheckResult {
     let Some(info) = statics.get(&st.name) else {
-        return (HashMap::new(), Vec::new());
+        return (HashMap::new(), None, Vec::new());
     };
     let mut checker =
         FnChecker::new_with_env(structs, functions, statics, trait_impls, env, "", false);
@@ -779,6 +833,7 @@ fn check_single_static_inner(
         }
     }
     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
+    let mut init_val = None;
     if !types_compatible(&init_ty, &info.ty) {
         checker.errors.push(Diagnostic::error(
             "E0205",
@@ -788,8 +843,20 @@ fn check_single_static_inner(
             ),
             st.init.span,
         ));
+    } else if !info.ty.is_error() && !init_ty.is_error() {
+        let mut visiting = HashSet::new();
+        match eval_const_expr(&st.init, &info.ty, statics, const_inits, &mut visiting) {
+            Ok(v) => init_val = Some(v),
+            Err(e) => {
+                checker.errors.push(Diagnostic::error(
+                    "E0266",
+                    format!("invalid initializer for `static {}`: {}", st.name, e),
+                    st.init.span,
+                ));
+            }
+        }
     }
-    (checker.expr_types, checker.errors)
+    (checker.expr_types, init_val, checker.errors)
 }
 
 /// Checks a single `const` initializer expression against a pre-resolved symbol table and `TypeEnv`.
@@ -801,12 +868,37 @@ pub fn check_single_const_with_env(
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
 ) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
+    let empty_consts = HashMap::new();
+    let (et, _val, errs) = check_single_const_with_env_and_consts(
+        c,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        env,
+        &empty_consts,
+    );
+    (et, errs)
+}
+
+/// Checks a single `const` initializer expression against a pre-resolved symbol table, `TypeEnv`,
+/// and `const` initializer map, returning the evaluated constant value on success.
+pub fn check_single_const_with_env_and_consts(
+    c: &ConstDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+    const_inits: &HashMap<String, &Expr>,
+) -> SingleStaticCheckResult {
     let Some(info) = statics.get(&c.name) else {
-        return (HashMap::new(), Vec::new());
+        return (HashMap::new(), None, Vec::new());
     };
     let mut checker =
         FnChecker::new_with_env(structs, functions, statics, trait_impls, Some(env), "", false);
     let init_ty = checker.check_expr(&c.init, Some(&info.ty));
+    let mut init_val = None;
     if !types_compatible(&init_ty, &info.ty) {
         checker.errors.push(Diagnostic::error(
             "E0205",
@@ -816,8 +908,21 @@ pub fn check_single_const_with_env(
             ),
             c.init.span,
         ));
+    } else if !info.ty.is_error() && !init_ty.is_error() {
+        let mut visiting = HashSet::new();
+        visiting.insert(c.name.clone());
+        match eval_const_expr(&c.init, &info.ty, statics, const_inits, &mut visiting) {
+            Ok(v) => init_val = Some(v),
+            Err(e) => {
+                checker.errors.push(Diagnostic::error(
+                    "E0266",
+                    format!("invalid initializer for `const {}`: {}", c.name, e),
+                    c.init.span,
+                ));
+            }
+        }
     }
-    (checker.expr_types, checker.errors)
+    (checker.expr_types, init_val, checker.errors)
 }
 
 /// Deterministically detects direct or mutual by-value struct type cycles (infinite-size types).
@@ -2358,7 +2463,9 @@ fn check_program_impl(
                 StaticInfo {
                     name: st.name.clone(),
                     mutable: st.mutable,
+                    is_const: false,
                     ty,
+                    init_value: None,
                     span: st.span,
                 },
             );
@@ -2377,7 +2484,9 @@ fn check_program_impl(
                 StaticInfo {
                     name: c.name.clone(),
                     mutable: false,
+                    is_const: true,
                     ty,
+                    init_value: None,
                     span: c.span,
                 },
             );
@@ -2802,10 +2911,18 @@ fn check_program_impl(
     let mut try_catch_err_types: HashMap<(ModuleId, LocalExprId), Type> = HashMap::new();
     let mut extra_synthesized_enums: HashMap<String, EnumInfo> = HashMap::new();
 
+    let mut const_inits: HashMap<String, &Expr> = HashMap::new();
+    for &(_, item) in &flat_items {
+        if let Item::Const(c) = item {
+            const_inits.insert(c.name.clone(), &c.init);
+        }
+    }
+    let mut evaluated_statics: Vec<(String, ConstValue)> = Vec::new();
+
     for &(idx, item) in &flat_items {
         if let Item::Static(st) = item {
-            if should_report(idx) {
-                if let Some(info) = statics.get(&st.name) {
+            if let Some(info) = statics.get(&st.name) {
+                if should_report(idx) {
                     let mut checker = FnChecker::new_with_env(
                         &structs,
                         &functions,
@@ -2843,6 +2960,24 @@ fn check_program_impl(
                             ),
                             st.init.span,
                         ));
+                    } else if !info.ty.is_error() && !init_ty.is_error() {
+                        let mut visiting = HashSet::new();
+                        match eval_const_expr(
+                            &st.init,
+                            &info.ty,
+                            &statics,
+                            &const_inits,
+                            &mut visiting,
+                        ) {
+                            Ok(val) => evaluated_statics.push((st.name.clone(), val)),
+                            Err(e) => {
+                                checker.errors.push(Diagnostic::error(
+                                    "E0266",
+                                    format!("invalid initializer for `static {}`: {}", st.name, e),
+                                    st.init.span,
+                                ));
+                            }
+                        }
                     }
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
@@ -2850,11 +2985,22 @@ fn check_program_impl(
                     method_receiver_modes.extend(checker.method_receiver_modes);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
+                } else if !info.ty.is_error() {
+                    let mut visiting = HashSet::new();
+                    if let Ok(val) = eval_const_expr(
+                        &st.init,
+                        &info.ty,
+                        &statics,
+                        &const_inits,
+                        &mut visiting,
+                    ) {
+                        evaluated_statics.push((st.name.clone(), val));
+                    }
                 }
             }
         } else if let Item::Const(c) = item {
-            if should_report(idx) {
-                if let Some(info) = statics.get(&c.name) {
+            if let Some(info) = statics.get(&c.name) {
+                if should_report(idx) {
                     let mut checker = FnChecker::new_with_env(
                         &structs,
                         &functions,
@@ -2874,6 +3020,25 @@ fn check_program_impl(
                             ),
                             c.init.span,
                         ));
+                    } else if !info.ty.is_error() && !init_ty.is_error() {
+                        let mut visiting = HashSet::new();
+                        visiting.insert(c.name.clone());
+                        match eval_const_expr(
+                            &c.init,
+                            &info.ty,
+                            &statics,
+                            &const_inits,
+                            &mut visiting,
+                        ) {
+                            Ok(val) => evaluated_statics.push((c.name.clone(), val)),
+                            Err(e) => {
+                                checker.errors.push(Diagnostic::error(
+                                    "E0266",
+                                    format!("invalid initializer for `const {}`: {}", c.name, e),
+                                    c.init.span,
+                                ));
+                            }
+                        }
                     }
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
@@ -2881,6 +3046,18 @@ fn check_program_impl(
                     method_receiver_modes.extend(checker.method_receiver_modes);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
+                } else if !info.ty.is_error() {
+                    let mut visiting = HashSet::new();
+                    visiting.insert(c.name.clone());
+                    if let Ok(val) = eval_const_expr(
+                        &c.init,
+                        &info.ty,
+                        &statics,
+                        &const_inits,
+                        &mut visiting,
+                    ) {
+                        evaluated_statics.push((c.name.clone(), val));
+                    }
                 }
             }
         } else if let Item::Impl(imp) = item {
@@ -2912,6 +3089,12 @@ fn check_program_impl(
             if should_report(idx) {
                 work_items.push(BodyWorkItem::Function(f));
             }
+        }
+    }
+
+    for (name, val) in evaluated_statics {
+        if let Some(info) = statics.get_mut(&name) {
+            info.init_value = Some(val);
         }
     }
 

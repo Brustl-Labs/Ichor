@@ -1,0 +1,6 @@
+// Compile-fail fixture verifying division by zero in const initializers is rejected.
+const BAD_DIV: i64 = 10 / 0; //~ ERROR: division or remainder by zero
+
+fn main() -> i64 {
+    return BAD_DIV;
+}
