@@ -822,11 +822,13 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     // Static monomorphization worklist for `needs` functions specialized per concrete handler tuple
     let mut worklist: std::collections::VecDeque<EffectSpecRequest> = pending_all.into_iter().collect();
     let mut specialized: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut specialized_origins: HashMap<String, String> = HashMap::new();
     while let Some(req) = worklist.pop_front() {
         if req.depth > 32 || !specialized.insert(req.spec_name.clone()) {
             continue;
         }
         if let Some(fdef) = fn_def_map.get(req.fn_name.as_str()) {
+            specialized_origins.insert(req.spec_name.clone(), req.fn_name.clone());
             let (mf, more_reqs) = lower_fn_specialized(
                 fdef,
                 &req.spec_name,
@@ -842,7 +844,13 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
         }
     }
 
-    async_lower::lower_async_functions(&mut structs, &mut layouts, &mut functions, typed);
+    async_lower::lower_async_functions(
+        &mut structs,
+        &mut layouts,
+        &mut functions,
+        typed,
+        &specialized_origins,
+    );
 
     let mut mir = MirProgram {
         structs,
@@ -1196,6 +1204,30 @@ impl<'a> MirBuilder<'a> {
         });
         hidden_args.extend(args);
         (spec_name, hidden_args)
+    }
+
+    fn rewrite_specialized_async_frame_type(
+        ty: Type,
+        callee: &str,
+        resolved_callee: &str,
+    ) -> Type {
+        if resolved_callee != callee {
+            if let Type::Struct(ref s) = ty {
+                if s.strip_prefix("__AsyncFrame_") == Some(callee) {
+                    return Type::Struct(format!("__AsyncFrame_{}", resolved_callee));
+                }
+            }
+        }
+        ty
+    }
+
+    fn operand_local_type(&self, op: &Operand) -> Option<Type> {
+        match op {
+            Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
+                self.locals.get(*lid).map(|l| l.ty.clone())
+            }
+            _ => None,
+        }
     }
 
     fn alloc_local(&mut self, name: String, ty: Type) -> LocalId {
@@ -1574,13 +1606,14 @@ impl<'a> MirBuilder<'a> {
         match &stmt.kind {
             StmtKind::Error => {}
             StmtKind::Let { name, init, .. } => {
-                let ty = self
-                    .typed
-                    .expr_types
-                    .get(&init.key())
-                    .cloned()
-                    .unwrap_or(Type::Unit);
                 let val = self.lower_expr(init);
+                let ty = self.operand_local_type(&val).unwrap_or_else(|| {
+                    self.typed
+                        .expr_types
+                        .get(&init.key())
+                        .cloned()
+                        .unwrap_or(Type::Unit)
+                });
                 let lid = self.alloc_local(name.clone(), ty.clone());
                 self.push_stmt(MirStmt::Assign(Place::Local(lid), Rvalue::Use(val)));
                 if let Some(scope) = self.scopes.last_mut() {
@@ -2249,13 +2282,14 @@ impl<'a> MirBuilder<'a> {
                     return Operand::Copy(Place::Local(tmp));
                 }
                 if callee == "block_on" {
-                    let fut_ty = self
-                        .typed
-                        .expr_types
-                        .get(&args[0].key())
-                        .cloned()
-                        .unwrap_or(Type::Unit);
                     let fut_op = self.lower_expr(&args[0]);
+                    let fut_ty = self.operand_local_type(&fut_op).unwrap_or_else(|| {
+                        self.typed
+                            .expr_types
+                            .get(&args[0].key())
+                            .cloned()
+                            .unwrap_or(Type::Unit)
+                    });
                     if let Type::Struct(frame_name) = &fut_ty {
                         let poll_target = if let Some(sub_fn) = frame_name.strip_prefix("__AsyncFrame_") {
                             Some(sub_fn.to_string())
@@ -2336,17 +2370,22 @@ impl<'a> MirBuilder<'a> {
                                 if is_async_worker {
                                     let (resolved_callee, resolved_args) =
                                         self.resolve_effectful_call(worker_name, vec![arg_op]);
-                                    let frame_ty =
-                                        Type::Struct(format!("__AsyncFrame_{}", worker_name));
+                                    let frame_ty = Type::Struct(format!(
+                                        "__AsyncFrame_{}",
+                                        resolved_callee
+                                    ));
                                     let frame_tmp = self.alloc_temp(frame_ty);
                                     self.push_stmt(MirStmt::Call {
                                         dest: Some(frame_tmp),
-                                        callee: resolved_callee,
+                                        callee: resolved_callee.clone(),
                                         args: resolved_args,
                                     });
                                     self.push_stmt(MirStmt::Call {
                                         dest: None,
-                                        callee: format!("sync_scope_spawn_async::{}", worker_name),
+                                        callee: format!(
+                                            "sync_scope_spawn_async::{}",
+                                            resolved_callee
+                                        ),
                                         args: vec![
                                             Operand::Copy(Place::Local(scope_local)),
                                             Operand::Move(frame_tmp),
@@ -2617,7 +2656,9 @@ impl<'a> MirBuilder<'a> {
                 }
                 let (resolved_callee, resolved_args) =
                     self.resolve_effectful_call(callee, lowered_args);
-                if ty == Type::Unit {
+                let call_ty =
+                    Self::rewrite_specialized_async_frame_type(ty, callee, &resolved_callee);
+                if call_ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
                         dest: None,
                         callee: resolved_callee,
@@ -2625,8 +2666,8 @@ impl<'a> MirBuilder<'a> {
                     });
                     Operand::Unit
                 } else {
-                    let is_copy = ty.is_copy();
-                    let tmp = self.alloc_temp(ty);
+                    let is_copy = call_ty.is_copy();
+                    let tmp = self.alloc_temp(call_ty);
                     self.push_stmt(MirStmt::Call {
                         dest: Some(tmp),
                         callee: resolved_callee,
@@ -2869,7 +2910,9 @@ impl<'a> MirBuilder<'a> {
                 }
                 let (resolved_callee, resolved_args) =
                     self.resolve_effectful_call(&callee, lowered_args);
-                if ty == Type::Unit {
+                let call_ty =
+                    Self::rewrite_specialized_async_frame_type(ty, &callee, &resolved_callee);
+                if call_ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
                         dest: None,
                         callee: resolved_callee,
@@ -2877,8 +2920,8 @@ impl<'a> MirBuilder<'a> {
                     });
                     Operand::Unit
                 } else {
-                    let is_copy = ty.is_copy();
-                    let tmp = self.alloc_temp(ty);
+                    let is_copy = call_ty.is_copy();
+                    let tmp = self.alloc_temp(call_ty);
                     self.push_stmt(MirStmt::Call {
                         dest: Some(tmp),
                         callee: resolved_callee,
@@ -2959,13 +3002,14 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ExprKind::Await(inner) => {
-                let fut_ty = self
-                    .typed
-                    .expr_types
-                    .get(&inner.key())
-                    .cloned()
-                    .unwrap_or(Type::Unit);
                 let fut_op = self.lower_expr(inner);
+                let fut_ty = self.operand_local_type(&fut_op).unwrap_or_else(|| {
+                    self.typed
+                        .expr_types
+                        .get(&inner.key())
+                        .cloned()
+                        .unwrap_or(Type::Unit)
+                });
                 match &fut_ty {
                     Type::Struct(s) if s == "__YieldNow" => {
                         self.push_stmt(MirStmt::Call {
@@ -3141,7 +3185,12 @@ impl<'a> MirBuilder<'a> {
                                 call_args.extend(lowered);
                                 let (resolved_callee, resolved_args) =
                                     self.resolve_effectful_call(&method_info.mangled_name, call_args);
-                                if ty == Type::Unit {
+                                let call_ty = Self::rewrite_specialized_async_frame_type(
+                                    ty,
+                                    &method_info.mangled_name,
+                                    &resolved_callee,
+                                );
+                                if call_ty == Type::Unit {
                                     self.push_stmt(MirStmt::Call {
                                         dest: None,
                                         callee: resolved_callee,
@@ -3149,8 +3198,8 @@ impl<'a> MirBuilder<'a> {
                                     });
                                     return Operand::Unit;
                                 } else {
-                                    let is_copy = ty.is_copy();
-                                    let tmp = self.alloc_temp(ty);
+                                    let is_copy = call_ty.is_copy();
+                                    let tmp = self.alloc_temp(call_ty);
                                     self.push_stmt(MirStmt::Call {
                                         dest: Some(tmp),
                                         callee: resolved_callee,
@@ -4522,6 +4571,458 @@ mod short_circuit_tests {
         assert!(
             folded,
             "expected constant integer `!4294967296` to fold to -4294967297 in MIR opt"
+        );
+    }
+
+    #[test]
+    fn mir_lowers_effect_specialized_async_functions_frames_awaits_and_spawn_scoped() {
+        use ichor_typeck::check_program;
+
+        let next_id = std::cell::Cell::new(1u32);
+        let expr = |kind: ExprKind| -> Expr {
+            let id = next_id.get();
+            next_id.set(id + 1);
+            Expr {
+                module_id: ModuleId(0),
+                id: LocalExprId(id),
+                kind,
+                span: Default::default(),
+            }
+        };
+        let named_ty = |name: &str| TypeExpr {
+            kind: TypeExprKind::Named(name.to_string()),
+            span: Default::default(),
+        };
+        let empty_struct = |name: &str| {
+            Item::Struct(StructDef {
+                visibility: Visibility::Private,
+                name: name.to_string(),
+                generics: vec![],
+                attrs: StructAttrs::default(),
+                kind: StructKind::Named,
+                fields: vec![],
+                span: Default::default(),
+            })
+        };
+
+        // effect Offset { fn delta() -> i64 }
+        let eff_item = Item::Effect(EffectDef {
+            visibility: Visibility::Private,
+            name: "Offset".to_string(),
+            generics: vec![],
+            operations: vec![FnSigDef {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_unsafe: false,
+                is_async: false,
+                is_const: false,
+                name: "delta".to_string(),
+                generics: vec![],
+                params: vec![],
+                return_type: Some(named_ty("i64")),
+                fails: vec![],
+                needs: vec![],
+                where_bounds: vec![],
+                span: Default::default(),
+            }],
+            span: Default::default(),
+        });
+
+        let make_impl = |handler: &str, val: i64| {
+            Item::Impl(ImplDef {
+                is_unsafe: false,
+                generics: vec![],
+                trait_ref: Some(named_ty("Offset")),
+                target_type: named_ty(handler),
+                assoc_types: vec![],
+                consts: vec![],
+                methods: vec![FnDef {
+                    attrs: vec![],
+                    visibility: Visibility::Private,
+                    is_unsafe: false,
+                    is_async: false,
+                    is_const: false,
+                    name: "delta".to_string(),
+                    generics: vec![],
+                    params: vec![],
+                    return_type: Some(named_ty("i64")),
+                    fails: vec![],
+                    needs: vec![],
+                    where_bounds: vec![],
+                    body: Block {
+                        stmts: vec![],
+                        tail_expr: Some(Box::new(expr(ExprKind::IntLit(val)))),
+                        span: Default::default(),
+                    },
+                    span: Default::default(),
+                }],
+                span: Default::default(),
+            })
+        };
+
+        // async fn leaf(x: i64) -> i64 needs Offset { x + Offset::delta() }
+        let leaf_fn = Item::Function(FnDef {
+            attrs: vec![],
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: true,
+            is_const: false,
+            name: "leaf".to_string(),
+            generics: vec![],
+            params: vec![Param {
+                name: "x".to_string(),
+                mutable: false,
+                mode: ParamMode::Borrow,
+                ty: named_ty("i64"),
+                span: Default::default(),
+            }],
+            return_type: Some(named_ty("i64")),
+            fails: vec![],
+            needs: vec![vec!["Offset".to_string()]],
+            where_bounds: vec![],
+            body: Block {
+                stmts: vec![],
+                tail_expr: Some(Box::new(expr(ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(expr(ExprKind::Ident("x".to_string()))),
+                    rhs: Box::new(expr(ExprKind::PathCall {
+                        path: vec!["Offset".to_string(), "delta".to_string()],
+                        type_args: vec![],
+                        args: vec![],
+                    })),
+                }))),
+                span: Default::default(),
+            },
+            span: Default::default(),
+        });
+
+        // async fn outer(x: i64) -> i64 needs Offset { let f = leaf(x); await f }
+        let outer_fn = Item::Function(FnDef {
+            attrs: vec![],
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: true,
+            is_const: false,
+            name: "outer".to_string(),
+            generics: vec![],
+            params: vec![Param {
+                name: "x".to_string(),
+                mutable: false,
+                mode: ParamMode::Borrow,
+                ty: named_ty("i64"),
+                span: Default::default(),
+            }],
+            return_type: Some(named_ty("i64")),
+            fails: vec![],
+            needs: vec![vec!["Offset".to_string()]],
+            where_bounds: vec![],
+            body: Block {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Let {
+                        name: "f".to_string(),
+                        mutable: false,
+                        ty: None,
+                        init: expr(ExprKind::Call {
+                            callee: "leaf".to_string(),
+                            type_args: vec![],
+                            args: vec![expr(ExprKind::Ident("x".to_string()))],
+                        }),
+                    },
+                    span: Default::default(),
+                }],
+                tail_expr: Some(Box::new(expr(ExprKind::Await(Box::new(expr(
+                    ExprKind::Ident("f".to_string()),
+                )))))),
+                span: Default::default(),
+            },
+            span: Default::default(),
+        });
+
+        // async fn worker(x: i64) needs Offset { let _ = Offset::delta(); }
+        let worker_fn = Item::Function(FnDef {
+            attrs: vec![],
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: true,
+            is_const: false,
+            name: "worker".to_string(),
+            generics: vec![],
+            params: vec![Param {
+                name: "x".to_string(),
+                mutable: false,
+                mode: ParamMode::Borrow,
+                ty: named_ty("i64"),
+                span: Default::default(),
+            }],
+            return_type: None,
+            fails: vec![],
+            needs: vec![vec!["Offset".to_string()]],
+            where_bounds: vec![],
+            body: Block {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Expr(expr(ExprKind::PathCall {
+                        path: vec!["Offset".to_string(), "delta".to_string()],
+                        type_args: vec![],
+                        args: vec![],
+                    })),
+                    span: Default::default(),
+                }],
+                tail_expr: None,
+                span: Default::default(),
+            },
+            span: Default::default(),
+        });
+
+        // fn main() -> i64 {
+        //   let a = provide Offset = PlusTen {} { let f = outer(1); block_on(f) };
+        //   let b = provide Offset = PlusTwenty {} {
+        //     scope { spawn_scoped(worker, 2); }
+        //     block_on(outer(3))
+        //   };
+        //   a + b
+        // }
+        let provide_a = expr(ExprKind::Provide {
+            bindings: vec![(
+                vec!["Offset".to_string()],
+                expr(ExprKind::StructLit {
+                    name: "PlusTen".to_string(),
+                    type_args: vec![],
+                    fields: vec![],
+                }),
+            )],
+            body: Block {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Let {
+                        name: "f".to_string(),
+                        mutable: false,
+                        ty: None,
+                        init: expr(ExprKind::Call {
+                            callee: "outer".to_string(),
+                            type_args: vec![],
+                            args: vec![expr(ExprKind::IntLit(1))],
+                        }),
+                    },
+                    span: Default::default(),
+                }],
+                tail_expr: Some(Box::new(expr(ExprKind::Call {
+                    callee: "block_on".to_string(),
+                    type_args: vec![],
+                    args: vec![expr(ExprKind::Ident("f".to_string()))],
+                }))),
+                span: Default::default(),
+            },
+        });
+
+        let provide_b = expr(ExprKind::Provide {
+            bindings: vec![(
+                vec!["Offset".to_string()],
+                expr(ExprKind::StructLit {
+                    name: "PlusTwenty".to_string(),
+                    type_args: vec![],
+                    fields: vec![],
+                }),
+            )],
+            body: Block {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Scope {
+                        body: Block {
+                            stmts: vec![Stmt {
+                                kind: StmtKind::Expr(expr(ExprKind::Call {
+                                    callee: "spawn_scoped".to_string(),
+                                    type_args: vec![],
+                                    args: vec![
+                                        expr(ExprKind::Ident("worker".to_string())),
+                                        expr(ExprKind::IntLit(2)),
+                                    ],
+                                })),
+                                span: Default::default(),
+                            }],
+                            tail_expr: None,
+                            span: Default::default(),
+                        },
+                    },
+                    span: Default::default(),
+                }],
+                tail_expr: Some(Box::new(expr(ExprKind::Call {
+                    callee: "block_on".to_string(),
+                    type_args: vec![],
+                    args: vec![expr(ExprKind::Call {
+                        callee: "outer".to_string(),
+                        type_args: vec![],
+                        args: vec![expr(ExprKind::IntLit(3))],
+                    })],
+                }))),
+                span: Default::default(),
+            },
+        });
+
+        let main_fn = Item::Function(FnDef {
+            attrs: vec![],
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: false,
+            is_const: false,
+            name: "main".to_string(),
+            generics: vec![],
+            params: vec![],
+            return_type: Some(named_ty("i64")),
+            fails: vec![],
+            needs: vec![],
+            where_bounds: vec![],
+            body: Block {
+                stmts: vec![
+                    Stmt {
+                        kind: StmtKind::Let {
+                            name: "a".to_string(),
+                            mutable: false,
+                            ty: Some(named_ty("i64")),
+                            init: provide_a,
+                        },
+                        span: Default::default(),
+                    },
+                    Stmt {
+                        kind: StmtKind::Let {
+                            name: "b".to_string(),
+                            mutable: false,
+                            ty: Some(named_ty("i64")),
+                            init: provide_b,
+                        },
+                        span: Default::default(),
+                    },
+                ],
+                tail_expr: Some(Box::new(expr(ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(expr(ExprKind::Ident("a".to_string()))),
+                    rhs: Box::new(expr(ExprKind::Ident("b".to_string()))),
+                }))),
+                span: Default::default(),
+            },
+            span: Default::default(),
+        });
+
+        let impl_ten = make_impl("PlusTen", 10);
+        let impl_twenty = make_impl("PlusTwenty", 20);
+
+        let prog = Program {
+            items: vec![
+                eff_item,
+                empty_struct("PlusTen"),
+                empty_struct("PlusTwenty"),
+                impl_ten,
+                impl_twenty,
+                leaf_fn,
+                outer_fn,
+                worker_fn,
+                main_fn,
+            ],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mir = lower_program(&prog, &typed);
+
+        let expected_specs = [
+            "leaf__eff__Offset_PlusTen",
+            "leaf__eff__Offset_PlusTwenty",
+            "outer__eff__Offset_PlusTen",
+            "outer__eff__Offset_PlusTwenty",
+            "worker__eff__Offset_PlusTwenty",
+        ];
+
+        for spec in expected_specs {
+            let frame_name = format!("__AsyncFrame_{}", spec);
+            assert!(
+                mir.structs.iter().any(|s| s.name == frame_name),
+                "missing specialized frame struct {}",
+                frame_name
+            );
+            let ctor = mir
+                .functions
+                .iter()
+                .find(|f| f.name == spec)
+                .unwrap_or_else(|| panic!("missing specialized constructor {}", spec));
+            assert_eq!(ctor.return_type, Type::Struct(frame_name.clone()));
+            let poll_name = format!("__poll_{}", spec);
+            assert!(
+                mir.functions.iter().any(|f| f.name == poll_name),
+                "missing specialized poll fn {}",
+                poll_name
+            );
+        }
+
+        // Unspecialized synthetic frames must not remain
+        for orig in ["leaf", "outer", "worker"] {
+            let unspec_frame = format!("__AsyncFrame_{}", orig);
+            assert!(
+                !mir.structs.iter().any(|s| s.name == unspec_frame),
+                "unspecialized synthetic frame {} should be removed",
+                unspec_frame
+            );
+        }
+
+        // Nested await inside __poll_outer__eff__Offset_PlusTen must poll __poll_leaf__eff__Offset_PlusTen
+        // and extract __result from __AsyncFrame_leaf__eff__Offset_PlusTen
+        let poll_outer_ten = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "__poll_outer__eff__Offset_PlusTen")
+            .expect("poll outer PlusTen");
+        let calls_specialized_sub_poll = poll_outer_ten.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Call { callee, .. } if callee == "__poll_leaf__eff__Offset_PlusTen"
+                )
+            })
+        });
+        assert!(
+            calls_specialized_sub_poll,
+            "expected __poll_outer__eff__Offset_PlusTen to call __poll_leaf__eff__Offset_PlusTen"
+        );
+        let reads_specialized_sub_result = poll_outer_ten.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(
+                        _,
+                        Rvalue::Use(Operand::Copy(Place::Field {
+                            struct_name,
+                            field,
+                            ..
+                        }))
+                    ) if struct_name == "__AsyncFrame_leaf__eff__Offset_PlusTen" && field == "__result"
+                )
+            })
+        });
+        assert!(
+            reads_specialized_sub_result,
+            "expected __poll_outer__eff__Offset_PlusTen to read __result from specialized sub-frame"
+        );
+
+        // main must use specialized __ichor_fn_addr___poll_* and sync_scope_spawn_async::*
+        let main_mir = mir.functions.iter().find(|f| f.name == "main").unwrap();
+        let main_callees: Vec<&str> = main_mir
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.stmts.iter())
+            .filter_map(|s| match s {
+                MirStmt::Call { callee, .. } => Some(callee.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            main_callees.contains(&"__ichor_fn_addr___poll_outer__eff__Offset_PlusTen"),
+            "expected specialized block_on poll addr for PlusTen, got {:?}",
+            main_callees
+        );
+        assert!(
+            main_callees.contains(&"__ichor_fn_addr___poll_outer__eff__Offset_PlusTwenty"),
+            "expected specialized block_on poll addr for PlusTwenty, got {:?}",
+            main_callees
+        );
+        assert!(
+            main_callees.contains(&"sync_scope_spawn_async::worker__eff__Offset_PlusTwenty"),
+            "expected specialized sync_scope_spawn_async for worker, got {:?}",
+            main_callees
         );
     }
 }
