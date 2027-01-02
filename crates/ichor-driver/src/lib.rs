@@ -393,280 +393,753 @@ fn check_module_visibility(
     ast: &Program,
     origins: &[ItemOrigin],
 ) -> Result<(), Vec<Diagnostic>> {
-    let mut private_items: HashMap<String, (String, String)> = HashMap::new();
+    // Map item name -> list of (defining_file_path, mod_name) for private items in `mod`-loaded files.
+    let mut private_items: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // Track all known `mod_name` values so `mod_name::pub_item` is never confused with a private item named `mod_name`.
+    let mut known_mod_names: HashSet<String> = HashSet::new();
+    // Track top-level item names defined in each file so same-file definitions are never flagged as external private items.
+    let mut defined_in_file: HashMap<String, HashSet<String>> = HashMap::new();
+
     for (item, origin) in ast.items.iter().zip(origins.iter()) {
-        if !origin.loaded_via_mod {
-            continue;
+        if let Some(mname) = &origin.mod_name {
+            known_mod_names.insert(mname.clone());
         }
-        let mod_name = origin
-            .mod_name
-            .clone()
-            .unwrap_or_else(|| origin.file_path.clone());
-        match item {
-            Item::Function(f) if f.visibility == ichor_ast::Visibility::Private => {
-                private_items.insert(f.name.clone(), (origin.file_path.clone(), mod_name));
+        let item_name_and_priv: Option<(&str, bool)> = match item {
+            Item::Function(f) => Some((&f.name, f.visibility == ichor_ast::Visibility::Private)),
+            Item::Struct(s) => Some((&s.name, s.visibility == ichor_ast::Visibility::Private)),
+            Item::Enum(e) => Some((&e.name, e.visibility == ichor_ast::Visibility::Private)),
+            Item::Static(st) => Some((&st.name, st.visibility == ichor_ast::Visibility::Private)),
+            Item::Const(c) => Some((&c.name, c.visibility == ichor_ast::Visibility::Private)),
+            Item::Effect(eff) => {
+                Some((&eff.name, eff.visibility == ichor_ast::Visibility::Private))
             }
-            Item::Struct(s) if s.visibility == ichor_ast::Visibility::Private => {
-                private_items.insert(s.name.clone(), (origin.file_path.clone(), mod_name));
+            Item::Trait(tr) => Some((&tr.name, tr.visibility == ichor_ast::Visibility::Private)),
+            Item::TypeAlias(ta) => {
+                Some((&ta.name, ta.visibility == ichor_ast::Visibility::Private))
             }
-            Item::Enum(e) if e.visibility == ichor_ast::Visibility::Private => {
-                private_items.insert(e.name.clone(), (origin.file_path.clone(), mod_name));
+            Item::ExternFn(ef) => Some((&ef.name, false)),
+            Item::Impl(_) | Item::TraitImpl(_) | Item::Mod(_) | Item::Import(_) => None,
+        };
+
+        if let Some((name, is_private)) = item_name_and_priv {
+            defined_in_file
+                .entry(origin.file_path.clone())
+                .or_default()
+                .insert(name.to_string());
+            if origin.loaded_via_mod && !origin.is_std && is_private {
+                let mod_name = origin
+                    .mod_name
+                    .clone()
+                    .unwrap_or_else(|| origin.file_path.clone());
+                private_items
+                    .entry(name.to_string())
+                    .or_default()
+                    .push((origin.file_path.clone(), mod_name));
             }
-            Item::Static(st) if st.visibility == ichor_ast::Visibility::Private => {
-                private_items.insert(st.name.clone(), (origin.file_path.clone(), mod_name));
-            }
-            _ => {}
         }
     }
+
     if private_items.is_empty() {
         return Ok(());
     }
 
-    let mut errors = Vec::new();
-    fn check_ref(
-        name: &str,
-        span: Span,
-        caller_file: &str,
-        private_items: &HashMap<String, (String, String)>,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        if let Some((def_file, mod_name)) = private_items.get(name) {
-            if def_file != caller_file {
-                errors.push(
-                    Diagnostic::error(
-                        "E0265",
-                        format!("item `{}` is private in module `{}`", name, mod_name),
-                        span,
-                    )
-                    .with_file(caller_file.to_string())
-                    .with_note("mark it `pub` to access it from outside its defining module", None),
-                );
-            }
-        }
+    struct VisibilityChecker<'a> {
+        caller_file: &'a str,
+        private_items: &'a HashMap<String, Vec<(String, String)>>,
+        known_mod_names: &'a HashSet<String>,
+        defined_in_file: &'a HashMap<String, HashSet<String>>,
+        scopes: Vec<HashSet<String>>,
+        errors: &'a mut Vec<Diagnostic>,
     }
 
-    fn visit_type_vis(
-        ty: &ichor_ast::TypeExpr,
-        caller_file: &str,
-        private_items: &HashMap<String, (String, String)>,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        match &ty.kind {
-            ichor_ast::TypeExprKind::Named(n) => check_ref(n, ty.span, caller_file, private_items, errors),
-            ichor_ast::TypeExprKind::Generic { name, args } => {
-                check_ref(name, ty.span, caller_file, private_items, errors);
-                for a in args {
-                    if let ichor_ast::TypeArg::Type(t) = a {
-                        visit_type_vis(t, caller_file, private_items, errors);
+    impl<'a> VisibilityChecker<'a> {
+        fn push_scope(&mut self) {
+            self.scopes.push(HashSet::new());
+        }
+
+        fn pop_scope(&mut self) {
+            self.scopes.pop();
+        }
+
+        fn bind(&mut self, name: String) {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(name);
+            }
+        }
+
+        fn is_bound(&self, name: &str) -> bool {
+            self.scopes.iter().rev().any(|s| s.contains(name))
+        }
+
+        fn emit_e0265(&mut self, name: &str, mod_name: &str, span: Span) {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0265",
+                    format!("item `{}` is private in module `{}`", name, mod_name),
+                    span,
+                )
+                .with_file(self.caller_file.to_string())
+                .with_note(
+                    "mark it `pub` to access it from outside its defining module",
+                    None,
+                ),
+            );
+        }
+
+        fn check_ref(&mut self, name: &str, span: Span) {
+            if self
+                .defined_in_file
+                .get(self.caller_file)
+                .is_some_and(|names| names.contains(name))
+            {
+                return;
+            }
+            if let Some(entries) = self.private_items.get(name) {
+                if let Some((_def_file, mod_name)) = entries
+                    .iter()
+                    .find(|(def_file, _)| def_file != self.caller_file)
+                {
+                    let mod_name = mod_name.clone();
+                    self.emit_e0265(name, &mod_name, span);
+                }
+            }
+        }
+
+        fn check_qualified_item(&mut self, mod_prefix: &str, name: &str, span: Span) -> bool {
+            if let Some(entries) = self.private_items.get(name) {
+                if let Some((_def_file, mod_name)) = entries
+                    .iter()
+                    .find(|(def_file, m)| m == mod_prefix && def_file != self.caller_file)
+                {
+                    let mod_name = mod_name.clone();
+                    self.emit_e0265(name, &mod_name, span);
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// Checks paths whose terminal segment names an item (types, effects in `needs`/`provide`, trait bounds).
+        fn check_path_ref(&mut self, segments: &[String], span: Span) {
+            match segments.len() {
+                0 => {}
+                1 => self.check_ref(&segments[0], span),
+                len => {
+                    let prefix = &segments[len - 2];
+                    let last = &segments[len - 1];
+                    if len == 2 && prefix == "Self" {
+                        return;
+                    }
+                    if self.check_qualified_item(prefix, last, span) {
+                        return;
+                    }
+                    // Handle associated type paths like `PrivateTrait::Assoc` or `sub::PrivateTrait::Assoc`.
+                    if len == 2 {
+                        if !self.known_mod_names.contains(prefix) {
+                            self.check_ref(prefix, span);
+                        }
+                    } else {
+                        let grandprefix = &segments[len - 3];
+                        self.check_qualified_item(grandprefix, prefix, span);
                     }
                 }
             }
-            ichor_ast::TypeExprKind::Ref { inner, .. }
-            | ichor_ast::TypeExprKind::RawPtr { inner, .. }
-            | ichor_ast::TypeExprKind::Box(inner)
-            | ichor_ast::TypeExprKind::Slice(inner)
-            | ichor_ast::TypeExprKind::Array { elem: inner, .. }
-            | ichor_ast::TypeExprKind::Simd { elem: inner, .. } => {
-                visit_type_vis(inner, caller_file, private_items, errors);
-            }
-            ichor_ast::TypeExprKind::Tuple(elems) => {
-                for e in elems {
-                    visit_type_vis(e, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::TypeExprKind::FnPtr { params, ret, .. } => {
-                for p in params {
-                    visit_type_vis(p, caller_file, private_items, errors);
-                }
-                if let Some(ret) = ret {
-                    visit_type_vis(ret, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::TypeExprKind::Path(_)
-            | ichor_ast::TypeExprKind::Unit
-            | ichor_ast::TypeExprKind::Error => {}
         }
-    }
 
-    fn visit_block_vis(
-        block: &ichor_ast::Block,
-        caller_file: &str,
-        private_items: &HashMap<String, (String, String)>,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        for stmt in &block.stmts {
+        /// Checks value/call/pattern paths where either the terminal segment is a qualified item
+        /// (`sub::secret_fn`, `sub::SECRET`) or the penultimate segment is a private parent item
+        /// (`SecretEffect::op`, `sub::SecretEffect::op`, `SecretEnum::Variant`, `SecretStruct::new`).
+        fn check_path_or_parent_ref(&mut self, segments: &[String], span: Span) {
+            match segments.len() {
+                0 => {}
+                1 => self.check_ref(&segments[0], span),
+                len => {
+                    let prefix = &segments[len - 2];
+                    let last = &segments[len - 1];
+                    if self.check_qualified_item(prefix, last, span) {
+                        return;
+                    }
+                    if len == 2 {
+                        if !self.known_mod_names.contains(prefix) {
+                            self.check_ref(prefix, span);
+                        }
+                    } else {
+                        let grandprefix = &segments[len - 3];
+                        self.check_qualified_item(grandprefix, prefix, span);
+                    }
+                }
+            }
+        }
+
+        fn visit_generic_params(&mut self, generics: &[ichor_ast::GenericParam]) {
+            for gp in generics {
+                match gp {
+                    ichor_ast::GenericParam::Type { bounds, span, .. } => {
+                        for bound in bounds {
+                            self.check_path_ref(bound, *span);
+                        }
+                    }
+                    ichor_ast::GenericParam::Const { ty, .. } => {
+                        self.visit_type(ty);
+                    }
+                }
+            }
+        }
+
+        fn bind_const_generics(&mut self, generics: &[ichor_ast::GenericParam]) {
+            for gp in generics {
+                match gp {
+                    ichor_ast::GenericParam::Type { .. } => {}
+                    ichor_ast::GenericParam::Const { name, .. } => {
+                        self.bind(name.clone());
+                    }
+                }
+            }
+        }
+
+        fn visit_type_arg(&mut self, arg: &ichor_ast::TypeArg) {
+            match arg {
+                ichor_ast::TypeArg::Type(t) => self.visit_type(t),
+                ichor_ast::TypeArg::ConstInt(_) => {}
+            }
+        }
+
+        fn visit_type(&mut self, ty: &ichor_ast::TypeExpr) {
+            match &ty.kind {
+                ichor_ast::TypeExprKind::Named(n) => self.check_ref(n, ty.span),
+                ichor_ast::TypeExprKind::Path(segs) => self.check_path_ref(segs, ty.span),
+                ichor_ast::TypeExprKind::Generic { name, args } => {
+                    self.check_ref(name, ty.span);
+                    for a in args {
+                        self.visit_type_arg(a);
+                    }
+                }
+                ichor_ast::TypeExprKind::Ref { inner, .. }
+                | ichor_ast::TypeExprKind::RawPtr { inner, .. }
+                | ichor_ast::TypeExprKind::Box(inner)
+                | ichor_ast::TypeExprKind::Slice(inner)
+                | ichor_ast::TypeExprKind::Array { elem: inner, .. }
+                | ichor_ast::TypeExprKind::Simd { elem: inner, .. } => {
+                    self.visit_type(inner);
+                }
+                ichor_ast::TypeExprKind::Tuple(elems) => {
+                    for e in elems {
+                        self.visit_type(e);
+                    }
+                }
+                ichor_ast::TypeExprKind::FnPtr { params, ret, .. } => {
+                    for p in params {
+                        self.visit_type(p);
+                    }
+                    if let Some(ret) = ret {
+                        self.visit_type(ret);
+                    }
+                }
+                ichor_ast::TypeExprKind::Unit | ichor_ast::TypeExprKind::Error => {}
+            }
+        }
+
+        fn visit_pattern(&mut self, pat: &ichor_ast::Pattern, bindings: &mut Vec<String>) {
+            match &pat.kind {
+                ichor_ast::PatternKind::Wildcard
+                | ichor_ast::PatternKind::IntLit(_)
+                | ichor_ast::PatternKind::FloatLit(_)
+                | ichor_ast::PatternKind::CharLit(_)
+                | ichor_ast::PatternKind::StringLit(_)
+                | ichor_ast::PatternKind::BoolLit(_)
+                | ichor_ast::PatternKind::Range { .. } => {}
+                ichor_ast::PatternKind::Binding { name, .. } => {
+                    bindings.push(name.clone());
+                }
+                ichor_ast::PatternKind::Or(pats)
+                | ichor_ast::PatternKind::Tuple(pats)
+                | ichor_ast::PatternKind::Slice(pats) => {
+                    for p in pats {
+                        self.visit_pattern(p, bindings);
+                    }
+                }
+                ichor_ast::PatternKind::Path(path) => {
+                    self.check_path_or_parent_ref(path, pat.span);
+                }
+                ichor_ast::PatternKind::TupleVariant { path, fields } => {
+                    self.check_path_or_parent_ref(path, pat.span);
+                    for f in fields {
+                        self.visit_pattern(f, bindings);
+                    }
+                }
+                ichor_ast::PatternKind::StructVariant { path, fields, .. } => {
+                    self.check_path_or_parent_ref(path, pat.span);
+                    for (fname, subpat) in fields {
+                        if let Some(sp) = subpat {
+                            self.visit_pattern(sp, bindings);
+                        } else {
+                            bindings.push(fname.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        fn visit_block(&mut self, block: &ichor_ast::Block) {
+            self.push_scope();
+            for stmt in &block.stmts {
+                self.visit_stmt(stmt);
+            }
+            if let Some(tail) = &block.tail_expr {
+                self.visit_expr(tail);
+            }
+            self.pop_scope();
+        }
+
+        fn visit_stmt(&mut self, stmt: &ichor_ast::Stmt) {
             match &stmt.kind {
-                ichor_ast::StmtKind::Let { ty, init, .. } => {
+                ichor_ast::StmtKind::Let { name, ty, init, .. } => {
                     if let Some(t) = ty {
-                        visit_type_vis(t, caller_file, private_items, errors);
+                        self.visit_type(t);
                     }
-                    visit_expr_vis(init, caller_file, private_items, errors);
+                    self.visit_expr(init);
+                    self.bind(name.clone());
+                }
+                ichor_ast::StmtKind::LetPat { pat, ty, init } => {
+                    if let Some(t) = ty {
+                        self.visit_type(t);
+                    }
+                    self.visit_expr(init);
+                    let mut bindings = Vec::new();
+                    self.visit_pattern(pat, &mut bindings);
+                    for b in bindings {
+                        self.bind(b);
+                    }
                 }
                 ichor_ast::StmtKind::Assign { target, value } => {
-                    visit_expr_vis(target, caller_file, private_items, errors);
-                    visit_expr_vis(value, caller_file, private_items, errors);
+                    self.visit_expr(target);
+                    self.visit_expr(value);
                 }
-                ichor_ast::StmtKind::Return(Some(e)) | ichor_ast::StmtKind::Expr(e) => {
-                    visit_expr_vis(e, caller_file, private_items, errors);
+                ichor_ast::StmtKind::Expr(e) => {
+                    self.visit_expr(e);
                 }
                 ichor_ast::StmtKind::If {
                     cond,
                     then_block,
                     else_block,
                 } => {
-                    visit_expr_vis(cond, caller_file, private_items, errors);
-                    visit_block_vis(then_block, caller_file, private_items, errors);
+                    self.visit_expr(cond);
+                    self.visit_block(then_block);
                     if let Some(eb) = else_block {
-                        visit_block_vis(eb, caller_file, private_items, errors);
+                        self.visit_block(eb);
                     }
                 }
                 ichor_ast::StmtKind::While { cond, body } => {
-                    visit_expr_vis(cond, caller_file, private_items, errors);
-                    visit_block_vis(body, caller_file, private_items, errors);
+                    self.visit_expr(cond);
+                    self.visit_block(body);
                 }
-                ichor_ast::StmtKind::Scope { body } => {
-                    visit_block_vis(body, caller_file, private_items, errors);
+                ichor_ast::StmtKind::For { pat, iter, body } => {
+                    self.visit_expr(iter);
+                    self.push_scope();
+                    let mut bindings = Vec::new();
+                    self.visit_pattern(pat, &mut bindings);
+                    for b in bindings {
+                        self.bind(b);
+                    }
+                    self.visit_block(body);
+                    self.pop_scope();
                 }
-                _ => {}
+                ichor_ast::StmtKind::Loop { body } | ichor_ast::StmtKind::Scope { body } => {
+                    self.visit_block(body);
+                }
+                ichor_ast::StmtKind::Return(opt_e) | ichor_ast::StmtKind::BreakVal(opt_e) => {
+                    if let Some(e) = opt_e {
+                        self.visit_expr(e);
+                    }
+                }
+                ichor_ast::StmtKind::Break
+                | ichor_ast::StmtKind::Continue
+                | ichor_ast::StmtKind::Error => {}
             }
         }
-        if let Some(tail) = &block.tail_expr {
-            visit_expr_vis(tail, caller_file, private_items, errors);
+
+        fn visit_expr(&mut self, expr: &ichor_ast::Expr) {
+            match &expr.kind {
+                ichor_ast::ExprKind::IntLit(_)
+                | ichor_ast::ExprKind::FloatLit(_)
+                | ichor_ast::ExprKind::BoolLit(_)
+                | ichor_ast::ExprKind::CharLit(_)
+                | ichor_ast::ExprKind::StringLit(_)
+                | ichor_ast::ExprKind::UnitLit
+                | ichor_ast::ExprKind::Error => {}
+                ichor_ast::ExprKind::StringInterp { exprs, .. } => {
+                    for e in exprs {
+                        self.visit_expr(e);
+                    }
+                }
+                ichor_ast::ExprKind::Ident(name) => {
+                    if !self.is_bound(name) {
+                        self.check_ref(name, expr.span);
+                    }
+                }
+                ichor_ast::ExprKind::PathExpr(path) => {
+                    self.check_path_or_parent_ref(path, expr.span);
+                }
+                ichor_ast::ExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                } => {
+                    if !self.is_bound(callee) {
+                        self.check_ref(callee, expr.span);
+                    }
+                    for t in type_args {
+                        self.visit_type(t);
+                    }
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                ichor_ast::ExprKind::PathCall {
+                    path,
+                    type_args,
+                    args,
+                } => {
+                    self.check_path_or_parent_ref(path, expr.span);
+                    for ta in type_args {
+                        self.visit_type_arg(ta);
+                    }
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                ichor_ast::ExprKind::SimdAssociatedCall { ty, args, .. } => {
+                    self.visit_type(ty);
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                ichor_ast::ExprKind::StructLit {
+                    name,
+                    type_args,
+                    fields,
+                } => {
+                    self.check_ref(name, expr.span);
+                    for t in type_args {
+                        self.visit_type(t);
+                    }
+                    for (_, v) in fields {
+                        self.visit_expr(v);
+                    }
+                }
+                ichor_ast::ExprKind::EnumVariant {
+                    enum_name, fields, ..
+                } => {
+                    if let Some(en) = enum_name {
+                        self.check_ref(en, expr.span);
+                    }
+                    match fields {
+                        ichor_ast::EnumVariantInit::Unit => {}
+                        ichor_ast::EnumVariantInit::Tuple(es) => {
+                            for e in es {
+                                self.visit_expr(e);
+                            }
+                        }
+                        ichor_ast::EnumVariantInit::Struct(fs) => {
+                            for (_, e) in fs {
+                                self.visit_expr(e);
+                            }
+                        }
+                    }
+                }
+                ichor_ast::ExprKind::Binary { lhs, rhs, .. }
+                | ichor_ast::ExprKind::Index {
+                    base: lhs,
+                    index: rhs,
+                }
+                | ichor_ast::ExprKind::Range {
+                    start: lhs,
+                    end: rhs,
+                    ..
+                } => {
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                ichor_ast::ExprKind::Unary { expr: inner, .. }
+                | ichor_ast::ExprKind::Borrow { expr: inner, .. }
+                | ichor_ast::ExprKind::Move(inner)
+                | ichor_ast::ExprKind::MutArg(inner)
+                | ichor_ast::ExprKind::Deref(inner)
+                | ichor_ast::ExprKind::TryOp(inner)
+                | ichor_ast::ExprKind::Await(inner)
+                | ichor_ast::ExprKind::FieldAccess { base: inner, .. }
+                | ichor_ast::ExprKind::TupleIndex { base: inner, .. }
+                | ichor_ast::ExprKind::ArrayRepeat { value: inner, .. } => {
+                    self.visit_expr(inner);
+                }
+                ichor_ast::ExprKind::Cast { expr: inner, ty } => {
+                    self.visit_expr(inner);
+                    self.visit_type(ty);
+                }
+                ichor_ast::ExprKind::MethodCall { receiver, args, .. } => {
+                    self.visit_expr(receiver);
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                ichor_ast::ExprKind::CallExpr { callee, args } => {
+                    self.visit_expr(callee);
+                    for a in args {
+                        self.visit_expr(a);
+                    }
+                }
+                ichor_ast::ExprKind::Tuple(es) | ichor_ast::ExprKind::ArrayLit(es) => {
+                    for e in es {
+                        self.visit_expr(e);
+                    }
+                }
+                ichor_ast::ExprKind::Match { scrutinee, arms } => {
+                    self.visit_expr(scrutinee);
+                    for arm in arms {
+                        self.push_scope();
+                        let mut bindings = Vec::new();
+                        self.visit_pattern(&arm.pat, &mut bindings);
+                        for b in bindings {
+                            self.bind(b);
+                        }
+                        if let Some(g) = &arm.guard {
+                            self.visit_expr(g);
+                        }
+                        self.visit_expr(&arm.body);
+                        self.pop_scope();
+                    }
+                }
+                ichor_ast::ExprKind::IfExpr {
+                    cond,
+                    then_block,
+                    else_branch,
+                } => {
+                    self.visit_expr(cond);
+                    self.visit_block(then_block);
+                    if let Some(eb) = else_branch {
+                        self.visit_expr(eb);
+                    }
+                }
+                ichor_ast::ExprKind::LoopExpr(b)
+                | ichor_ast::ExprKind::BlockExpr(b)
+                | ichor_ast::ExprKind::UnsafeBlock(b) => {
+                    self.visit_block(b);
+                }
+                ichor_ast::ExprKind::TryCatch {
+                    try_block,
+                    catch_pat,
+                    catch_block,
+                } => {
+                    self.visit_block(try_block);
+                    self.push_scope();
+                    let mut bindings = Vec::new();
+                    self.visit_pattern(catch_pat, &mut bindings);
+                    for b in bindings {
+                        self.bind(b);
+                    }
+                    self.visit_block(catch_block);
+                    self.pop_scope();
+                }
+                ichor_ast::ExprKind::Provide { bindings, body } => {
+                    for (eff_path, binding_expr) in bindings {
+                        self.check_path_ref(eff_path, binding_expr.span);
+                        self.visit_expr(binding_expr);
+                    }
+                    self.visit_block(body);
+                }
+                ichor_ast::ExprKind::Closure { params, body } => {
+                    for (_, opt_ty) in params {
+                        if let Some(ty) = opt_ty {
+                            self.visit_type(ty);
+                        }
+                    }
+                    self.push_scope();
+                    for (pname, _) in params {
+                        self.bind(pname.clone());
+                    }
+                    self.visit_expr(body);
+                    self.pop_scope();
+                }
+            }
+        }
+
+        fn visit_fn_sig(&mut self, sig: &ichor_ast::FnSigDef) {
+            self.visit_generic_params(&sig.generics);
+            for p in &sig.params {
+                self.visit_type(&p.ty);
+            }
+            if let Some(rt) = &sig.return_type {
+                self.visit_type(rt);
+            }
+            for fail_ty in &sig.fails {
+                self.visit_type(fail_ty);
+            }
+            for eff_path in &sig.needs {
+                self.check_path_ref(eff_path, sig.span);
+            }
+            for (_, bounds) in &sig.where_bounds {
+                for bound in bounds {
+                    self.check_path_ref(bound, sig.span);
+                }
+            }
+        }
+
+        fn visit_fn_def(&mut self, f: &ichor_ast::FnDef) {
+            self.visit_generic_params(&f.generics);
+            for p in &f.params {
+                self.visit_type(&p.ty);
+            }
+            if let Some(rt) = &f.return_type {
+                self.visit_type(rt);
+            }
+            for fail_ty in &f.fails {
+                self.visit_type(fail_ty);
+            }
+            for eff_path in &f.needs {
+                self.check_path_ref(eff_path, f.span);
+            }
+            for (_, bounds) in &f.where_bounds {
+                for bound in bounds {
+                    self.check_path_ref(bound, f.span);
+                }
+            }
+            self.push_scope();
+            self.bind_const_generics(&f.generics);
+            for p in &f.params {
+                self.bind(p.name.clone());
+            }
+            self.visit_block(&f.body);
+            self.pop_scope();
+        }
+
+        fn visit_item(&mut self, item: &Item) {
+            match item {
+                Item::Function(f) => {
+                    self.visit_fn_def(f);
+                }
+                Item::ExternFn(ef) => {
+                    for p in &ef.params {
+                        self.visit_type(&p.ty);
+                    }
+                    if let Some(rt) = &ef.return_type {
+                        self.visit_type(rt);
+                    }
+                }
+                Item::Static(st) => {
+                    self.visit_type(&st.ty);
+                    self.visit_expr(&st.init);
+                }
+                Item::Const(c) => {
+                    self.visit_type(&c.ty);
+                    self.visit_expr(&c.init);
+                }
+                Item::Struct(s) => {
+                    self.visit_generic_params(&s.generics);
+                    match &s.kind {
+                        ichor_ast::StructKind::Named | ichor_ast::StructKind::Unit => {}
+                        ichor_ast::StructKind::Tuple(tys) => {
+                            for t in tys {
+                                self.visit_type(t);
+                            }
+                        }
+                    }
+                    for field in &s.fields {
+                        self.visit_type(&field.ty);
+                    }
+                }
+                Item::Enum(e) => {
+                    self.visit_generic_params(&e.generics);
+                    for v in &e.variants {
+                        match &v.kind {
+                            ichor_ast::VariantKind::Unit => {}
+                            ichor_ast::VariantKind::Tuple(tys) => {
+                                for t in tys {
+                                    self.visit_type(t);
+                                }
+                            }
+                            ichor_ast::VariantKind::Struct(fields) => {
+                                for field in fields {
+                                    self.visit_type(&field.ty);
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Trait(tr) => {
+                    self.visit_generic_params(&tr.generics);
+                    for supertrait in &tr.supertraits {
+                        self.check_path_ref(supertrait, tr.span);
+                    }
+                    for m in &tr.methods {
+                        self.visit_fn_sig(&m.sig);
+                        if let Some(body) = &m.default_body {
+                            self.push_scope();
+                            self.bind_const_generics(&m.sig.generics);
+                            for p in &m.sig.params {
+                                self.bind(p.name.clone());
+                            }
+                            self.visit_block(body);
+                            self.pop_scope();
+                        }
+                    }
+                }
+                Item::Impl(imp) => {
+                    self.visit_generic_params(&imp.generics);
+                    if let Some(tr) = &imp.trait_ref {
+                        self.visit_type(tr);
+                    }
+                    self.visit_type(&imp.target_type);
+                    for ta in &imp.assoc_types {
+                        self.visit_generic_params(&ta.generics);
+                        self.visit_type(&ta.ty);
+                    }
+                    for c in &imp.consts {
+                        self.visit_type(&c.ty);
+                        self.visit_expr(&c.init);
+                    }
+                    for m in &imp.methods {
+                        self.visit_fn_def(m);
+                    }
+                }
+                Item::TraitImpl(ti) => {
+                    self.check_ref(&ti.target_type, ti.span);
+                }
+                Item::Effect(eff) => {
+                    self.visit_generic_params(&eff.generics);
+                    for op in &eff.operations {
+                        self.visit_fn_sig(op);
+                    }
+                }
+                Item::TypeAlias(ta) => {
+                    self.visit_generic_params(&ta.generics);
+                    self.visit_type(&ta.ty);
+                }
+                Item::Mod(m) => {
+                    if let Some(inline_items) = &m.items {
+                        for inline_item in inline_items {
+                            self.visit_item(inline_item);
+                        }
+                    }
+                }
+                Item::Import(_) => {}
+            }
         }
     }
 
-    fn visit_expr_vis(
-        expr: &ichor_ast::Expr,
-        caller_file: &str,
-        private_items: &HashMap<String, (String, String)>,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        match &expr.kind {
-            ichor_ast::ExprKind::Call { callee, args, .. } => {
-                check_ref(callee, expr.span, caller_file, private_items, errors);
-                for a in args {
-                    visit_expr_vis(a, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::StructLit { name, fields, .. } => {
-                check_ref(name, expr.span, caller_file, private_items, errors);
-                for (_, v) in fields {
-                    visit_expr_vis(v, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::EnumVariant {
-                enum_name: Some(en),
-                fields,
-                ..
-            } => {
-                check_ref(en, expr.span, caller_file, private_items, errors);
-                match fields {
-                    ichor_ast::EnumVariantInit::Unit => {}
-                    ichor_ast::EnumVariantInit::Tuple(es) => {
-                        for e in es {
-                            visit_expr_vis(e, caller_file, private_items, errors);
-                        }
-                    }
-                    ichor_ast::EnumVariantInit::Struct(fs) => {
-                        for (_, e) in fs {
-                            visit_expr_vis(e, caller_file, private_items, errors);
-                        }
-                    }
-                }
-            }
-            ichor_ast::ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr_vis(lhs, caller_file, private_items, errors);
-                visit_expr_vis(rhs, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::Unary { expr: inner, .. }
-            | ichor_ast::ExprKind::Borrow { expr: inner, .. }
-            | ichor_ast::ExprKind::Deref(inner)
-            | ichor_ast::ExprKind::TryOp(inner)
-            | ichor_ast::ExprKind::Await(inner)
-            | ichor_ast::ExprKind::Cast { expr: inner, .. } => {
-                visit_expr_vis(inner, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::MethodCall { receiver, args, .. } => {
-                visit_expr_vis(receiver, caller_file, private_items, errors);
-                for a in args {
-                    visit_expr_vis(a, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::CallExpr { callee, args } => {
-                visit_expr_vis(callee, caller_file, private_items, errors);
-                for a in args {
-                    visit_expr_vis(a, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::Match { scrutinee, arms } => {
-                visit_expr_vis(scrutinee, caller_file, private_items, errors);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        visit_expr_vis(g, caller_file, private_items, errors);
-                    }
-                    visit_expr_vis(&arm.body, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::IfExpr {
-                cond,
-                then_block,
-                else_branch,
-            } => {
-                visit_expr_vis(cond, caller_file, private_items, errors);
-                visit_block_vis(then_block, caller_file, private_items, errors);
-                if let Some(eb) = else_branch {
-                    visit_expr_vis(eb, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::BlockExpr(b) | ichor_ast::ExprKind::UnsafeBlock(b) => {
-                visit_block_vis(b, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::Closure { body, .. } => {
-                visit_expr_vis(body, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::FieldAccess { base, .. } => {
-                visit_expr_vis(base, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::ArrayLit(es) => {
-                for e in es {
-                    visit_expr_vis(e, caller_file, private_items, errors);
-                }
-            }
-            ichor_ast::ExprKind::ArrayRepeat { value, .. } => {
-                visit_expr_vis(value, caller_file, private_items, errors);
-            }
-            ichor_ast::ExprKind::Index { base, index } => {
-                visit_expr_vis(base, caller_file, private_items, errors);
-                visit_expr_vis(index, caller_file, private_items, errors);
-            }
-            _ => {}
-        }
-    }
-
+    let mut errors = Vec::new();
     for (item, origin) in ast.items.iter().zip(origins.iter()) {
         if origin.is_std {
             continue;
         }
-        match item {
-            Item::Function(f) => {
-                for p in &f.params {
-                    visit_type_vis(&p.ty, &origin.file_path, &private_items, &mut errors);
-                }
-                if let Some(rt) = &f.return_type {
-                    visit_type_vis(rt, &origin.file_path, &private_items, &mut errors);
-                }
-                visit_block_vis(&f.body, &origin.file_path, &private_items, &mut errors);
-            }
-            Item::Impl(imp) => {
-                for m in &imp.methods {
-                    visit_block_vis(&m.body, &origin.file_path, &private_items, &mut errors);
-                }
-            }
-            Item::Static(st) => {
-                visit_expr_vis(&st.init, &origin.file_path, &private_items, &mut errors);
-            }
-            _ => {}
-        }
+        let mut checker = VisibilityChecker {
+            caller_file: &origin.file_path,
+            private_items: &private_items,
+            known_mod_names: &known_mod_names,
+            defined_in_file: &defined_in_file,
+            scopes: Vec::new(),
+            errors: &mut errors,
+        };
+        checker.visit_item(item);
     }
 
     if errors.is_empty() {
