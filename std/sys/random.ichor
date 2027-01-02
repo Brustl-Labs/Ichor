@@ -5,3 +5,7 @@
 fn os_random_u64() -> u64 {
     return sys_random_u64();
 }
+
+fn os_hash_seed_u64() -> u64 {
+    return sys_hash_seed_u64();
+}

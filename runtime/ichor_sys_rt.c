@@ -106,6 +106,23 @@ ICHOR_RT_API uint64_t ichor_sys_random_u64(void) {
     return val;
 }
 
+/* Fast DoS-resistant per-thread hash seed generator: seeds once per thread from
+ * OS CSPRNG (getrandom / arc4random_buf), then advances a thread-local SplitMix64
+ * state with zero syscalls and zero cross-thread atomic contention. */
+static _Thread_local uint64_t ichor_tls_hash_seed_state = 0;
+static _Thread_local uint8_t ichor_tls_hash_seed_init = 0;
+
+ICHOR_RT_API uint64_t ichor_sys_hash_seed_u64(void) {
+    if (!ichor_tls_hash_seed_init) {
+        ichor_tls_hash_seed_state = ichor_sys_random_u64();
+        ichor_tls_hash_seed_init = 1;
+    }
+    uint64_t z = (ichor_tls_hash_seed_state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
 static inline bool ichor_sys_uring_direct_io_env(void) {
     const char* v = getenv("ICHOR_URING_DIRECT_IO");
     return (v != NULL && v[0] == '1' && v[1] == '\0');
@@ -459,6 +476,9 @@ typedef struct ichor_uring_ctx {
     uint32_t setup_flags;
     uint32_t features;
     uint32_t sq_entries;
+    uint32_t sq_mask_cached;
+    uint32_t sq_tail_cached;
+    uint32_t sq_head_cached;
     uint8_t next_sqe_flags;
 
     _Atomic uint32_t* sq_head;
@@ -721,6 +741,12 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
     ctx->cq_ring_mask = (uint32_t*)(cq_base + p.cq_off.ring_mask);
     ctx->cq_ring_entries = (uint32_t*)(cq_base + p.cq_off.ring_entries);
     ctx->cqes = (struct io_uring_cqe*)(cq_base + p.cq_off.cqes);
+    ctx->sq_mask_cached = *ctx->sq_ring_mask;
+    ctx->sq_tail_cached = atomic_load_explicit(ctx->sq_tail, memory_order_relaxed);
+    ctx->sq_head_cached = atomic_load_explicit(ctx->sq_head, memory_order_acquire);
+    for (uint32_t i = 0; i < p.sq_entries; ++i) {
+        ctx->sq_array[i] = i;
+    }
     return (uint64_t)(uintptr_t)ctx;
 }
 
@@ -760,25 +786,26 @@ ICHOR_RT_API int64_t ichor_sys_uring_destroy(uint64_t ring) {
 }
 
 static inline struct io_uring_sqe* ichor_uring_next_sqe(ichor_uring_ctx* ctx, uint32_t* out_tail, uint32_t* out_idx) {
-    uint32_t tail = atomic_load_explicit(ctx->sq_tail, memory_order_relaxed);
-    uint32_t head = atomic_load_explicit(ctx->sq_head, memory_order_acquire);
-    if (tail - head >= *ctx->sq_ring_entries) {
-        ctx->next_sqe_flags = 0;
-        return NULL;
+    uint32_t tail = ctx->sq_tail_cached;
+    if (tail - ctx->sq_head_cached >= ctx->sq_entries) {
+        ctx->sq_head_cached = atomic_load_explicit(ctx->sq_head, memory_order_acquire);
+        if (tail - ctx->sq_head_cached >= ctx->sq_entries) {
+            ctx->next_sqe_flags = 0;
+            return NULL;
+        }
     }
-    uint32_t idx = tail & *ctx->sq_ring_mask;
+    uint32_t idx = tail & ctx->sq_mask_cached;
     struct io_uring_sqe* sqe = &ctx->sqes[idx];
     memset(sqe, 0, sizeof(*sqe));
     sqe->flags = ctx->next_sqe_flags;
     ctx->next_sqe_flags = 0;
-    ctx->sq_array[idx] = idx;
     *out_tail = tail + 1;
     if (out_idx) *out_idx = idx;
     return sqe;
 }
 
 static inline void ichor_uring_commit_sqe(ichor_uring_ctx* ctx, uint32_t new_tail) {
-    atomic_store_explicit(ctx->sq_tail, new_tail, memory_order_release);
+    ctx->sq_tail_cached = new_tail;
     ctx->pending_sqes += 1;
 }
 
@@ -1308,6 +1335,11 @@ ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t min_complete = (wait_nr > 0) ? (uint32_t)wait_nr : 0U;
 
+    /* Flush batched SQE tail once with release semantics before entering kernel. */
+    if (ctx->pending_sqes > 0) {
+        atomic_store_explicit(ctx->sq_tail, ctx->sq_tail_cached, memory_order_release);
+    }
+
     if (ctx->is_sqpoll) {
         uint32_t submitted = ctx->pending_sqes;
         ctx->pending_sqes = 0;
@@ -1443,6 +1475,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_peek_batch_cqe(uint64_t ring, uint64_t out_
     uint32_t count = (avail < (uint32_t)max_count) ? avail : (uint32_t)max_count;
     uint32_t mask = *ctx->cq_ring_mask;
     int64_t* out = (int64_t*)(uintptr_t)out_buf;
+    bool has_aux = (ctx->iov_pool_in_use | ctx->ts_pool_in_use) != 0;
     for (uint32_t i = 0; i < count; i++) {
         struct io_uring_cqe* cqe = &ctx->cqes[(head + i) & mask];
         uint64_t user_data = cqe->user_data;
@@ -1451,7 +1484,9 @@ ICHOR_RT_API int64_t ichor_sys_uring_peek_batch_cqe(uint64_t ring, uint64_t out_
         out[(size_t)i * 3 + 0] = (int64_t)user_data;
         out[(size_t)i * 3 + 1] = (int64_t)res;
         out[(size_t)i * 3 + 2] = (int64_t)flags;
-        ichor_uring_release_aux_slot(ctx, user_data, flags);
+        if (__builtin_expect(has_aux, 0)) {
+            ichor_uring_release_aux_slot(ctx, user_data, flags);
+        }
     }
     atomic_store_explicit(ctx->cq_head, head + count, memory_order_release);
     return (int64_t)count;

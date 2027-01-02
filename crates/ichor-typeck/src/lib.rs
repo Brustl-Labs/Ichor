@@ -8033,7 +8033,7 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;
             }
-            "sys_random_u64" => {
+            "sys_random_u64" | "sys_hash_seed_u64" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::U64;
             }

@@ -1971,7 +1971,147 @@ fn emit_stmt(
                     }
                     return;
                 }
-                "mem_read" if arg_str.len() == 2 => {
+                "mem_read_i64" | "buf_read_i64" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = ((const int64_t*)(uintptr_t)({}))[(size_t)({})];",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "mem_write_i64" | "buf_write_i64" if arg_str.len() == 3 => {
+                    let _ = writeln!(
+                        out,
+                        "    ((int64_t*)(uintptr_t)({}))[(size_t)({})] = (int64_t)({});",
+                        arg_str[0], arg_str[1], arg_str[2]
+                    );
+                    return;
+                }
+                "mem_read_u64" | "buf_read_u64" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = ((const uint64_t*)(uintptr_t)({}))[(size_t)({})];",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "mem_write_u64" | "buf_write_u64" if arg_str.len() == 3 => {
+                    let _ = writeln!(
+                        out,
+                        "    ((uint64_t*)(uintptr_t)({}))[(size_t)({})] = (uint64_t)({});",
+                        arg_str[0], arg_str[1], arg_str[2]
+                    );
+                    return;
+                }
+                "mem_read_u8" | "buf_read_u8" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (int64_t)(((const uint8_t*)(uintptr_t)({}))[(size_t)({})]);",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "mem_write_u8" | "buf_write_u8" if arg_str.len() == 3 => {
+                    let _ = writeln!(
+                        out,
+                        "    ((uint8_t*)(uintptr_t)({}))[(size_t)({})] = (uint8_t)({});",
+                        arg_str[0], arg_str[1], arg_str[2]
+                    );
+                    return;
+                }
+                "mem_copy_bytes" | "buf_copy_bytes" if arg_str.len() == 3 => {
+                    let _ = writeln!(
+                        out,
+                        "    if ((int64_t)({}) > 0) memmove((void*)(uintptr_t)({}), (const void*)(uintptr_t)({}), (size_t)({}));",
+                        arg_str[2], arg_str[0], arg_str[1], arg_str[2]
+                    );
+                    return;
+                }
+                "mem_zero_bytes" | "buf_zero_bytes" if arg_str.len() == 2 => {
+                    let _ = writeln!(
+                        out,
+                        "    if ((int64_t)({}) > 0) memset((void*)(uintptr_t)({}), 0, (size_t)({}));",
+                        arg_str[1], arg_str[0], arg_str[1]
+                    );
+                    return;
+                }
+                "wrapping_add_u64" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (uint64_t)({}) + (uint64_t)({});",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "wrapping_sub_u64" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (uint64_t)({}) - (uint64_t)({});",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "wrapping_mul_u64" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (uint64_t)({}) * (uint64_t)({});",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "wrapping_add" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (int64_t)((uint64_t)({}) + (uint64_t)({}));",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "wrapping_sub" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (int64_t)((uint64_t)({}) - (uint64_t)({}));",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "wrapping_mul" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (int64_t)((uint64_t)({}) * (uint64_t)({}));",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "hash_map_ctz16" if arg_str.len() == 1 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (int64_t)__builtin_ctzll(((uint64_t)({})) | 65536ULL);",
+                            d, arg_str[0]
+                        );
+                    }
+                    return;
+                }
+                "mem_read" | "buf_read" if arg_str.len() == 2 => {
                     if let Some(d) = dest {
                         let cty = c_type(&func.locals[*d].ty);
                         let _ = writeln!(
@@ -1982,7 +2122,7 @@ fn emit_stmt(
                     }
                     return;
                 }
-                "mem_write" if arg_str.len() == 3 => {
+                "mem_write" | "buf_write" if arg_str.len() == 3 => {
                     let val_ty = operand_type(&args[2], func, structs).unwrap_or(Type::I64);
                     let cty = c_type(&val_ty);
                     let _ = writeln!(
@@ -1992,7 +2132,7 @@ fn emit_stmt(
                     );
                     return;
                 }
-                "mem_ref" | "mem_ref_mut" if arg_str.len() == 2 => {
+                "mem_ref" | "mem_ref_mut" | "buf_ref" | "buf_ref_mut" if arg_str.len() == 2 => {
                     if let Some(d) = dest {
                         let (is_mut, inner_cty) = match &func.locals[*d].ty {
                             Type::Ref { mutable, inner } => (*mutable, c_type(inner)),
