@@ -1735,12 +1735,60 @@ pub fn validate_and_record_effect_impl(
                 ),
             );
         }
+        if impl_sig.is_async != op_sig.is_async && report {
+            let (msg, secondary_msg, note_msg) = if impl_sig.is_async {
+                (
+                    format!(
+                        "effect operation `{}` in `impl {} for {}` is declared synchronous, so it cannot be implemented as an `async fn`",
+                        op_name, effect_name, handler_type
+                    ),
+                    format!("effect operation `{}` is declared synchronous here", op_name),
+                    "remove `async` from the handler method or declare the effect operation as `async fn`",
+                )
+            } else {
+                (
+                    format!(
+                        "effect operation `{}` in `impl {} for {}` is declared `async fn`, so it must be implemented as an `async fn`",
+                        op_name, effect_name, handler_type
+                    ),
+                    format!("effect operation `{}` is declared `async fn` here", op_name),
+                    "add `async` to the handler method or remove `async` from the effect operation declaration",
+                )
+            };
+            errors.push(
+                Diagnostic::error("E0501", msg, *mspan)
+                    .with_secondary_span(op_sig.span, secondary_msg)
+                    .with_note(note_msg, None),
+            );
+        }
         let (has_self, self_by_ref, self_mutable, non_self_params) =
             if let Some((pname, _, pty)) = impl_sig.params.first() {
                 if pname == "self" {
                     let (by_ref, is_mut) = match pty {
                         Type::Ref { mutable, .. } => (true, *mutable),
-                        _ => (false, false),
+                        _ => {
+                            if report {
+                                errors.push(
+                                    Diagnostic::error(
+                                        "E0501",
+                                        format!(
+                                            "effect operation `{}` in `impl {} for {}` cannot take `self` by value",
+                                            op_name, effect_name, handler_type
+                                        ),
+                                        *mspan,
+                                    )
+                                    .with_secondary_span(
+                                        op_sig.span,
+                                        format!("effect operation `{}` is declared here", op_name),
+                                    )
+                                    .with_note(
+                                        "effect handlers may be invoked multiple times inside a `provide` block; use `&self` or `&mut self` instead",
+                                        None,
+                                    ),
+                                );
+                            }
+                            (false, false)
+                        }
                     };
                     (true, by_ref, is_mut, &impl_sig.params[1..])
                 } else {
@@ -1769,17 +1817,22 @@ pub fn validate_and_record_effect_impl(
                 non_self_params.iter().zip(op_sig.params.iter())
             {
                 let expected_pty = subst_type_params(op_pty, effect_subst);
-                if !types_compatible(impl_pty, &expected_pty)
-                    && report {
-                        errors.push(Diagnostic::error(
+                if !types_compatible(&expected_pty, impl_pty) && report {
+                    errors.push(
+                        Diagnostic::error(
                             "E0501",
                             format!(
                                 "parameter type mismatch for operation `{}` in `impl {} for {}`: expected `{}`, found `{}`",
                                 op_name, effect_name, handler_type, expected_pty, impl_pty
                             ),
                             *mspan,
-                        ));
-                    }
+                        )
+                        .with_secondary_span(
+                            op_sig.span,
+                            format!("effect operation `{}` is declared here", op_name),
+                        ),
+                    );
+                }
             }
         }
         let expected_ret = subst_type_params(&op_sig.return_type, effect_subst);
@@ -11583,6 +11636,256 @@ mod effect_safety_and_spawn_scoped_tests {
         assert_eq!(errors[0].code, "E0501");
         assert_eq!(errors[0].span, method_span);
         assert!(errors[0].message.contains("safe"));
+    }
+
+    #[test]
+    fn enforces_contravariant_effect_impl_param_mutability_e0501() {
+        let mut env = TypeEnv::default();
+        let imm_ref = Type::Ref {
+            mutable: false,
+            inner: Box::new(Type::I64),
+        };
+        let mut_ref = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::I64),
+        };
+        let mut ops = HashMap::new();
+        ops.insert(
+            "inspect".to_string(),
+            mk_sig(
+                "inspect",
+                false,
+                vec![("x".to_string(), false, imm_ref.clone())],
+                Type::Unit,
+            ),
+        );
+        ops.insert(
+            "update".to_string(),
+            mk_sig(
+                "update",
+                false,
+                vec![("x".to_string(), false, mut_ref.clone())],
+                Type::Unit,
+            ),
+        );
+        env.effects.insert(
+            "RefEff".to_string(),
+            EffectInfo {
+                name: "RefEff".to_string(),
+                generics: vec![],
+                operations: ops,
+                span: Span::new(0, 10),
+            },
+        );
+
+        // Handler taking `&mut i64` for `&i64` op must be rejected with E0501,
+        // while handler taking `&i64` for `&mut i64` op is accepted contravariantly.
+        let bad_inspect_span = Span::new(40, 60);
+        let good_update_span = Span::new(65, 85);
+        let bad_inspect = mk_sig(
+            "H__RefEff__inspect",
+            false,
+            vec![("x".to_string(), false, mut_ref)],
+            Type::Unit,
+        );
+        let good_update = mk_sig(
+            "H__RefEff__update",
+            false,
+            vec![("x".to_string(), false, imm_ref)],
+            Type::Unit,
+        );
+        let mut errors = Vec::new();
+        validate_and_record_effect_impl(
+            "H",
+            "RefEff",
+            &HashMap::new(),
+            &[
+                (
+                    "inspect".to_string(),
+                    "H__RefEff__inspect".to_string(),
+                    bad_inspect,
+                    bad_inspect_span,
+                ),
+                (
+                    "update".to_string(),
+                    "H__RefEff__update".to_string(),
+                    good_update,
+                    good_update_span,
+                ),
+            ],
+            Span::new(30, 90),
+            &mut env,
+            &mut errors,
+            true,
+        );
+        assert_eq!(errors.len(), 1, "expected 1 error, got {:?}", errors);
+        assert_eq!(errors[0].code, "E0501");
+        assert_eq!(errors[0].span, bad_inspect_span);
+        assert!(errors[0].message.contains("parameter type mismatch"));
+        assert!(
+            errors[0]
+                .secondary_spans
+                .iter()
+                .any(|s| s.span == Span::new(10, 20)),
+            "expected secondary span pointing to op declaration, got {:?}",
+            errors[0].secondary_spans
+        );
+    }
+
+    #[test]
+    fn rejects_by_value_self_on_effect_impl_e0501() {
+        let mut env = TypeEnv::default();
+        let mut ops = HashMap::new();
+        ops.insert(
+            "consume".to_string(),
+            mk_sig("consume", false, vec![], Type::I64),
+        );
+        env.effects.insert(
+            "Consumer".to_string(),
+            EffectInfo {
+                name: "Consumer".to_string(),
+                generics: vec![],
+                operations: ops,
+                span: Span::new(0, 10),
+            },
+        );
+        let by_val_sig = mk_sig(
+            "Handler__Consumer__consume",
+            false,
+            vec![("self".to_string(), false, Type::Struct("Handler".to_string()))],
+            Type::I64,
+        );
+        let method_span = Span::new(40, 60);
+        let mut errors = Vec::new();
+        validate_and_record_effect_impl(
+            "Handler",
+            "Consumer",
+            &HashMap::new(),
+            &[(
+                "consume".to_string(),
+                "Handler__Consumer__consume".to_string(),
+                by_val_sig,
+                method_span,
+            )],
+            Span::new(30, 70),
+            &mut env,
+            &mut errors,
+            true,
+        );
+        assert_eq!(errors.len(), 1, "expected 1 error, got {:?}", errors);
+        assert_eq!(errors[0].code, "E0501");
+        assert_eq!(errors[0].span, method_span);
+        assert!(errors[0].message.contains("by value"));
+        assert!(
+            errors[0]
+                .notes
+                .iter()
+                .any(|n| n.message.contains("&self") && n.message.contains("&mut self")),
+            "expected note suggesting `&self` or `&mut self`, got {:?}",
+            errors[0].notes
+        );
+    }
+
+    #[test]
+    fn rejects_async_sync_mismatch_in_effect_impl_e0501() {
+        let mut env = TypeEnv::default();
+        let mut ops = HashMap::new();
+        let sync_op = mk_sig("sync_op", false, vec![], Type::I64);
+        let mut async_op = mk_sig("async_op", false, vec![], Type::I64);
+        async_op.is_async = true;
+        async_op.span = Span::new(22, 35);
+        ops.insert("sync_op".to_string(), sync_op);
+        ops.insert("async_op".to_string(), async_op);
+        env.effects.insert(
+            "AsyncEff".to_string(),
+            EffectInfo {
+                name: "AsyncEff".to_string(),
+                generics: vec![],
+                operations: ops,
+                span: Span::new(0, 40),
+            },
+        );
+
+        // Mismatch both ways: async impl for sync op, and sync impl for async op.
+        let mut async_for_sync = mk_sig("H__AsyncEff__sync_op", false, vec![], Type::I64);
+        async_for_sync.is_async = true;
+        let sync_for_async = mk_sig("H__AsyncEff__async_op", false, vec![], Type::I64);
+        let mut errors = Vec::new();
+        validate_and_record_effect_impl(
+            "H",
+            "AsyncEff",
+            &HashMap::new(),
+            &[
+                (
+                    "sync_op".to_string(),
+                    "H__AsyncEff__sync_op".to_string(),
+                    async_for_sync,
+                    Span::new(50, 70),
+                ),
+                (
+                    "async_op".to_string(),
+                    "H__AsyncEff__async_op".to_string(),
+                    sync_for_async,
+                    Span::new(75, 95),
+                ),
+            ],
+            Span::new(45, 100),
+            &mut env,
+            &mut errors,
+            true,
+        );
+        assert_eq!(errors.len(), 2, "expected 2 errors, got {:?}", errors);
+        assert!(errors.iter().all(|d| d.code == "E0501"));
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.span == Span::new(50, 70)
+                    && d.secondary_spans.iter().any(|s| s.span == Span::new(10, 20))),
+            "expected async-for-sync E0501 with secondary span on sync_op, got {:?}",
+            errors
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.span == Span::new(75, 95)
+                    && d.secondary_spans.iter().any(|s| s.span == Span::new(22, 35))),
+            "expected sync-for-async E0501 with secondary span on async_op, got {:?}",
+            errors
+        );
+
+        // Matching sync and async ops must succeed cleanly.
+        let ok_sync = mk_sig("OkH__AsyncEff__sync_op", false, vec![], Type::I64);
+        let mut ok_async = mk_sig("OkH__AsyncEff__async_op", false, vec![], Type::I64);
+        ok_async.is_async = true;
+        let mut ok_errors = Vec::new();
+        validate_and_record_effect_impl(
+            "OkH",
+            "AsyncEff",
+            &HashMap::new(),
+            &[
+                (
+                    "sync_op".to_string(),
+                    "OkH__AsyncEff__sync_op".to_string(),
+                    ok_sync,
+                    Span::new(110, 120),
+                ),
+                (
+                    "async_op".to_string(),
+                    "OkH__AsyncEff__async_op".to_string(),
+                    ok_async,
+                    Span::new(125, 135),
+                ),
+            ],
+            Span::new(105, 140),
+            &mut env,
+            &mut ok_errors,
+            true,
+        );
+        assert!(
+            ok_errors.is_empty(),
+            "matching sync/async effect impl should succeed, got {:?}",
+            ok_errors
+        );
     }
 
     #[test]

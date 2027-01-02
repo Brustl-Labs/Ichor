@@ -3077,22 +3077,25 @@ impl<'a> MirBuilder<'a> {
                             {
                                 let mut call_args = Vec::with_capacity(lowered.len() + 1);
                                 if method_info.has_self {
+                                    assert!(
+                                        method_info.self_by_ref,
+                                        "MIR soundness invariant violated: by-value `self` effect method `{}::{}` on `{}` must be rejected by typeck",
+                                        eff_name,
+                                        op_name,
+                                        active.handler_type
+                                    );
                                     if let Some(lid) = active.local_id {
                                         if active.is_ref {
-                                            if method_info.self_by_ref {
-                                                assert!(
-                                                    !method_info.self_mutable
-                                                        || active.is_mutable_ref,
-                                                    "MIR soundness invariant violated: immutable `&{}` handler passed to `&mut self` effect method `{}::{}`",
-                                                    active.handler_type,
-                                                    eff_name,
-                                                    op_name
-                                                );
-                                                call_args.push(Operand::Copy(Place::Local(lid)));
-                                            } else {
-                                                call_args.push(Operand::Copy(Place::Deref(lid)));
-                                            }
-                                        } else if method_info.self_by_ref {
+                                            assert!(
+                                                !method_info.self_mutable
+                                                    || active.is_mutable_ref,
+                                                "MIR soundness invariant violated: immutable `&{}` handler passed to `&mut self` effect method `{}::{}`",
+                                                active.handler_type,
+                                                eff_name,
+                                                op_name
+                                            );
+                                            call_args.push(Operand::Copy(Place::Local(lid)));
+                                        } else {
                                             let ref_ty = Type::Ref {
                                                 mutable: method_info.self_mutable,
                                                 inner: Box::new(Type::Struct(
@@ -3108,11 +3111,9 @@ impl<'a> MirBuilder<'a> {
                                                 },
                                             ));
                                             call_args.push(Operand::Copy(Place::Local(ref_tmp)));
-                                        } else {
-                                            call_args.push(Operand::Copy(Place::Local(lid)));
                                         }
                                     } else {
-                                        // ZST handler whose method explicitly took `self`/`&self`/`&mut self`
+                                        // ZST handler whose method explicitly took `&self`/`&mut self`
                                         let zst_ty = Type::Struct(active.handler_type.clone());
                                         let zst_tmp = self.alloc_temp(zst_ty.clone());
                                         self.push_stmt(MirStmt::Assign(
@@ -3122,23 +3123,19 @@ impl<'a> MirBuilder<'a> {
                                                 fields: Vec::new(),
                                             },
                                         ));
-                                        if method_info.self_by_ref {
-                                            let ref_ty = Type::Ref {
+                                        let ref_ty = Type::Ref {
+                                            mutable: method_info.self_mutable,
+                                            inner: Box::new(zst_ty),
+                                        };
+                                        let ref_tmp = self.alloc_temp(ref_ty);
+                                        self.push_stmt(MirStmt::Assign(
+                                            Place::Local(ref_tmp),
+                                            Rvalue::Ref {
                                                 mutable: method_info.self_mutable,
-                                                inner: Box::new(zst_ty),
-                                            };
-                                            let ref_tmp = self.alloc_temp(ref_ty);
-                                            self.push_stmt(MirStmt::Assign(
-                                                Place::Local(ref_tmp),
-                                                Rvalue::Ref {
-                                                    mutable: method_info.self_mutable,
-                                                    place: Place::Local(zst_tmp),
-                                                },
-                                            ));
-                                            call_args.push(Operand::Copy(Place::Local(ref_tmp)));
-                                        } else {
-                                            call_args.push(Operand::Copy(Place::Local(zst_tmp)));
-                                        }
+                                                place: Place::Local(zst_tmp),
+                                            },
+                                        ));
+                                        call_args.push(Operand::Copy(Place::Local(ref_tmp)));
                                     }
                                 }
                                 call_args.extend(lowered);

@@ -1,0 +1,26 @@
+// category: effect-safety
+// description: Implementing an effect operation with a by-value self receiver must emit E0501
+// expect-error: E0501
+// expect-substring: by value
+
+effect Consumer {
+    fn consume() -> i64
+}
+
+struct OwnedHandler {
+    val: i64,
+}
+
+impl Consumer for OwnedHandler {
+    fn consume(self) -> i64 {
+        self.val
+    }
+}
+
+fn main() {
+    let h = OwnedHandler { val: 42 };
+    provide Consumer = &h {
+        let _ = Consumer::consume();
+        let _ = Consumer::consume();
+    }
+}

@@ -1,0 +1,24 @@
+// category: effect-safety
+// description: Implementing an effect operation declaring &i64 with a &mut i64 parameter must emit E0501
+// expect-error: E0501
+// expect-substring: parameter type mismatch
+
+effect Reader {
+    fn read(x: &i64)
+}
+
+struct MutHandler {}
+
+impl Reader for MutHandler {
+    fn read(&self, x: &mut i64) {
+        *x = 99;
+    }
+}
+
+fn main() {
+    let v: i64 = 1;
+    let h = MutHandler {};
+    provide Reader = h {
+        Reader::read(&v);
+    }
+}
