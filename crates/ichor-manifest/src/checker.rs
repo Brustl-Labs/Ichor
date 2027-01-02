@@ -67,6 +67,7 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
             | "ichor_rt_memmem"
             | "ichor_rt_memmem_ci"
             | "ichor_rt_count_byte"
+            | "ichor_rt_parse_f64"
     ) {
         return None;
     }
@@ -1268,6 +1269,7 @@ mod tests {
             "ichor_rt_memmem",
             "ichor_rt_memmem_ci",
             "ichor_rt_count_byte",
+            "ichor_rt_parse_f64",
         ];
         for name in pure_helpers {
             assert_eq!(

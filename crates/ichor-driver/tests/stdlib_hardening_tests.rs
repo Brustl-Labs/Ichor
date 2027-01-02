@@ -893,6 +893,27 @@ fn ok_f64_near(r: Result<f64, ParseNumError>, expected: f64) -> bool {{
     }}
 }}
 
+fn ok_f64_exact(r: Result<f64, ParseNumError>, expected: f64) -> bool {{
+    match r {{
+        Result::Ok(v) => v == expected,
+        Result::Err(_) => false,
+    }}
+}}
+
+fn ok_f64_neg_zero(r: Result<f64, ParseNumError>) -> bool {{
+    match r {{
+        Result::Ok(v) => v == 0.0 && (1.0 / v) < 0.0,
+        Result::Err(_) => false,
+    }}
+}}
+
+fn ok_f64_pos_zero(r: Result<f64, ParseNumError>) -> bool {{
+    match r {{
+        Result::Ok(v) => v == 0.0 && (1.0 / v) > 0.0,
+        Result::Err(_) => false,
+    }}
+}}
+
 fn main() {{
     let mut ok = 1;
 
@@ -934,14 +955,25 @@ fn main() {{
     if err_u64(parse_u64_radix("10", 37)) != 2 {{ ok = 0; }}
     if err_u64(parse_u64_radix("-1", 10)) != 5 {{ ok = 0; }}
 
-    // parse_f64: normal, underscores, scientific, edge cases, >1024 rejection, NaN rejection
+    // parse_f64: normal, underscores, scientific, exact IEEE-754, sign bits, >1024 rejection, NaN/inf/hex rejection
     if !ok_f64_near(parse_f64("3.14_159"), 3.14159) {{ ok = 0; }}
-    if !ok_f64_near(parse_f64("  -2.5E+2 "), -250.0) {{ ok = 0; }}
-    if !ok_f64_near(parse_f64("1.5e-3"), 0.0015) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("3.14_159"), 3.14159) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("  -2.5E+2 "), -250.0) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("1.5e-3"), 0.0015) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("3.141592653589793"), 3.141592653589793) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("9007199254740993.0"), 9007199254740992.0) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("1.7976931348623157e308"), 1.7976931348623157e308) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("1e308"), 1e308) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("2.2250738585072014e-308"), 2.2250738585072014e-308) {{ ok = 0; }}
+    if !ok_f64_exact(parse_f64("5e-324"), 5e-324) {{ ok = 0; }}
+    if !ok_f64_neg_zero(parse_f64("-0.0")) {{ ok = 0; }}
+    if !ok_f64_neg_zero(parse_f64("-1e-400")) {{ ok = 0; }}
+    if !ok_f64_pos_zero(parse_f64("0.0")) {{ ok = 0; }}
     if err_f64(parse_f64("")) != 1 {{ ok = 0; }}
     if err_f64(parse_f64("NaN")) != 6 {{ ok = 0; }}
     if err_f64(parse_f64("nan")) != 6 {{ ok = 0; }}
     if err_f64(parse_f64("inf")) != 6 {{ ok = 0; }}
+    if err_f64(parse_f64("0x1p4")) != 6 {{ ok = 0; }}
     if err_f64(parse_f64("1e")) != 6 {{ ok = 0; }}
     if err_f64(parse_f64("12abc")) != 6 {{ ok = 0; }}
     if err_f64(parse_f64("{long_digits}")) != 6 {{ ok = 0; }}

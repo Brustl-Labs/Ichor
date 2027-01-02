@@ -50,6 +50,7 @@ extern "C" {
     fn ichor_rt_last_errno() -> i64;
     fn ichor_rt_set_last_errno(err: i64);
     fn ichor_rt_clock_monotonic(secs_out: u64, nanos_out: u64) -> i64;
+    fn ichor_rt_parse_f64(ptr: u64, len: i64, out_val: u64) -> i64;
 
     fn ichor_rt_dir_open(path_ptr: u64, path_len: i64) -> u64;
     fn ichor_rt_dir_next(dir_handle: u64, name_buf: u64, name_cap: i64, type_out: u64) -> i64;

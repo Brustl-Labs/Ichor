@@ -276,6 +276,47 @@ fn test_json_floats_and_scientific() -> i64 {
     let p4 = json_parse_f64(&bytes_mut_as_slice(&bad_num.buf));
     if p4.found || p4.err != json_err_number() || p4.err_pos != 1 { return 150; }
 
+    // Exact IEEE-754 precision, halfway tie-to-even rounding, boundary values, and -0.0 sign bit
+    let s_pi = slice_from_raw(str_ptr("3.141592653589793"), str_len("3.141592653589793"));
+    let p_pi = json_parse_f64(&s_pi);
+    if !p_pi.found || p_pi.value != 3.141592653589793 { return 151; }
+
+    let s_half = slice_from_raw(str_ptr("9007199254740993.0"), str_len("9007199254740993.0"));
+    let p_half = json_parse_f64(&s_half);
+    if !p_half.found || p_half.value != 9007199254740992.0 { return 152; }
+
+    let s_max = slice_from_raw(str_ptr("1.7976931348623157e308"), str_len("1.7976931348623157e308"));
+    let p_max = json_parse_f64(&s_max);
+    if !p_max.found || p_max.value != 1.7976931348623157e308 { return 153; }
+
+    let s_e308 = slice_from_raw(str_ptr("1e308"), str_len("1e308"));
+    let p_e308 = json_parse_f64(&s_e308);
+    if !p_e308.found || p_e308.value != 1e308 { return 154; }
+
+    let s_min_pos = slice_from_raw(
+        str_ptr("2.2250738585072014e-308"),
+        str_len("2.2250738585072014e-308")
+    );
+    let p_min_pos = json_parse_f64(&s_min_pos);
+    if !p_min_pos.found || p_min_pos.value != 2.2250738585072014e-308 { return 155; }
+
+    let s_sub = slice_from_raw(str_ptr("5e-324"), str_len("5e-324"));
+    let p_sub = json_parse_f64(&s_sub);
+    if !p_sub.found || p_sub.value != 5e-324 { return 156; }
+
+    let s_neg_zero = slice_from_raw(str_ptr("-0.0"), str_len("-0.0"));
+    let p_neg_zero = json_parse_f64(&s_neg_zero);
+    if !p_neg_zero.found || p_neg_zero.value != 0.0 || (1.0 / p_neg_zero.value) >= 0.0 { return 157; }
+
+    let s_neg_under = slice_from_raw(str_ptr("-1e-400"), str_len("-1e-400"));
+    let p_neg_under = json_parse_f64(&s_neg_under);
+    if !p_neg_under.found || p_neg_under.value != 0.0 || (1.0 / p_neg_under.value) >= 0.0 { return 158; }
+
+    // Overflow to Infinity must be rejected as json_err_number()
+    let s_ovf = slice_from_raw(str_ptr("1e400"), str_len("1e400"));
+    let p_ovf = json_parse_f64(&s_ovf);
+    if p_ovf.found || p_ovf.err != json_err_number() { return 159; }
+
     json_writer_free(w);
     bytes_mut_free(f1_buf.buf);
     bytes_mut_free(f2_buf.buf);
