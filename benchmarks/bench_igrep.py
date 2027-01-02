@@ -68,9 +68,9 @@ def select_bgrep_platform_key() -> str:
     if sys_name == "linux" and mach in ("aarch64", "arm64"):
         return "linux-arm64"
     if sys_name == "darwin" and mach in ("aarch64", "arm64"):
-        return "darwin-arm64"
+        return "macos-arm64"
     if sys_name == "darwin" and mach in ("x86_64", "amd64"):
-        return "darwin-x64"
+        return "macos-x64"
     raise RuntimeError(f"Unsupported host platform for bgrep download: {sys_name}/{mach}")
 
 
