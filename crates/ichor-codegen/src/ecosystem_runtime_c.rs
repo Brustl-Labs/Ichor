@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::Type;
+use ichor_ir_types::Type;
 
 use crate::linker::{find_c_driver, find_in_path, TargetPlatform};
 use crate::{parse_target_feature, SanitizerMode, TargetConfig};

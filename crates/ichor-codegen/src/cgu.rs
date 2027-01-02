@@ -191,7 +191,7 @@ pub fn partition_functions_contiguous(
 mod tests {
     use super::*;
     use ichor_mir::{BasicBlock, MirStmt, Terminator};
-    use ichor_typeck::Type;
+    use ichor_ir_types::Type;
 
     fn make_dummy_fn(name: &str, num_blocks: usize, stmts_per_block: usize) -> MirFunction {
         let blocks = (0..num_blocks)

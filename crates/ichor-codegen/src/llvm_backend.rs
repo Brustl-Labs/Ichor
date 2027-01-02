@@ -3,10 +3,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_ir_types::{BinaryOp, StructInfo, Type, UnaryOp};
 use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::{StructInfo, Type};
 
 use crate::{parse_target_feature, LtoMode, PgoMode, TargetConfig};
 
@@ -47,15 +46,7 @@ pub fn generate_llvm_ir_for_target(
     generate_llvm_ir_for_cgu_target(mir, target, overflow_checks, 0, 1, &all_indices, arch, os)
 }
 
-/// Returns true if a type is passed/returned via pointer/sret in the uniform Ichor ABI.
-/// Including `Type::Simd` guarantees identical SysV ABI across multiversioned ISA clones
-/// (e.g., baseline SSE2 vs AVX2), while SROA promotes all local vectors to YMM/XMM registers.
-pub(crate) fn is_aggregate(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Struct(_) | Type::Enum(_) | Type::Array { .. } | Type::Simd { .. }
-    )
-}
+pub(crate) use crate::is_aggregate;
 
 pub fn generate_llvm_ir(mir: &MirProgram) -> String {
     generate_llvm_ir_with_options(mir, &TargetConfig::default(), false)
@@ -471,8 +462,8 @@ fn generate_llvm_ir_for_cgu_target_with_exports(
     let mut str_globals: Vec<String> = Vec::new();
     let mut next_str_id: usize = 0;
 
-    let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
-    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir) || needs_sys;
+    let needs_sys = crate::program_uses_sys_intrinsics(mir);
+    let needs_rt = crate::program_uses_rt_bridge(mir) || needs_sys;
 
     let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
     let has_cpu_feature_query = mir.functions.iter().any(|f| {
@@ -511,7 +502,7 @@ fn generate_llvm_ir_for_cgu_target_with_exports(
     for s in &mir.structs {
         let sl = mir.layouts.get(&s.name);
         let is_packed = sl
-            .map(|l| l.repr == ichor_ast::ReprKind::Packed)
+            .map(|l| l.repr == ichor_ir_types::ReprKind::Packed)
             .unwrap_or(false);
         let (open_brace, close_brace) = if is_packed { ("<{ ", " }>") } else { ("{ ", " }") };
         let _ = write!(out, "%struct.{} = type {}", s.name, open_brace);
@@ -5650,7 +5641,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::StructInit { name, fields } => {
                 if let Some(sl) = self.mir.layouts.get(name).cloned() {
-                    let is_packed = sl.repr == ichor_ast::ReprKind::Packed;
+                    let is_packed = sl.repr == ichor_ir_types::ReprKind::Packed;
                     for (fname, fop) in fields {
                         if let Some((idx, fl)) = sl
                             .fields
@@ -6170,7 +6161,7 @@ impl<'a> FnEmitter<'a> {
                     .mir
                     .layouts
                     .get(struct_name)
-                    .map(|sl| sl.repr == ichor_ast::ReprKind::Packed)
+                    .map(|sl| sl.repr == ichor_ir_types::ReprKind::Packed)
                     .unwrap_or(false)
                 {
                     1
@@ -7070,7 +7061,7 @@ mod tests {
             "Pair".to_string(),
             StructLayout {
                 name: "Pair".to_string(),
-                repr: ichor_ast::ReprKind::default(),
+                repr: ichor_ir_types::ReprKind::default(),
                 explicit_align: None,
                 layout_soa: false,
                 size: 16,

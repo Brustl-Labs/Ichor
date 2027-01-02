@@ -9,7 +9,7 @@ description = "Host-language property-based testing harness, generators, shrinki
 ichor-span = { path = "../ichor-span" }
 ichor-lexer = { path = "../ichor-lexer" }
 ichor-ast = { path = "../ichor-ast" }
-ichor-driver = { path = "../ichor-driver" }
+ichor-driver = { path = "../ichor-driver", default-features = false, features = ["backend-c"] }
 
 [dev-dependencies]
 ichor-std = { path = "../ichor-std" }

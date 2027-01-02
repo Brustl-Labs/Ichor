@@ -1,32 +1,41 @@
+#[cfg(feature = "backend-c")]
 pub mod c_backend;
 pub mod c_runtime_cache;
 pub mod cgu;
+#[cfg(feature = "backend-cranelift")]
 pub mod cranelift_backend;
 pub mod ecosystem_runtime_c;
 pub mod exec;
 pub mod linker;
+#[cfg(feature = "backend-llvm")]
 pub mod llvm_backend;
 pub mod std_runtime_c;
 pub mod rt_bridge_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
+#[cfg(feature = "backend-native")]
 pub mod x86_64_backend;
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "backend-native")]
 use std::time::Instant;
 
-use ichor_mir::MirProgram;
+use ichor_ir_types::Type;
+use ichor_mir::{MirProgram, MirStmt};
 use ichor_span::{Diagnostic, Span};
 
+#[cfg(feature = "backend-c")]
 pub use c_backend::compile_module_to_object_via_c;
+#[cfg(feature = "backend-cranelift")]
 pub use cranelift_backend::{
     compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift,
-    link_objects_via_cranelift_with_runtimes, ExternalFnSig,
+    link_objects_via_cranelift_with_runtimes,
 };
 pub use exec::{
     command_output, command_spawn, command_status, is_etxtbsy, retry_on_etxtbsy, ExecCommandExt,
     DEFAULT_ETXTBSY_MAX_ATTEMPTS,
 };
+#[cfg(feature = "backend-native")]
 pub use x86_64_backend::{
     compile_module_artifact, is_host_supported as native_host_supported,
     is_supported_target_arch_os as native_supports_target_arch_os, link_module_artifacts,
@@ -40,6 +49,117 @@ pub use linker::{
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
     TargetPlatform, LINKER_ENV_VAR,
 };
+
+/// Signature of a user function defined in another compilation unit (module)
+/// that may be called via `Linkage::Import` from an object compilation unit.
+#[derive(Debug, Clone)]
+pub struct ExternalFnSig {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+}
+
+/// Returns true if a type is passed/returned via pointer/sret in the uniform Ichor ABI.
+/// Including `Type::Simd` guarantees identical SysV ABI across multiversioned ISA clones
+/// (e.g., baseline SSE2 vs AVX2), while SROA promotes all local vectors to YMM/XMM registers.
+#[cfg_attr(
+    not(any(feature = "backend-llvm", feature = "backend-cranelift")),
+    allow(dead_code)
+)]
+pub(crate) fn is_aggregate(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Struct(_) | Type::Enum(_) | Type::Array { .. } | Type::Simd { .. }
+    )
+}
+
+pub(crate) fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("sys_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for l in &func.locals {
+            if matches!(&l.ty, Type::Struct(n) if Type::is_lock_guard_struct(n)) {
+                return true;
+            }
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("sync_") || callee.starts_with("task_rt_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn program_uses_mem_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("mem_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
+    mir.extern_fns.iter().any(|e| e.name.starts_with("ichor_rt_"))
+}
+
+pub(crate) fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("eco_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns a structured `E0400` diagnostic when a codegen backend disabled at compile time is selected.
+pub fn disabled_backend_error(backend: Backend) -> Diagnostic {
+    let (name, feature) = match backend {
+        Backend::Native => ("native", "backend-native"),
+        Backend::Cranelift => ("cranelift", "backend-cranelift"),
+        Backend::Llvm => ("llvm", "backend-llvm"),
+        Backend::C => ("c", "backend-c"),
+        Backend::Auto => ("auto", "default"),
+    };
+    Diagnostic::error(
+        "E0400",
+        format!(
+            "codegen backend `{}` is disabled in this build; rebuild with Cargo feature `{}` enabled",
+            name, feature
+        ),
+        Span::dummy(),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -359,22 +479,42 @@ pub struct CodegenResult {
     pub linker_warning: Option<String>,
 }
 
+#[cfg(feature = "backend-c")]
 pub fn emit_c_source(mir: &MirProgram) -> String {
     c_backend::generate_c(mir)
 }
 
+#[cfg(feature = "backend-c")]
 pub fn emit_c_source_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
     c_backend::generate_c_with_options(mir, overflow_checks)
 }
 
+pub fn try_emit_c_source_with_options(
+    mir: &MirProgram,
+    overflow_checks: bool,
+) -> Result<String, Diagnostic> {
+    #[cfg(feature = "backend-c")]
+    {
+        Ok(c_backend::generate_c_with_options(mir, overflow_checks))
+    }
+    #[cfg(not(feature = "backend-c"))]
+    {
+        let _ = (mir, overflow_checks);
+        Err(disabled_backend_error(Backend::C))
+    }
+}
+
+#[cfg(feature = "backend-llvm")]
 pub fn emit_llvm_ir(mir: &MirProgram) -> String {
     llvm_backend::generate_llvm_ir_with_target(mir, &TargetConfig::default())
 }
 
+#[cfg(feature = "backend-llvm")]
 pub fn emit_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
     llvm_backend::generate_llvm_ir_with_target(mir, target)
 }
 
+#[cfg(feature = "backend-llvm")]
 pub fn emit_llvm_ir_with_options(
     mir: &MirProgram,
     target: &TargetConfig,
@@ -383,8 +523,36 @@ pub fn emit_llvm_ir_with_options(
     llvm_backend::generate_llvm_ir_with_options(mir, target, overflow_checks)
 }
 
+pub fn try_emit_llvm_ir_with_options(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+) -> Result<String, Diagnostic> {
+    #[cfg(feature = "backend-llvm")]
+    {
+        Ok(llvm_backend::generate_llvm_ir_with_options(
+            mir,
+            target,
+            overflow_checks,
+        ))
+    }
+    #[cfg(not(feature = "backend-llvm"))]
+    {
+        let _ = (mir, target, overflow_checks);
+        Err(disabled_backend_error(Backend::Llvm))
+    }
+}
+
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
-    cranelift_backend::emit_clif_ir(mir, opt_level)
+    #[cfg(feature = "backend-cranelift")]
+    {
+        cranelift_backend::emit_clif_ir(mir, opt_level)
+    }
+    #[cfg(not(feature = "backend-cranelift"))]
+    {
+        let _ = (mir, opt_level);
+        Err(disabled_backend_error(Backend::Cranelift))
+    }
 }
 
 pub fn emit_clif_ir_with_options(
@@ -392,7 +560,15 @@ pub fn emit_clif_ir_with_options(
     opt_level: u8,
     overflow_checks: bool,
 ) -> Result<String, Diagnostic> {
-    cranelift_backend::emit_clif_ir_with_options(mir, opt_level, overflow_checks)
+    #[cfg(feature = "backend-cranelift")]
+    {
+        cranelift_backend::emit_clif_ir_with_options(mir, opt_level, overflow_checks)
+    }
+    #[cfg(not(feature = "backend-cranelift"))]
+    {
+        let _ = (mir, opt_level, overflow_checks);
+        Err(disabled_backend_error(Backend::Cranelift))
+    }
 }
 
 fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
@@ -403,11 +579,11 @@ fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
         if f.multiversion.is_some() {
             return true;
         }
-        if matches!(f.return_type, ichor_typeck::Type::Simd { .. }) {
+        if matches!(f.return_type, Type::Simd { .. }) {
             return true;
         }
         for l in &f.locals {
-            if matches!(l.ty, ichor_typeck::Type::Simd { .. }) {
+            if matches!(l.ty, Type::Simd { .. }) {
                 return true;
             }
         }
@@ -441,61 +617,190 @@ pub fn select_backend_for_target(
     arch: &str,
     os: &str,
 ) -> Result<Backend, Diagnostic> {
+    let _ = (arch, os);
     match options.backend {
         Backend::Native => {
-            x86_64_backend::validate_target_for_arch_os(arch, os)?;
-            if options.sanitizer.is_enabled() {
-                return Err(Diagnostic::error(
-                    "E0414",
-                    format!(
-                        "native backend does not support sanitizer `{}`; use `--backend=c` or `--backend=auto`",
-                        options.sanitizer.as_str()
-                    ),
-                    Span::dummy(),
-                ));
+            #[cfg(not(feature = "backend-native"))]
+            {
+                Err(disabled_backend_error(Backend::Native))
             }
-            if !options.link_options.is_empty() {
-                return Err(Diagnostic::error(
-                    "E0415",
-                    "native backend emits standalone ELF64 binaries without external linking; use `--backend=auto`, `--backend=c`, `--backend=cranelift`, or `--backend=llvm` when passing `-l`/`-L`/`--link-arg`",
-                    Span::dummy(),
-                ));
+            #[cfg(feature = "backend-native")]
+            {
+                x86_64_backend::validate_target_for_arch_os(arch, os)?;
+                if options.sanitizer.is_enabled() {
+                    return Err(Diagnostic::error(
+                        "E0414",
+                        format!(
+                            "native backend does not support sanitizer `{}`; use `--backend=c` or `--backend=auto`",
+                            options.sanitizer.as_str()
+                        ),
+                        Span::dummy(),
+                    ));
+                }
+                if !options.link_options.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E0415",
+                        "native backend emits standalone ELF64 binaries without external linking; use `--backend=auto`, `--backend=c`, `--backend=cranelift`, or `--backend=llvm` when passing `-l`/`-L`/`--link-arg`",
+                        Span::dummy(),
+                    ));
+                }
+                Ok(Backend::Native)
             }
-            Ok(Backend::Native)
         }
         Backend::Cranelift => {
             if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
-                Ok(Backend::C)
+                #[cfg(feature = "backend-c")]
+                {
+                    Ok(Backend::C)
+                }
+                #[cfg(not(feature = "backend-c"))]
+                {
+                    Err(disabled_backend_error(Backend::C))
+                }
             } else {
-                Ok(Backend::Cranelift)
+                #[cfg(feature = "backend-cranelift")]
+                {
+                    Ok(Backend::Cranelift)
+                }
+                #[cfg(not(feature = "backend-cranelift"))]
+                {
+                    Err(disabled_backend_error(Backend::Cranelift))
+                }
             }
         }
         Backend::Llvm => {
             if options.sanitizer.is_enabled() {
-                Ok(Backend::C)
+                #[cfg(feature = "backend-c")]
+                {
+                    Ok(Backend::C)
+                }
+                #[cfg(not(feature = "backend-c"))]
+                {
+                    Err(disabled_backend_error(Backend::C))
+                }
             } else {
-                Ok(Backend::Llvm)
+                #[cfg(feature = "backend-llvm")]
+                {
+                    Ok(Backend::Llvm)
+                }
+                #[cfg(not(feature = "backend-llvm"))]
+                {
+                    Err(disabled_backend_error(Backend::Llvm))
+                }
             }
         }
-        Backend::C => Ok(Backend::C),
+        Backend::C => {
+            #[cfg(feature = "backend-c")]
+            {
+                Ok(Backend::C)
+            }
+            #[cfg(not(feature = "backend-c"))]
+            {
+                Err(disabled_backend_error(Backend::C))
+            }
+        }
         Backend::Auto => {
             if options.sanitizer.is_enabled() {
-                Ok(Backend::C)
-            } else if program_requires_llvm(mir, &options.target) || options.opt_level >= 3 {
-                Ok(Backend::Llvm)
-            } else if uses_c_runtime_intrinsics(mir) {
-                Ok(Backend::C)
-            } else if options.opt_level == 0 {
+                #[cfg(feature = "backend-c")]
+                {
+                    return Ok(Backend::C);
+                }
+                #[cfg(not(feature = "backend-c"))]
+                {
+                    return Err(disabled_backend_error(Backend::C));
+                }
+            }
+            let requires_llvm = program_requires_llvm(mir, &options.target);
+            if requires_llvm || options.opt_level >= 3 {
+                #[cfg(feature = "backend-llvm")]
+                {
+                    return Ok(Backend::Llvm);
+                }
+                #[cfg(not(feature = "backend-llvm"))]
+                {
+                    if requires_llvm {
+                        return Err(disabled_backend_error(Backend::Llvm));
+                    }
+                    #[cfg(feature = "backend-c")]
+                    {
+                        return Ok(Backend::C);
+                    }
+                    #[cfg(all(not(feature = "backend-c"), feature = "backend-cranelift"))]
+                    {
+                        return Ok(Backend::Cranelift);
+                    }
+                    #[cfg(not(any(feature = "backend-c", feature = "backend-cranelift")))]
+                    {
+                        return Err(disabled_backend_error(Backend::Llvm));
+                    }
+                }
+            }
+            if uses_c_runtime_intrinsics(mir) {
+                #[cfg(feature = "backend-c")]
+                {
+                    return Ok(Backend::C);
+                }
+                #[cfg(not(feature = "backend-c"))]
+                {
+                    return Err(disabled_backend_error(Backend::C));
+                }
+            }
+            if options.opt_level == 0 {
+                #[cfg(feature = "backend-native")]
                 if options.link_options.is_empty()
                     && x86_64_backend::is_supported_target_arch_os(arch, os)
                     && x86_64_backend::supports_program_mir(mir)
                 {
-                    Ok(Backend::Native)
-                } else {
-                    Ok(Backend::Cranelift)
+                    return Ok(Backend::Native);
                 }
-            } else {
+                #[cfg(feature = "backend-cranelift")]
+                {
+                    return Ok(Backend::Cranelift);
+                }
+                #[cfg(all(not(feature = "backend-cranelift"), feature = "backend-c"))]
+                {
+                    return Ok(Backend::C);
+                }
+                #[cfg(all(
+                    not(feature = "backend-cranelift"),
+                    not(feature = "backend-c"),
+                    feature = "backend-llvm"
+                ))]
+                {
+                    return Ok(Backend::Llvm);
+                }
+                #[cfg(not(any(
+                    feature = "backend-cranelift",
+                    feature = "backend-c",
+                    feature = "backend-llvm"
+                )))]
+                {
+                    return Err(disabled_backend_error(Backend::Auto));
+                }
+            }
+            #[cfg(feature = "backend-c")]
+            {
                 Ok(Backend::C)
+            }
+            #[cfg(all(not(feature = "backend-c"), feature = "backend-llvm"))]
+            {
+                Ok(Backend::Llvm)
+            }
+            #[cfg(all(
+                not(feature = "backend-c"),
+                not(feature = "backend-llvm"),
+                feature = "backend-cranelift"
+            ))]
+            {
+                Ok(Backend::Cranelift)
+            }
+            #[cfg(not(any(
+                feature = "backend-c",
+                feature = "backend-llvm",
+                feature = "backend-cranelift"
+            )))]
+            {
+                Err(disabled_backend_error(Backend::Auto))
             }
         }
     }
@@ -522,116 +827,146 @@ pub fn compile_to_executable(
     )?;
 
     let overflow_checks = options.overflow_checks_enabled();
+    let _ = (&explicit_resolved, output_path, overflow_checks);
 
     match chosen {
         Backend::Native => {
-            if c_backend::program_uses_eco_intrinsics(mir) {
+            #[cfg(feature = "backend-native")]
+            {
+                if program_uses_eco_intrinsics(mir) {
+                    let resolved = match explicit_resolved {
+                        Some(r) => r,
+                        None => resolve_linker(None)?,
+                    };
+                    emit_fallback_warning_once(&resolved);
+                    let (codegen_us, link_us) = x86_64_backend::compile_native_with_eco(
+                        mir,
+                        output_path,
+                        overflow_checks,
+                        &resolved,
+                        options.sanitizer,
+                    )?;
+                    Ok(CodegenResult {
+                        backend: Backend::Native,
+                        codegen_us,
+                        link_us,
+                        linker_used: Some(resolved.display_name),
+                        linker_warning: resolved.fallback_warning,
+                    })
+                } else {
+                    let t = Instant::now();
+                    x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
+                    Ok(CodegenResult {
+                        backend: Backend::Native,
+                        codegen_us: t.elapsed().as_micros(),
+                        link_us: 0,
+                        linker_used: Some("native-elf64".to_string()),
+                        linker_warning: None,
+                    })
+                }
+            }
+            #[cfg(not(feature = "backend-native"))]
+            {
+                Err(disabled_backend_error(Backend::Native))
+            }
+        }
+        Backend::Cranelift => {
+            #[cfg(feature = "backend-cranelift")]
+            {
                 let resolved = match explicit_resolved {
                     Some(r) => r,
                     None => resolve_linker(None)?,
                 };
                 emit_fallback_warning_once(&resolved);
-                let (codegen_us, link_us) = x86_64_backend::compile_native_with_eco(
-                    mir,
-                    output_path,
-                    overflow_checks,
-                    &resolved,
-                    options.sanitizer,
-                )?;
+                let (codegen_us, link_us) =
+                    cranelift_backend::compile_via_cranelift_with_link_options(
+                        mir,
+                        output_path,
+                        options.opt_level,
+                        overflow_checks,
+                        &resolved,
+                        &options.link_options,
+                        options.sanitizer,
+                    )?;
                 Ok(CodegenResult {
-                    backend: Backend::Native,
+                    backend: Backend::Cranelift,
                     codegen_us,
                     link_us,
                     linker_used: Some(resolved.display_name),
                     linker_warning: resolved.fallback_warning,
                 })
-            } else {
-                let t = Instant::now();
-                x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
-                Ok(CodegenResult {
-                    backend: Backend::Native,
-                    codegen_us: t.elapsed().as_micros(),
-                    link_us: 0,
-                    linker_used: Some("native-elf64".to_string()),
-                    linker_warning: None,
-                })
+            }
+            #[cfg(not(feature = "backend-cranelift"))]
+            {
+                Err(disabled_backend_error(Backend::Cranelift))
             }
         }
-        Backend::Cranelift => {
-            let resolved = match explicit_resolved {
-                Some(r) => r,
-                None => resolve_linker(None)?,
-            };
-            emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = cranelift_backend::compile_via_cranelift_with_link_options(
-                mir,
-                output_path,
-                options.opt_level,
-                overflow_checks,
-                &resolved,
-                &options.link_options,
-                options.sanitizer,
-            )?;
-            Ok(CodegenResult {
-                backend: Backend::Cranelift,
-                codegen_us,
-                link_us,
-                linker_used: Some(resolved.display_name),
-                linker_warning: resolved.fallback_warning,
-            })
-        }
         Backend::Llvm => {
-            let resolved = match explicit_resolved {
-                Some(r) => r,
-                None => resolve_linker(None)?,
-            };
-            emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = llvm_backend::compile_via_llvm_with_link_options(
-                mir,
-                output_path,
-                options.opt_level,
-                overflow_checks,
-                options.lto,
-                &options.pgo,
-                &options.target,
-                &resolved,
-                options.codegen_units,
-                options.thinlto_cache_dir.as_deref(),
-                &options.link_options,
-                options.sanitizer,
-            )?;
-            Ok(CodegenResult {
-                backend: Backend::Llvm,
-                codegen_us,
-                link_us,
-                linker_used: Some(resolved.display_name),
-                linker_warning: resolved.fallback_warning,
-            })
+            #[cfg(feature = "backend-llvm")]
+            {
+                let resolved = match explicit_resolved {
+                    Some(r) => r,
+                    None => resolve_linker(None)?,
+                };
+                emit_fallback_warning_once(&resolved);
+                let (codegen_us, link_us) = llvm_backend::compile_via_llvm_with_link_options(
+                    mir,
+                    output_path,
+                    options.opt_level,
+                    overflow_checks,
+                    options.lto,
+                    &options.pgo,
+                    &options.target,
+                    &resolved,
+                    options.codegen_units,
+                    options.thinlto_cache_dir.as_deref(),
+                    &options.link_options,
+                    options.sanitizer,
+                )?;
+                Ok(CodegenResult {
+                    backend: Backend::Llvm,
+                    codegen_us,
+                    link_us,
+                    linker_used: Some(resolved.display_name),
+                    linker_warning: resolved.fallback_warning,
+                })
+            }
+            #[cfg(not(feature = "backend-llvm"))]
+            {
+                Err(disabled_backend_error(Backend::Llvm))
+            }
         }
         Backend::C => {
-            let resolved = match explicit_resolved {
-                Some(r) => r,
-                None => resolve_linker(None)?,
-            };
-            emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = c_backend::compile_via_c_with_link_options(
-                mir,
-                output_path,
-                options.opt_level,
-                overflow_checks,
-                &options.target,
-                &resolved,
-                options.sanitizer,
-                options.codegen_units,
-                &options.link_options,
-            )?;
-            Ok(CodegenResult {
-                backend: Backend::C,
-                codegen_us,
-                link_us,
-                linker_used: Some(resolved.display_name),
-                linker_warning: resolved.fallback_warning,
-            })
+            #[cfg(feature = "backend-c")]
+            {
+                let resolved = match explicit_resolved {
+                    Some(r) => r,
+                    None => resolve_linker(None)?,
+                };
+                emit_fallback_warning_once(&resolved);
+                let (codegen_us, link_us) = c_backend::compile_via_c_with_link_options(
+                    mir,
+                    output_path,
+                    options.opt_level,
+                    overflow_checks,
+                    &options.target,
+                    &resolved,
+                    options.sanitizer,
+                    options.codegen_units,
+                    &options.link_options,
+                )?;
+                Ok(CodegenResult {
+                    backend: Backend::C,
+                    codegen_us,
+                    link_us,
+                    linker_used: Some(resolved.display_name),
+                    linker_warning: resolved.fallback_warning,
+                })
+            }
+            #[cfg(not(feature = "backend-c"))]
+            {
+                Err(disabled_backend_error(Backend::C))
+            }
         }
         Backend::Auto => Err(Diagnostic::error(
             "E0400",
@@ -641,16 +976,16 @@ pub fn compile_to_executable(
     }
 }
 
-fn type_needs_c_backend(ty: &ichor_typeck::Type) -> bool {
+fn type_needs_c_backend(ty: &Type) -> bool {
     match ty {
-        ichor_typeck::Type::RawPtr { .. }
-        | ichor_typeck::Type::Str
-        | ichor_typeck::Type::FnPtr { .. }
-        | ichor_typeck::Type::Closure { .. } => true,
-        ichor_typeck::Type::Struct(n) if ichor_typeck::Type::is_lock_guard_struct(n) => true,
-        ichor_typeck::Type::Ref { inner, .. }
-        | ichor_typeck::Type::Box(inner)
-        | ichor_typeck::Type::Array { elem: inner, .. } => type_needs_c_backend(inner),
+        Type::RawPtr { .. }
+        | Type::Str
+        | Type::FnPtr { .. }
+        | Type::Closure { .. } => true,
+        Type::Struct(n) if Type::is_lock_guard_struct(n) => true,
+        Type::Ref { inner, .. }
+        | Type::Box(inner)
+        | Type::Array { elem: inner, .. } => type_needs_c_backend(inner),
         _ => false,
     }
 }
@@ -742,13 +1077,13 @@ mod tests {
             functions: vec![ichor_mir::MirFunction {
                 name: "main".to_string(),
                 params: Vec::new(),
-                return_type: ichor_typeck::Type::I64,
+                return_type: Type::I64,
                 multiversion: None,
                 fast_math: false,
                 locals: vec![ichor_mir::LocalDecl {
                     id: 0,
                     name: "_ret".to_string(),
-                    ty: ichor_typeck::Type::I64,
+                    ty: Type::I64,
                     alias: ichor_mir::AliasMeta::default(),
                 }],
                 blocks: vec![ichor_mir::BasicBlock {
@@ -766,7 +1101,7 @@ mod tests {
                 }],
             }],
         };
-        assert!(c_backend::program_uses_eco_intrinsics(&mir));
+        assert!(program_uses_eco_intrinsics(&mir));
         assert!(
             !mir_uses_c_runtime_intrinsics(&mir),
             "eco_* calls must not trigger silent fallback to Backend::C"
@@ -782,23 +1117,20 @@ mod tests {
             functions: vec![ichor_mir::MirFunction {
                 name: "main".to_string(),
                 params: Vec::new(),
-                return_type: ichor_typeck::Type::I64,
+                return_type: Type::I64,
                 multiversion: None,
                 fast_math: false,
                 locals: vec![ichor_mir::LocalDecl {
                     id: 0,
                     name: "_ret".to_string(),
-                    ty: ichor_typeck::Type::I64,
+                    ty: Type::I64,
                     alias: ichor_mir::AliasMeta::default(),
                 }],
                 blocks: vec![ichor_mir::BasicBlock {
                     id: 0,
                     stmts: vec![ichor_mir::MirStmt::Assign(
                         ichor_mir::Place::Local(0),
-                        ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstInt(
-                            42,
-                            ichor_typeck::Type::I64,
-                        )),
+                        ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstInt(42, Type::I64)),
                     )],
                     terminator: ichor_mir::Terminator::Return(Some(
                         ichor_mir::Operand::Copy(ichor_mir::Place::Local(0)),
@@ -810,6 +1142,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-native")]
     #[test]
     fn native_backend_rejects_unsupported_targets_with_e0400() {
         let mir = simple_i64_mir();
@@ -846,6 +1179,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "backend-native", feature = "backend-cranelift"))]
     #[test]
     fn auto_backend_falls_back_to_cranelift_on_non_x86_64_linux() {
         let mir = simple_i64_mir();
@@ -918,6 +1252,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "backend-llvm")]
     #[test]
     fn auto_backend_selects_llvm_for_release_across_all_supported_targets() {
         let mir = simple_i64_mir();
@@ -942,6 +1277,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-native")]
     #[test]
     fn native_backend_option_and_x86_64_errors_use_dedicated_codes() {
         let mir = simple_i64_mir();
@@ -975,5 +1311,71 @@ mod tests {
         assert_eq!(emit_err.code, "E0416");
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
         assert_eq!(emit_err.code, "E0400");
+    }
+
+    #[test]
+    fn disabled_backend_error_reports_clear_e0400_diagnostic() {
+        let err = disabled_backend_error(Backend::Cranelift);
+        assert_eq!(err.code, "E0400");
+        assert!(err.message.contains("cranelift"));
+        assert!(err.message.contains("backend-cranelift"));
+    }
+
+    #[cfg(not(feature = "backend-cranelift"))]
+    #[test]
+    fn disabled_cranelift_backend_returns_e0400_at_runtime() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::Cranelift,
+            ..CodegenOptions::default()
+        };
+        let err = select_backend_for_target(&mir, &opts, "x86_64", "linux")
+            .expect_err("disabled Cranelift backend must fail with E0400");
+        assert_eq!(err.code, "E0400");
+        assert!(err.message.contains("backend-cranelift"));
+        let clif_err = emit_clif_ir(&mir, 0).expect_err("emit_clif_ir must fail when disabled");
+        assert_eq!(clif_err.code, "E0400");
+    }
+
+    #[cfg(not(feature = "backend-native"))]
+    #[test]
+    fn disabled_native_backend_returns_e0400_at_runtime() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::Native,
+            ..CodegenOptions::default()
+        };
+        let err = select_backend_for_target(&mir, &opts, "x86_64", "linux")
+            .expect_err("disabled Native backend must fail with E0400");
+        assert_eq!(err.code, "E0400");
+        assert!(err.message.contains("backend-native"));
+    }
+
+    #[cfg(not(feature = "backend-llvm"))]
+    #[test]
+    fn disabled_llvm_backend_returns_e0400_at_runtime() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::Llvm,
+            ..CodegenOptions::default()
+        };
+        let err = select_backend_for_target(&mir, &opts, "x86_64", "linux")
+            .expect_err("disabled LLVM backend must fail with E0400");
+        assert_eq!(err.code, "E0400");
+        assert!(err.message.contains("backend-llvm"));
+    }
+
+    #[cfg(not(feature = "backend-c"))]
+    #[test]
+    fn disabled_c_backend_returns_e0400_at_runtime() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::C,
+            ..CodegenOptions::default()
+        };
+        let err = select_backend_for_target(&mir, &opts, "x86_64", "linux")
+            .expect_err("disabled C backend must fail with E0400");
+        assert_eq!(err.code, "E0400");
+        assert!(err.message.contains("backend-c"));
     }
 }

@@ -4,10 +4,23 @@ pub mod inspect;
 pub mod scaffold;
 pub mod test_runner;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(any(
+    feature = "backend-native",
+    all(feature = "backend-cranelift", feature = "backend-c")
+))]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(
+    feature = "backend-native",
+    all(feature = "backend-cranelift", feature = "backend-c")
+))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(
+    feature = "backend-native",
+    all(feature = "backend-cranelift", feature = "backend-c")
+))]
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -37,24 +50,34 @@ pub use test_runner::{
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
-    command_output, command_spawn, command_status, compile_module_artifact,
-    compile_module_to_object, compile_module_to_object_via_c, cranelift_supports_mir,
-    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
-    link_module_artifacts_to_file, link_objects_via_cranelift,
-    link_objects_via_cranelift_with_runtimes, mir_uses_c_runtime_intrinsics,
-    native_host_supported, native_supports_mir, native_supports_target_arch_os,
-    parse_target_feature, resolve_linker, retry_on_etxtbsy, select_backend_for_target,
-    validate_native_target, validate_native_target_for_arch_os, Backend,
-    CodegenOptions, CodegenResult, ExecCommandExt, ExternalFnSig, LinkOptions, LinkerKind, LtoMode,
-    NativeModuleArtifact, PgoMode, ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform,
-    DEFAULT_ETXTBSY_MAX_ATTEMPTS, LINKER_ENV_VAR,
+    command_output, command_spawn, command_status, default_link_threads, disabled_backend_error,
+    discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
+    mir_uses_c_runtime_intrinsics, parse_target_feature, resolve_linker, retry_on_etxtbsy,
+    select_backend_for_target, Backend, CodegenOptions, CodegenResult, ExecCommandExt,
+    ExternalFnSig, LinkOptions, LinkerKind, LtoMode, PgoMode, ResolvedLinker, SanitizerMode,
+    TargetConfig, TargetPlatform, DEFAULT_ETXTBSY_MAX_ATTEMPTS, LINKER_ENV_VAR,
+};
+#[cfg(feature = "backend-c")]
+pub use ichor_codegen::compile_module_to_object_via_c;
+#[cfg(feature = "backend-cranelift")]
+pub use ichor_codegen::{
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift,
+    link_objects_via_cranelift_with_runtimes,
+};
+#[cfg(feature = "backend-native")]
+pub use ichor_codegen::{
+    compile_module_artifact, link_module_artifacts_to_file, native_host_supported,
+    native_supports_mir, native_supports_target_arch_os, validate_native_target,
+    validate_native_target_for_arch_os, NativeModuleArtifact,
 };
 pub use ichor_manifest::{
-    active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
-    pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_login, pkg_publish, pkg_remove, pkg_update,
-    pkg_why, toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions,
+    active_toolchain_version, discover_manifest, discover_source_files, format_audit_report,
+    is_ichor_source_path, load_source_file, pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init,
+    pkg_lock, pkg_login, pkg_publish, pkg_remove, pkg_update, pkg_why, toolchain_install,
+    toolchain_pin, toolchain_show, toolchain_verify, validate_source_path, AddOptions,
     BuildSection, CapabilitySet, HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions,
     ResolveOptions, ResolvedPackage, TargetSpec, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+    SOURCE_EXTENSION,
 };
 pub use ichor_query::{
     check_project_incremental, fingerprint_bytes, Fingerprint, FrontendCheckOptions,
@@ -78,65 +101,6 @@ impl Default for CheckOptions {
             max_errors_per_file: DEFAULT_MAX_ERRORS_PER_FILE,
         }
     }
-}
-
-/// Canonical file extension for Ichor source files (`.ichor`).
-pub const SOURCE_EXTENSION: &str = "ichor";
-
-/// Returns `true` if `path` has the required `.ichor` source file extension.
-pub fn is_ichor_source_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext == SOURCE_EXTENSION)
-        .unwrap_or(false)
-}
-
-/// Validates that `path` uses the required `.ichor` extension.
-pub fn validate_source_path(path: &Path) -> Result<(), String> {
-    if is_ichor_source_path(path) {
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid source file `{}`: Ichor source files must use the `.{}` extension",
-            path.display(),
-            SOURCE_EXTENSION
-        ))
-    }
-}
-
-/// Validates the `.ichor` extension and reads the source file from disk.
-pub fn load_source_file(path: &Path) -> Result<String, String> {
-    validate_source_path(path)?;
-    std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
-}
-
-/// Recursively discovers all `.ichor` source files under `root` in deterministic sorted order.
-pub fn discover_source_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    if root.is_file() {
-        validate_source_path(root)?;
-        files.push(root.to_path_buf());
-        return Ok(files);
-    }
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-        let entries = std::fs::read_dir(dir)
-            .map_err(|e| format!("failed to read directory `{}`: {}", dir.display(), e))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| format!("failed to read entry in `{}`: {}", dir.display(), e))?;
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out)?;
-            } else if is_ichor_source_path(&path) {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
-    walk(root, &mut files)?;
-    files.sort();
-    Ok(files)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2964,13 +2928,21 @@ pub(crate) fn compile_file_with_graph(
             resolve_linker(Some(spec.as_str())).map_err(|d| vec![d])?;
         }
         if options.backend == Backend::Native {
-            validate_native_target().map_err(|d| vec![d])?;
+            #[cfg(feature = "backend-native")]
+            {
+                validate_native_target().map_err(|d| vec![d])?;
+            }
+            #[cfg(not(feature = "backend-native"))]
+            {
+                return Err(vec![disabled_backend_error(Backend::Native)]);
+            }
         }
     }
 
     // Module-level incremental cache path for `--dev --cache`:
     // Prefer incremental `native-elf64` (in-process linking, 0ms link) on Linux x86_64
     // when no explicit linker override is set, falling back cleanly to incremental Cranelift `.o`.
+    #[cfg(feature = "backend-native")]
     let can_try_incremental_native = native_host_supported()
         && options.emit == EmitKind::Binary
         && options.cache_dir.is_some()
@@ -2984,20 +2956,35 @@ pub(crate) fn compile_file_with_graph(
         && options.target.target_features.is_empty()
         && (options.backend == Backend::Native
             || (options.backend == Backend::Auto && options.opt_level == 0));
+    #[cfg(not(feature = "backend-native"))]
+    let can_try_incremental_native = false;
 
-    let can_try_incremental_cranelift = options.emit == EmitKind::Binary
-        && options.cache_dir.is_some()
-        && !options.test_mode
-        && !options.sanitizer.is_enabled()
-        && options.lto == LtoMode::None
-        && matches!(options.pgo, PgoMode::None)
-        && (options.backend == Backend::Cranelift
-            || (options.backend == Backend::Auto
-                && options.opt_level == 0
-                && options.target.target_cpu.is_none()
-                && options.target.target_features.is_empty()));
+    let can_try_incremental_cranelift =
+        cfg!(all(feature = "backend-cranelift", feature = "backend-c"))
+            && options.emit == EmitKind::Binary
+            && options.cache_dir.is_some()
+            && !options.test_mode
+            && !options.sanitizer.is_enabled()
+            && options.lto == LtoMode::None
+            && matches!(options.pgo, PgoMode::None)
+            && (options.backend == Backend::Cranelift
+                || (options.backend == Backend::Auto
+                    && options.opt_level == 0
+                    && options.target.target_cpu.is_none()
+                    && options.target.target_features.is_empty()));
 
+    #[cfg_attr(
+        not(any(
+            feature = "backend-native",
+            all(feature = "backend-cranelift", feature = "backend-c")
+        )),
+        allow(unused_mut)
+    )]
     let mut fallback_ast_and_key: Option<(Program, u64)> = None;
+    #[cfg(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    ))]
     if can_try_incremental_native || can_try_incremental_cranelift {
         match try_compile_incremental_dev(
             path,
@@ -3019,6 +3006,11 @@ pub(crate) fn compile_file_with_graph(
             }
         }
     }
+    #[cfg(not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )))]
+    let _ = (can_try_incremental_native, can_try_incremental_cranelift);
 
     let (ast, full_bin_key) = if let Some((fallback_ast, key)) = fallback_ast_and_key {
         (fallback_ast, key)
@@ -3118,7 +3110,8 @@ pub(crate) fn compile_file_with_graph(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
+        let c_code = ichor_codegen::try_emit_c_source_with_options(&mir, overflow_checks)
+            .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -3131,8 +3124,12 @@ pub(crate) fn compile_file_with_graph(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir =
-            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
+        let ll_ir = ichor_codegen::try_emit_llvm_ir_with_options(
+            &mir,
+            &options.target,
+            overflow_checks,
+        )
+        .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -3202,6 +3199,13 @@ pub(crate) fn compile_file_with_graph(
     })
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn is_valid_cached_object(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -3262,6 +3266,13 @@ fn configured_cache_limits() -> (u64, usize) {
     (max_bytes, DEFAULT_CACHE_MAX_ENTRIES)
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn configured_prune_interval() -> u64 {
     std::env::var(CACHE_PRUNE_INTERVAL_ENV_VAR)
         .ok()
@@ -3297,6 +3308,13 @@ fn touch_cache_file(path: &Path) {
 }
 
 /// Updates `mtime` on an already-opened cached file handle only if its `mtime` is older than 60s.
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn touch_open_cache_file_with_meta_if_stale(
     file: &std::fs::File,
     meta: &std::fs::Metadata,
@@ -3459,6 +3477,13 @@ fn prune_cache_dir_with_env(cache_dir: &Path, protected_paths: &[PathBuf]) {
 /// written AND either `ICHOR_CACHE_MAX_BYTES` is explicitly configured, the configurable build
 /// interval (`ICHOR_CACHE_PRUNE_INTERVAL`, default 32) is reached, or the active artifact count
 /// approaches `DEFAULT_CACHE_MAX_ENTRIES`.
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn prune_cache_dir_budgeted(
     cache_dir: &Path,
     protected_paths: &[PathBuf],
@@ -3695,6 +3720,10 @@ pub fn compute_full_bin_cache_key(
     fp.0 ^ fp.1
 }
 
+#[cfg_attr(
+    not(all(feature = "backend-cranelift", feature = "backend-c")),
+    allow(dead_code)
+)]
 fn compute_specialization_object_key(
     build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
@@ -3710,6 +3739,7 @@ fn compute_specialization_object_key(
     h.finish()
 }
 
+#[cfg_attr(not(feature = "backend-native"), allow(dead_code))]
 fn compute_specialization_native_key(
     build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
@@ -3723,6 +3753,13 @@ fn compute_specialization_native_key(
     h.finish()
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn compute_specialization_project_sig_fingerprint(
     frontend: &IncrementalFrontend,
     entry_id: ModuleId,
@@ -3738,6 +3775,13 @@ fn compute_specialization_project_sig_fingerprint(
     h.finish()
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn compute_module_transitive_sig_fingerprint(
     frontend: &IncrementalFrontend,
     entry_id: ModuleId,
@@ -4006,6 +4050,13 @@ fn check_incremental_capabilities(
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn expr_needs_whole_program_mir_lowering(expr: &ichor_ast::Expr) -> bool {
     use ichor_ast::{EnumVariantInit, ExprKind};
     match &expr.kind {
@@ -4097,6 +4148,13 @@ fn expr_needs_whole_program_mir_lowering(expr: &ichor_ast::Expr) -> bool {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn stmt_needs_whole_program_mir_lowering(stmt: &ichor_ast::Stmt) -> bool {
     use ichor_ast::StmtKind;
     match &stmt.kind {
@@ -4140,6 +4198,13 @@ fn stmt_needs_whole_program_mir_lowering(stmt: &ichor_ast::Stmt) -> bool {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn block_needs_whole_program_mir_lowering(block: &ichor_ast::Block) -> bool {
     block
         .stmts
@@ -4151,6 +4216,13 @@ fn block_needs_whole_program_mir_lowering(block: &ichor_ast::Block) -> bool {
             .is_some_and(expr_needs_whole_program_mir_lowering)
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "backend-native",
+        all(feature = "backend-cranelift", feature = "backend-c")
+    )),
+    allow(dead_code)
+)]
 fn module_needs_whole_program_mir_lowering(ast: &Program) -> bool {
     for item in &ast.items {
         match item {
@@ -4178,6 +4250,7 @@ fn module_needs_whole_program_mir_lowering(ast: &Program) -> bool {
     false
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 fn is_aggregate_abi_type(ty: &ichor_typeck::Type) -> bool {
     matches!(
         ty,
@@ -4190,6 +4263,7 @@ fn is_aggregate_abi_type(ty: &ichor_typeck::Type) -> bool {
     )
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 fn module_has_aggregate_abi_boundary(
     mir: &ichor_mir::MirProgram,
     external_fns: &[ExternalFnSig],
@@ -4223,17 +4297,20 @@ fn module_has_aggregate_abi_boundary(
     false
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 struct CompiledModuleObject {
     lowered: Option<Arc<LoweredModuleCodegen>>,
     used_c_object: bool,
     has_aggregate_abi_boundary: bool,
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 enum ModuleObjectCompileResult {
     Compiled(CompiledModuleObject),
     NeedsWholeProgram,
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 struct DirtyModuleCompileOutcome {
     lowered_map: HashMap<ModuleId, Arc<LoweredModuleCodegen>>,
     /// Per-module `(used_c_object, has_aggregate_abi_boundary)` recorded during compilation.
@@ -4242,6 +4319,7 @@ struct DirtyModuleCompileOutcome {
     any_used_c: bool,
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 fn external_fn_sigs_from_typed(typed: &ichor_typeck::TypedProgram) -> Vec<ExternalFnSig> {
     typed
         .functions
@@ -4254,6 +4332,7 @@ fn external_fn_sigs_from_typed(typed: &ichor_typeck::TypedProgram) -> Vec<Extern
         .collect()
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 #[allow(clippy::too_many_arguments)]
 fn compile_single_module_object(
     frontend: &IncrementalFrontend,
@@ -4374,6 +4453,7 @@ fn compile_single_module_object(
     }))
 }
 
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 #[allow(clippy::too_many_arguments)]
 fn compile_dirty_module_objects(
     frontend: &IncrementalFrontend,
@@ -4506,6 +4586,7 @@ fn compile_dirty_module_objects(
     }
 }
 
+#[cfg(feature = "backend-native")]
 #[derive(Debug)]
 enum NativeModuleCompileResult {
     Compiled(NativeModuleArtifact, Option<Arc<LoweredModuleCodegen>>),
@@ -4513,6 +4594,7 @@ enum NativeModuleCompileResult {
     NeedsWholeProgram,
 }
 
+#[cfg(feature = "backend-native")]
 #[allow(clippy::too_many_arguments)]
 fn compile_single_module_native(
     frontend: &IncrementalFrontend,
@@ -4592,6 +4674,7 @@ fn compile_single_module_native(
 }
 
 #[derive(Debug)]
+#[cfg(feature = "backend-native")]
 enum NativeBatchOutcome {
     Ready(
         Vec<(usize, NativeModuleArtifact)>,
@@ -4601,6 +4684,7 @@ enum NativeBatchOutcome {
     NeedsWholeProgram,
 }
 
+#[cfg(feature = "backend-native")]
 #[allow(clippy::too_many_arguments)]
 fn compile_dirty_module_native_artifacts(
     frontend: &IncrementalFrontend,
@@ -4707,12 +4791,14 @@ fn compile_dirty_module_native_artifacts(
     Ok(NativeBatchOutcome::Ready(compiled, lowered_map))
 }
 
+#[cfg(feature = "backend-native")]
 enum IncrementalNativeAttempt {
     Compiled(Box<CompileResult>),
     FallbackToCranelift,
     FallbackToWholeProgram,
 }
 
+#[cfg(feature = "backend-native")]
 #[allow(clippy::too_many_arguments)]
 fn try_compile_incremental_native_with_frontend(
     frontend: &IncrementalFrontend,
@@ -5006,6 +5092,10 @@ fn try_compile_incremental_native_with_frontend(
     })))
 }
 
+#[cfg(any(
+    feature = "backend-native",
+    all(feature = "backend-cranelift", feature = "backend-c")
+))]
 enum IncrementalDevOutcome {
     Compiled(Box<CompileResult>),
     FallbackWholeProgram {
@@ -5020,6 +5110,10 @@ enum IncrementalDevOutcome {
 /// `native-elf64` (in-process linking) when eligible, and falls back cleanly to incremental
 /// Cranelift `.o` caching or the whole-program pipeline as needed (reusing the checked
 /// frontend without re-running import discovery).
+#[cfg(any(
+    feature = "backend-native",
+    all(feature = "backend-cranelift", feature = "backend-c")
+))]
 fn try_compile_incremental_dev(
     path: &Path,
     options: &CompileOptions,
@@ -5140,6 +5234,7 @@ fn try_compile_incremental_dev(
         return Ok(make_fallback());
     }
 
+    #[cfg(feature = "backend-native")]
     if can_try_native {
         match try_compile_incremental_native_with_frontend(
             &frontend,
@@ -5165,6 +5260,7 @@ fn try_compile_incremental_dev(
         }
     }
 
+    #[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
     if can_try_cranelift {
         if let Some(res) = try_compile_incremental_cranelift(
             &frontend,
@@ -5181,6 +5277,8 @@ fn try_compile_incremental_dev(
             return Ok(IncrementalDevOutcome::Compiled(Box::new(res)));
         }
     }
+    #[cfg(not(all(feature = "backend-cranelift", feature = "backend-c")))]
+    let _ = (can_try_cranelift, effective_linker);
 
     Ok(make_fallback())
 }
@@ -5188,6 +5286,7 @@ fn try_compile_incremental_dev(
 /// Attempts module-level incremental MIR lowering and per-module Cranelift `.o` caching
 /// backed by `ichor-query`. Returns `Ok(None)` to fall back cleanly to the whole-program
 /// pipeline when C runtime intrinsics or unsupported MIR features require it.
+#[cfg(all(feature = "backend-cranelift", feature = "backend-c"))]
 #[allow(clippy::too_many_arguments)]
 fn try_compile_incremental_cranelift(
     frontend: &IncrementalFrontend,
@@ -5780,7 +5879,14 @@ pub fn compile_source(
             resolve_linker(Some(spec.as_str())).map_err(|d| vec![d])?;
         }
         if options.backend == Backend::Native {
-            validate_native_target().map_err(|d| vec![d])?;
+            #[cfg(feature = "backend-native")]
+            {
+                validate_native_target().map_err(|d| vec![d])?;
+            }
+            #[cfg(not(feature = "backend-native"))]
+            {
+                return Err(vec![disabled_backend_error(Backend::Native)]);
+            }
         }
     }
 
@@ -5894,7 +6000,8 @@ pub fn compile_source(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
+        let c_code = ichor_codegen::try_emit_c_source_with_options(&mir, overflow_checks)
+            .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -5907,8 +6014,12 @@ pub fn compile_source(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir =
-            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
+        let ll_ir = ichor_codegen::try_emit_llvm_ir_with_options(
+            &mir,
+            &options.target,
+            overflow_checks,
+        )
+        .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {

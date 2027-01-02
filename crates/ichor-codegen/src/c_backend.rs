@@ -3,84 +3,19 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_ir_types::{BinaryOp, StructInfo, Type, UnaryOp};
 use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::{StructInfo, Type};
 
 use crate::c_runtime_cache::{
     default_c_runtime_cache_dir, ensure_cached_c_runtime_in_dir, RuntimeSlices,
 };
 use crate::{parse_target_feature, LtoMode, SanitizerMode, TargetConfig};
 
-pub(crate) fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
-    for func in &mir.functions {
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                if let MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("sys_") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
-    for func in &mir.functions {
-        for l in &func.locals {
-            if matches!(&l.ty, Type::Struct(n) if Type::is_lock_guard_struct(n)) {
-                return true;
-            }
-        }
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                if let MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("sync_") || callee.starts_with("task_rt_") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn program_uses_mem_intrinsics(mir: &MirProgram) -> bool {
-    for func in &mir.functions {
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                if let MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("mem_") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
-    mir.extern_fns.iter().any(|e| e.name.starts_with("ichor_rt_"))
-}
-
-pub(crate) fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
-    for func in &mir.functions {
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                if let MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("eco_") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
+pub(crate) use crate::{
+    program_uses_eco_intrinsics, program_uses_mem_intrinsics, program_uses_rt_bridge,
+    program_uses_sync_intrinsics, program_uses_sys_intrinsics,
+};
 
 /// Output of multi-CGU C11 code generation: a shared header plus one `.c` translation unit per CGU.
 #[derive(Debug, Clone)]
@@ -394,7 +329,7 @@ fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_m
     let ordered_structs = topo_sort_structs(&mir.structs, struct_map);
     for s in &ordered_structs {
         let sl = mir.layouts.get(&s.name);
-        let is_packed = sl.map(|l| l.repr == ichor_ast::ReprKind::Packed).unwrap_or(false);
+        let is_packed = sl.map(|l| l.repr == ichor_ir_types::ReprKind::Packed).unwrap_or(false);
         let explicit_align = sl.and_then(|l| l.explicit_align);
         if is_packed {
             let _ = writeln!(out, "struct __attribute__((packed)) ichor_struct_{} {{", s.name);
@@ -449,7 +384,7 @@ fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_m
 /// as `extern` prototypes and emitting `int main(...)` only in the module defining `main`.
 pub fn generate_module_c(
     mir: &MirProgram,
-    external_fns: &[crate::cranelift_backend::ExternalFnSig],
+    external_fns: &[crate::ExternalFnSig],
     overflow_checks: bool,
 ) -> String {
     let slices = RuntimeSlices::from_mir_for_c(mir);
@@ -610,7 +545,7 @@ pub fn generate_module_c(
 /// compatible with Cranelift-compiled `.o` files under the SystemV ABI and `ichor_fn_` naming.
 pub fn compile_module_to_object_via_c(
     mir: &MirProgram,
-    external_fns: &[crate::cranelift_backend::ExternalFnSig],
+    external_fns: &[crate::ExternalFnSig],
     opt_level: u8,
     overflow_checks: bool,
     target: &TargetConfig,
@@ -1179,7 +1114,7 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     let ordered_structs = topo_sort_structs(&mir.structs, &struct_map);
     for s in &ordered_structs {
         let sl = mir.layouts.get(&s.name);
-        let is_packed = sl.map(|l| l.repr == ichor_ast::ReprKind::Packed).unwrap_or(false);
+        let is_packed = sl.map(|l| l.repr == ichor_ir_types::ReprKind::Packed).unwrap_or(false);
         let explicit_align = sl.and_then(|l| l.explicit_align);
         if is_packed {
             let _ = writeln!(out, "struct __attribute__((packed)) ichor_struct_{} {{", s.name);

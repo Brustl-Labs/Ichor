@@ -11,7 +11,6 @@ ichor-ast = { path = "../ichor-ast" }
 ichor-parser = { path = "../ichor-parser" }
 ichor-typeck = { path = "../ichor-typeck" }
 ichor-borrowck = { path = "../ichor-borrowck" }
-ichor-driver = { path = "../ichor-driver" }
 ichor-manifest = { path = "../ichor-manifest" }
 ichor-query = { path = "../ichor-query" }
 ichor-fmt = { path = "../ichor-fmt" }
