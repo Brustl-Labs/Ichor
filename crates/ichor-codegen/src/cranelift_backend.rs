@@ -792,7 +792,13 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                             self.builder.ins().ineg(v)
                         }
                     }
-                    UnaryOp::Not => self.builder.ins().bxor_imm(v, 1),
+                    UnaryOp::Not => {
+                        if ty == Type::Bool {
+                            self.builder.ins().bxor_imm(v, 1)
+                        } else {
+                            self.builder.ins().bnot(v)
+                        }
+                    }
                     UnaryOp::BitNot => self.builder.ins().bnot(v),
                 };
                 self.builder

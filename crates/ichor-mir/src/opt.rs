@@ -838,7 +838,7 @@ pub(crate) fn fold_unary_const(
             };
             nf.is_finite().then(|| ConstVal::Float(nf, ty.clone()))
         }
-        (UnaryOp::BitNot, ConstVal::Int(v, ty)) if ty.is_integer() => {
+        (UnaryOp::BitNot | UnaryOp::Not, ConstVal::Int(v, ty)) if ty.is_integer() => {
             Some(ConstVal::Int(normalize_int(!normalize_int(*v, ty), ty), ty.clone()))
         }
         _ => None,
@@ -1152,6 +1152,15 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
         }
         Rvalue::Unary(UnaryOp::Not, Operand::ConstBool(b)) => {
             *rval = Rvalue::Use(Operand::ConstBool(!*b));
+            return true;
+        }
+        Rvalue::Unary(UnaryOp::BitNot | UnaryOp::Not, Operand::ConstInt(v, ty))
+            if ty.is_integer() =>
+        {
+            *rval = Rvalue::Use(Operand::ConstInt(
+                normalize_int(!normalize_int(*v, ty), ty),
+                ty.clone(),
+            ));
             return true;
         }
         Rvalue::Unary(UnaryOp::Neg, Operand::ConstFloat(f, ty)) => {

@@ -2084,10 +2084,19 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::Unary { op, expr: inner } => {
                 let val = self.lower_expr(inner);
+                let mir_op = match op {
+                    UnaryOp::Not
+                        if ty.is_integer()
+                            || matches!(&ty, Type::Simd { elem, .. } if elem.is_integer()) =>
+                    {
+                        UnaryOp::BitNot
+                    }
+                    other => *other,
+                };
                 let tmp = self.alloc_temp(ty);
                 self.push_stmt(MirStmt::Assign(
                     Place::Local(tmp),
-                    Rvalue::Unary(*op, val),
+                    Rvalue::Unary(mir_op, val),
                 ));
                 Operand::Copy(Place::Local(tmp))
             }
@@ -4398,5 +4407,124 @@ mod short_circuit_tests {
         let mut typed = check_program(&prog).expect("typeck should succeed");
         typed.statics.get_mut("UNINIT").unwrap().init_value = None;
         let _ = lower_program(&prog, &typed);
+    }
+
+    #[test]
+    fn mir_canonicalizes_int_unary_not_to_bitnot_and_folds() {
+        let make_fn = |name: &str, params: Vec<Param>, ret: &str, body_expr: Expr| {
+            Item::Function(FnDef {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_unsafe: false,
+                is_async: false,
+                is_const: false,
+                name: name.to_string(),
+                generics: vec![],
+                params,
+                return_type: Some(named_ty(ret)),
+                fails: vec![],
+                needs: vec![],
+                where_bounds: vec![],
+                body: Block {
+                    stmts: vec![Stmt {
+                        kind: StmtKind::Return(Some(body_expr)),
+                        span: Default::default(),
+                    }],
+                    tail_expr: None,
+                    span: Default::default(),
+                },
+                span: Default::default(),
+            })
+        };
+
+        let prog = Program {
+            items: vec![
+                make_fn(
+                    "f_int",
+                    vec![Param {
+                        name: "x".to_string(),
+                        mutable: false,
+                        mode: ParamMode::Borrow,
+                        ty: named_ty("i64"),
+                        span: Default::default(),
+                    }],
+                    "i64",
+                    make_expr(
+                        2,
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(make_expr(1, ExprKind::Ident("x".to_string()))),
+                        },
+                    ),
+                ),
+                make_fn(
+                    "f_bool",
+                    vec![Param {
+                        name: "b".to_string(),
+                        mutable: false,
+                        mode: ParamMode::Borrow,
+                        ty: named_ty("bool"),
+                        span: Default::default(),
+                    }],
+                    "bool",
+                    make_expr(
+                        4,
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(make_expr(3, ExprKind::Ident("b".to_string()))),
+                        },
+                    ),
+                ),
+                make_fn(
+                    "f_const",
+                    vec![],
+                    "i64",
+                    make_expr(
+                        6,
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(make_expr(5, ExprKind::IntLit(4294967296))),
+                        },
+                    ),
+                ),
+            ],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mut mir = lower_program(&prog, &typed);
+
+        let f_int = mir.functions.iter().find(|f| f.name == "f_int").unwrap();
+        let has_bitnot = f_int.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::Unary(UnaryOp::BitNot, _))))
+        });
+        assert!(has_bitnot, "expected integer `!` to lower to UnaryOp::BitNot");
+
+        let f_bool = mir.functions.iter().find(|f| f.name == "f_bool").unwrap();
+        let has_not = f_bool.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::Unary(UnaryOp::Not, _))))
+        });
+        assert!(has_not, "expected bool `!` to remain UnaryOp::Not");
+
+        optimize_mir(&mut mir);
+        let f_const = mir.functions.iter().find(|f| f.name == "f_const").unwrap();
+        let folded = f_const.blocks.iter().any(|bb| {
+            matches!(
+                &bb.terminator,
+                Terminator::Return(Some(Operand::ConstInt(-4294967297, Type::I64)))
+            ) || bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(_, Rvalue::Use(Operand::ConstInt(-4294967297, Type::I64)))
+                )
+            })
+        });
+        assert!(
+            folded,
+            "expected constant integer `!4294967296` to fold to -4294967297 in MIR opt"
+        );
     }
 }
