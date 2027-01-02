@@ -2918,61 +2918,28 @@ fn check_program_impl(
     let mut fn_inferred_effect_args: HashMap<String, HashMap<String, HashMap<String, Type>>> =
         HashMap::new();
 
-    let check_work_item = |item: &BodyWorkItem<'_>,
-                           impl_ctxs: &[ImplMethodCtx],
-                           structs_ref: &HashMap<String, StructInfo>,
-                           funcs_ref: &HashMap<String, FnSig>,
-                           statics_ref: &HashMap<String, StaticInfo>,
-                           impls_ref: &HashMap<(String, MarkerTrait), TraitImplInfo>,
-                           env_ref: &TypeEnv,
-                           local_types: &mut HashMap<(ModuleId, LocalExprId), Type>,
-                           local_pat_types: &mut HashMap<(Span, String), Type>,
-                           local_methods: &mut HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
-                           local_recv_modes: &mut HashMap<(ModuleId, LocalExprId), ReceiverMode>,
-                           local_try_errs: &mut HashMap<(ModuleId, LocalExprId), Type>,
-                           local_synth_enums: &mut HashMap<String, EnumInfo>,
-                           local_inferred_eff_args: &mut HashMap<
-                               String,
-                               HashMap<String, HashMap<String, Type>>,
-                           >,
-                           local_warnings: &mut Vec<Diagnostic>,
-                           local_errs: &mut Vec<Diagnostic>| {
+    let check_work_item_with_checker = |checker: &mut FnChecker<'_>,
+                                        item: &BodyWorkItem<'_>,
+                                        impl_ctxs: &[ImplMethodCtx],
+                                        env_ref: &TypeEnv,
+                                        local_inferred_eff_args: &mut HashMap<
+                                            String,
+                                            HashMap<String, HashMap<String, Type>>,
+                                        >| {
         match item {
             BodyWorkItem::Function(f) => {
-                let mut checker = FnChecker::new_with_env(
-                    structs_ref,
-                    funcs_ref,
-                    statics_ref,
-                    impls_ref,
-                    Some(env_ref),
-                    &f.name,
-                    f.is_unsafe,
-                );
+                checker.reset_for_fn(&f.name, f.is_unsafe);
                 checker.check_fn(f);
-                local_types.extend(checker.expr_types);
-                local_pat_types.extend(checker.pattern_binding_types);
-                local_methods.extend(checker.method_resolutions);
-                local_recv_modes.extend(checker.method_receiver_modes);
-                local_try_errs.extend(checker.try_catch_err_types);
-                local_synth_enums.extend(checker.synthesized_enums);
                 if !checker.inferred_needs_effect_args.is_empty() {
-                    local_inferred_eff_args
-                        .insert(f.name.clone(), checker.inferred_needs_effect_args);
+                    local_inferred_eff_args.insert(
+                        f.name.clone(),
+                        std::mem::take(&mut checker.inferred_needs_effect_args),
+                    );
                 }
-                local_warnings.extend(checker.warnings);
-                local_errs.extend(checker.errors);
             }
             BodyWorkItem::ImplMethod { method: m, ctx_idx } => {
                 let ctx = &impl_ctxs[*ctx_idx];
-                let mut checker = FnChecker::new_with_env(
-                    structs_ref,
-                    funcs_ref,
-                    statics_ref,
-                    impls_ref,
-                    Some(env_ref),
-                    &m.name,
-                    m.is_unsafe,
-                );
+                checker.reset_for_fn(&m.name, m.is_unsafe);
                 // Seed method available effects strictly from `m.needs` (not top-level `env.fn_needs`)
                 checker.active_effects = m
                     .needs
@@ -3008,14 +2975,6 @@ fn check_program_impl(
                     checker.in_async_fn = sig.is_async;
                     checker.check_method(m, sig);
                 }
-                local_types.extend(checker.expr_types);
-                local_pat_types.extend(checker.pattern_binding_types);
-                local_methods.extend(checker.method_resolutions);
-                local_recv_modes.extend(checker.method_receiver_modes);
-                local_try_errs.extend(checker.try_catch_err_types);
-                local_synth_enums.extend(checker.synthesized_enums);
-                local_warnings.extend(checker.warnings);
-                local_errs.extend(checker.errors);
             }
         }
     };
@@ -3046,52 +3005,45 @@ fn check_program_impl(
                 let statics_ref = &statics;
                 let impls_ref = &trait_impls;
                 let env_ref = &env;
-                let check_fn_ref = &check_work_item;
+                let check_fn_ref = &check_work_item_with_checker;
                 handles.push(scope.spawn(move || {
-                    let mut local_types = HashMap::new();
-                    let mut local_pat_types = HashMap::new();
-                    let mut local_methods = HashMap::new();
-                    let mut local_recv_modes = HashMap::new();
-                    let mut local_try_errs = HashMap::new();
-                    let mut local_synth_enums = HashMap::new();
+                    let mut checker = FnChecker::new_with_env(
+                        structs_ref,
+                        funcs_ref,
+                        statics_ref,
+                        impls_ref,
+                        Some(env_ref),
+                        "",
+                        false,
+                    );
+                    checker.expr_types.reserve(chunk.len() * 16);
                     let mut local_inferred_eff_args = HashMap::new();
-                    let mut local_warnings = Vec::new();
-                    let mut local_errs = Vec::new();
                     for item in chunk {
                         check_fn_ref(
+                            &mut checker,
                             item,
                             impl_ctxs_ref,
-                            structs_ref,
-                            funcs_ref,
-                            statics_ref,
-                            impls_ref,
                             env_ref,
-                            &mut local_types,
-                            &mut local_pat_types,
-                            &mut local_methods,
-                            &mut local_recv_modes,
-                            &mut local_try_errs,
-                            &mut local_synth_enums,
                             &mut local_inferred_eff_args,
-                            &mut local_warnings,
-                            &mut local_errs,
                         );
                     }
                     (
-                        local_types,
-                        local_pat_types,
-                        local_methods,
-                        local_recv_modes,
-                        local_try_errs,
-                        local_synth_enums,
+                        checker.expr_types,
+                        checker.pattern_binding_types,
+                        checker.method_resolutions,
+                        checker.method_receiver_modes,
+                        checker.try_catch_err_types,
+                        checker.synthesized_enums,
                         local_inferred_eff_args,
-                        local_warnings,
-                        local_errs,
+                        checker.warnings,
+                        checker.errors,
                     )
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        let total_exprs: usize = results.iter().map(|r| r.0.len()).sum();
+        expr_types.reserve(total_exprs);
         for (lt, lp, lm, lrm, lte, lse, lie, lw, le) in results {
             expr_types.extend(lt);
             pattern_binding_types.extend(lp);
@@ -3104,26 +3056,32 @@ fn check_program_impl(
             errors.extend(le);
         }
     } else {
+        let mut checker = FnChecker::new_with_env(
+            &structs,
+            &functions,
+            &statics,
+            &trait_impls,
+            Some(&env),
+            "",
+            false,
+        );
         for item in &work_items {
-            check_work_item(
+            check_work_item_with_checker(
+                &mut checker,
                 item,
                 &impl_contexts,
-                &structs,
-                &functions,
-                &statics,
-                &trait_impls,
                 &env,
-                &mut expr_types,
-                &mut pattern_binding_types,
-                &mut method_resolutions,
-                &mut method_receiver_modes,
-                &mut try_catch_err_types,
-                &mut extra_synthesized_enums,
                 &mut fn_inferred_effect_args,
-                &mut warnings,
-                &mut errors,
             );
         }
+        expr_types.extend(checker.expr_types);
+        pattern_binding_types.extend(checker.pattern_binding_types);
+        method_resolutions.extend(checker.method_resolutions);
+        method_receiver_modes.extend(checker.method_receiver_modes);
+        try_catch_err_types.extend(checker.try_catch_err_types);
+        extra_synthesized_enums.extend(checker.synthesized_enums);
+        warnings.extend(checker.warnings);
+        errors.extend(checker.errors);
     }
     for (ename, einfo) in extra_synthesized_enums {
         env.enums.entry(ename).or_insert(einfo);
@@ -4016,6 +3974,63 @@ impl<'a> FnChecker<'a> {
             check_concurrency_bounds: true,
             async_frame_locals: None,
         }
+    }
+
+    fn reset_for_fn(&mut self, fn_name: &str, is_unsafe: bool) {
+        let (raw_return, in_async_fn) = self
+            .functions
+            .get(fn_name)
+            .map(|s| (s.return_type.clone(), s.is_async))
+            .unwrap_or((Type::Unit, false));
+        self.expected_return = match &raw_return {
+            Type::Enum(en) => self
+                .env
+                .and_then(|e| e.fails_result_enums.get(en))
+                .map(|(ok_ty, _)| ok_ty.clone())
+                .unwrap_or(raw_return),
+            other => other.clone(),
+        };
+        self.in_async_fn = in_async_fn;
+        self.type_params.clear();
+        if let Some(gs) = self.env.and_then(|e| e.fn_generics.get(fn_name)) {
+            self.type_params.extend(gs.iter().cloned());
+        }
+        self.type_param_bounds.clear();
+        if let Some(bs) = self.env.and_then(|e| e.fn_marker_bounds.get(fn_name)) {
+            for (k, v) in bs {
+                self.type_param_bounds.insert(k.clone(), v.clone());
+            }
+        }
+        self.self_type = None;
+        self.assoc_types.clear();
+        self.current_fails.clear();
+        if let Some(fs) = self.env.and_then(|e| e.fn_fails.get(fn_name)) {
+            self.current_fails.extend(fs.iter().cloned());
+        }
+        self.active_effects.clear();
+        if let Some(ns) = self.env.and_then(|e| e.fn_needs.get(fn_name)) {
+            for eff in ns {
+                self.active_effects
+                    .insert(eff.clone(), ActiveEffectBinding::from_needs());
+            }
+        }
+        self.inferred_needs_effect_args.clear();
+        self.closure_effect_collector = None;
+        self.in_try_depth = 0;
+        self.try_error_collectors.clear();
+        self.in_try_op_operand = false;
+        self.return_type_span = None;
+        self.scopes.truncate(1);
+        if self.scopes.is_empty() {
+            self.scopes.push(HashMap::new());
+        } else {
+            self.scopes[0].clear();
+        }
+        self.loop_depth = 0;
+        self.unsafe_depth = if is_unsafe { 1 } else { 0 };
+        self.scope_depth = 0;
+        self.check_concurrency_bounds = true;
+        self.async_frame_locals = None;
     }
 
     fn require_effect(&mut self, eff: &str, msg: String, span: Span) {
@@ -8018,7 +8033,7 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;
             }
-            "sys_random_u64" => {
+            "sys_random_u64" | "sys_hash_seed_u64" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::U64;
             }

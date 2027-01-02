@@ -136,6 +136,9 @@ pub fn ichor_bin() -> &'static Path {
             cmd.args(["build", "-p", "ichor-cli", "--bin", "ichor"])
                 .arg("--target-dir")
                 .arg(&target_dir)
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS")
                 .current_dir(&root);
             if is_release {
                 cmd.arg("--release");

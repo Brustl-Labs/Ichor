@@ -131,6 +131,26 @@ Ichor includes an in-house host-language property testing harness (`crates/ichor
 
 ## Benchmarks
 
+### Latest Verified Results (`main`)
+
+- **General Ichor Benchmark Suite (`ichor-bench-runner` vs `rustc` & `anomalyco/blood` `0.0.30`)**:
+  - **`Ichor / Rust`**: **`0.9720x`** (**1.029x faster than Rust**)
+  - **`Ichor / Blood 0.0.30`**: **`0.8898x`** (**1.124x faster than Blood 0.0.30**)
+  - **Parity**: **13/13** apples-to-apples stdout & checksum parity PASS across `benchmarks/workloads/` (CI regression baseline tracked in [`benchmarks/baseline.json`](benchmarks/baseline.json)).
+- **Collections (`std/collections` `HashMap` / `HashSet` vs `rustc -O` `std::collections`)**:
+  - **`create_50k`**: **2.02 ms** (**56.8x faster** than prior 114.61 ms via thread-local CSPRNG-seeded SplitMix64 seed generation).
+  - **`insert_100k`**: **8.76 ms** vs Rust **7.62 ms** (`1.15x`, **1.83x faster** than prior 16.04 ms).
+  - **`lookup_100k`**: **3.14 ms** vs Rust **2.59 ms** (`1.21x`, **2.52x faster** than prior 7.92 ms).
+  - **`hashset_100k`**: **11.38 ms** vs Rust **7.61 ms** (`1.50x`, **2.07x faster** than prior 23.53 ms).
+- **Real-World Application Benchmark ([`apps/igrep`](apps/igrep/README.md) vs `bgrep 0.1.10` & `ripgrep 14.1.0`)**:
+  - **Speedup vs `bgrep 0.1.10`**: **1.21x** geometric mean speedup, winning **7/7** repository search workloads with 100% exact sorted-output & exit-code parity.
+  - **Speedup vs `ripgrep 14.1.0`**: **2.0x–3.2x faster** across all 7 workloads.
+  - **Binary size**: **204.9 KiB** native binary (**17.5x smaller** than `bgrep 0.1.10`'s `3.50 MiB`).
+  - See [`apps/igrep/README.md`](apps/igrep/README.md) for the full 7-workload breakdown, or reproduce locally with:
+    ```bash
+    python3 benchmarks/bench_igrep.py --samples 35 --warmup 5 --include-rg
+    ```
+
 ### Rust Runtime Benchmark Runner (Ichor vs Rust & Blood)
 
 Run the self-contained Rust CLI benchmark runner (`benchmarks/runner`) to compile and time paired `.ichor`, Rust (`-C opt-level=3 -C target-cpu=native`), and `anomalyco/blood` workloads under `benchmarks/workloads/`, verify deterministic stdout checksum parity, print a comparison table, and export a versioned JSON report:
@@ -189,15 +209,28 @@ python3 benchmarks/compile_speed/runner.py
 
 See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for template configuration, CI regression gating, and adding new `.ichor` workloads.
 
-### Initial Baseline Results (x86\_64 Linux, 4-core DevBox)
+### Verified Compile-Time Benchmarks (x86\_64 Linux, 4-core DevBox, `rustc 1.100.1`, `clang 18.1.3`)
 
-#### Compile-Time Throughput (1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)
-| Compiler | Compile Time (ms) | Throughput (LOC/s) |
-| --- | ---: | ---: |
-| **ichor (`native` x86\_64)** | **37.03** | **324,205** |
-| `clang -O3` | 519.73 | 23,106 |
-| `rustc -O` | 569.55 | 21,078 |
-| `ichor (c -O3)` | 1,840.44 | 6,523 |
+#### Multi-Module Compile-Speed Suite (`benchmarks/compile_speed/runner.py`, median wall time)
+| Workload | Scenario | Ichor Before (ms) | Ichor After (ms) | Speedup | `rustc` (ms) | Ichor vs `rustc` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50 modules / 1,000 fns (13,005 LOC) | `clean_release` (`--release`) | 715.34 | **441.37** | **1.62x** | 618.74 | **1.40x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `clean_debug` (`--dev`) | 94.56 | **80.60** | **1.17x** | 617.24 | **7.66x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `frontend_check` (`check`) | 59.13 | **53.23** | **1.11x** | 355.92 | **6.69x faster** |
+| 50 modules / 1,000 fns (13,005 LOC) | `incremental_single_fn` (`--dev --cache`) | 15.49 | **14.85** | **1.04x** | 303.99 | **20.47x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `clean_release` (`--release`) | 210.79 | **154.82** | **1.36x** | 222.58 | **1.44x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `clean_debug` (`--dev`) | 21.77 | **20.43** | **1.07x** | 252.29 | **12.35x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `frontend_check` (`check`) | 15.59 | 16.29 | ~1.00x | 107.35 | **6.59x faster** |
+| 10 modules / 200 fns (2,605 LOC) | `incremental_single_fn` (`--dev --cache`) | 8.00 | **7.98** | ~1.00x | 170.89 | **21.41x faster** |
+
+#### Single-File Compile-Time Throughput (`benchmarks/run_benchmarks.py`, 1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)
+| Compiler | Before (ms) | After (ms) | Speedup | After Throughput (LOC/s) |
+| --- | ---: | ---: | ---: | ---: |
+| **ichor (`native` x86\_64)** | 139.46 | **95.11** | **1.47x** | **126,222** |
+| **ichor (`llvm --release`)** | 647.10 | **431.40** | **1.50x** | **27,828** |
+| `clang -O3` | 506.92 | 497.26 | — | 24,150 |
+| `rustc -O` | 583.02 | 573.84 | — | 20,920 |
+| `ichor (c -O3)` | 767.22 | **734.43** | **1.04x** | 16,346 |
 
 #### Workload Compile Latency & Runtime (median of 3 runs)
 | Workload | Compiler | Compile (ms) | Runtime (ms) |

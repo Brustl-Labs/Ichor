@@ -1445,3 +1445,532 @@ int main(int argc, char** argv) {
     );
     assert_eq!(stdout.trim(), "OK");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_ecosystem_tls_concurrent_handle_safety_tsan_and_asan() {
+    let root = workspace_root();
+    let runtime_dir = root.join("runtime");
+    let eco_c = runtime_dir.join("ichor_eco_rt.c");
+    assert!(eco_c.is_file(), "missing {}", eco_c.display());
+
+    let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!(
+        "ichor_tls_tsan_test_{}_{}",
+        std::process::id(),
+        id
+    ));
+    std::fs::create_dir_all(&work_dir).expect("create temp dir for TLS TSan/ASan test");
+
+    let c_harness = r####"
+#define _POSIX_C_SOURCE 200809L
+#include "ichor_eco_rt.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void ichor_tls_thread_stop(void);
+
+static const char ROOT_CA_PEM[] =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIBbjCCARSgAwIBAgICEAAwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSSWNob3Ig\n"
+"VGVzdCBSb290IENBMCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAd\n"
+"MRswGQYDVQQDDBJJY2hvciBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjO\n"
+"PQMBBwNCAAToCFgqV1TwmRfqkt0dRT/ZNSfCRp9MnNHPNToOmPHFU8Od5L8Ds5KT\n"
+"ePmg6DdC8CUjH8Zaee6sXoGVfP2j8qV4o0IwQDAPBgNVHRMBAf8EBTADAQH/MA4G\n"
+"A1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQURA9cuQsylYS2CjvBJs5uRJqQAqUwCgYI\n"
+"KoZIzj0EAwIDSAAwRQIhAMO7deWdNoNgWgXXadClONQIZu62+LiYzFrXfssdSymY\n"
+"AiBdknEQIPAuueg9OmpPl35u9GXDwghd1qQNLJL1zTnLwg==\n"
+"-----END CERTIFICATE-----\n";
+
+static const char INTER_CA_PEM[] =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIBmjCCAUCgAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSSWNob3Ig\n"
+"VGVzdCBSb290IENBMCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAl\n"
+"MSMwIQYDVQQDDBpJY2hvciBUZXN0IEludGVybWVkaWF0ZSBDQTBZMBMGByqGSM49\n"
+"AgEGCCqGSM49AwEHA0IABIRCwmew3r7m4mYfnL37+tL77O+fWQwhpNDHx9c2yLEt\n"
+"MpFtA2K508O2pBvQI/0OD8jv8v3UgO8/Md0SYu8+XGKjZjBkMBIGA1UdEwEB/wQI\n"
+"MAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRY7YYLLcNnAlfRIpwA\n"
+"knZ2HMnZSTAfBgNVHSMEGDAWgBRED1y5CzKVhLYKO8Emzm5EmpACpTAKBggqhkjO\n"
+"PQQDAgNIADBFAiBmynMO0TniqPgUkV67plb6GZ2jzilWYPso8BCSwXi5MgIhAOG6\n"
+"IvKe1H48swMsDLSqbpRBsmxZpNfTDcJTs0IDW+dw\n"
+"-----END CERTIFICATE-----\n";
+
+static const char LEAF_CERT_PEM[] =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIBvjCCAWSgAwIBAgICEAIwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwaSWNob3Ig\n"
+"VGVzdCBJbnRlcm1lZGlhdGUgQ0EwIBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEw\n"
+"MDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\n"
+"AwEHA0IABAsC3FUD6rOrCzm7CuKdlfgrCGfStb+sSxzZGYkJR9UKy8+qbYRe6gPL\n"
+"H+OCxFfZWjOEvtdnQ//K0GHN89ZgqESjgZIwgY8wDAYDVR0TAQH/BAIwADAOBgNV\n"
+"HQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJbG9j\n"
+"YWxob3N0hwR/AAABMB0GA1UdDgQWBBT6M/h/ToG4eYQorBk8B7zgDeIzEzAfBgNV\n"
+"HSMEGDAWgBRY7YYLLcNnAlfRIpwAknZ2HMnZSTAKBggqhkjOPQQDAgNIADBFAiBt\n"
+"kqBqXKWAWyjKt16u3/W3hX9WlkMuvFSSuCfbZUm/mAIhANtsyrpssYCV6FbVTPK3\n"
+"roKLseiCV1BoA7I4rI99oLTQ\n"
+"-----END CERTIFICATE-----\n";
+
+static const char LEAF_KEY_PEM[] =
+"-----BEGIN EC PRIVATE KEY-----\n"
+"MHcCAQEEIGuE517WALTaCr37X2UDtnjkZU9KiGMt+ROwnekxqjJLoAoGCCqGSM49\n"
+"AwEHoUQDQgAECwLcVQPqs6sLObsK4p2V+CsIZ9K1v6xLHNkZiQlH1QrLz6pthF7q\n"
+"A8sf44LEV9laM4S+12dD/8rQYc3z1mCoRA==\n"
+"-----END EC PRIVATE KEY-----\n";
+
+/* ============================================================================
+ * Scenario 1: Concurrent operations on a single shared TLS session handle
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t cli_sess;
+    uint64_t srv_sess;
+    int worker_id;
+} shared_sess_arg_t;
+
+static void* shared_sess_worker(void* arg) {
+    shared_sess_arg_t* a = (shared_sess_arg_t*)arg;
+    unsigned char buf[1024];
+    char meta[64];
+    const char* payload = "concurrent-tls-payload";
+    for (int i = 0; i < 60; i++) {
+        (void)ichor_eco_tls_handshake(a->cli_sess);
+        int64_t n = ichor_eco_tls_drain_cipher(a->cli_sess, (uint64_t)(uintptr_t)buf, (int64_t)sizeof(buf));
+        if (n > 0) {
+            (void)ichor_eco_tls_feed_cipher(a->srv_sess, (uint64_t)(uintptr_t)buf, n);
+        }
+        (void)ichor_eco_tls_handshake(a->srv_sess);
+        n = ichor_eco_tls_drain_cipher(a->srv_sess, (uint64_t)(uintptr_t)buf, (int64_t)sizeof(buf));
+        if (n > 0) {
+            (void)ichor_eco_tls_feed_cipher(a->cli_sess, (uint64_t)(uintptr_t)buf, n);
+        }
+        (void)ichor_eco_tls_pending_cipher(a->cli_sess);
+        (void)ichor_eco_tls_pending_cipher(a->srv_sess);
+        (void)ichor_eco_tls_alpn_selected(a->cli_sess, (uint64_t)(uintptr_t)meta, (int64_t)sizeof(meta));
+        (void)ichor_eco_tls_protocol_version(a->cli_sess);
+        (void)ichor_eco_tls_peer_sni(a->srv_sess, (uint64_t)(uintptr_t)meta, (int64_t)sizeof(meta));
+        if ((i + a->worker_id) % 3 == 0) {
+            (void)ichor_eco_tls_write(a->cli_sess, (uint64_t)(uintptr_t)payload, (int64_t)strlen(payload));
+            (void)ichor_eco_tls_read(a->srv_sess, (uint64_t)(uintptr_t)buf, (int64_t)sizeof(buf));
+        }
+    }
+    (void)ichor_eco_tls_shutdown(a->cli_sess);
+    (void)ichor_eco_tls_shutdown(a->srv_sess);
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static int test_concurrent_shared_session(const char* fullchain, size_t full_len) {
+    uint64_t srv_ctx = ichor_eco_tls_ctx_new(1);
+    uint64_t cli_ctx = ichor_eco_tls_ctx_new(0);
+    if (!srv_ctx || !cli_ctx) return 10;
+
+    if (ichor_eco_tls_ctx_load_cert_key_pem(
+            srv_ctx,
+            (uint64_t)(uintptr_t)fullchain, (int64_t)full_len,
+            (uint64_t)(uintptr_t)LEAF_KEY_PEM, (int64_t)strlen(LEAF_KEY_PEM)) != 0) {
+        return 11;
+    }
+    if (ichor_eco_tls_ctx_load_ca_pem(
+            cli_ctx, (uint64_t)(uintptr_t)ROOT_CA_PEM, (int64_t)strlen(ROOT_CA_PEM)) != 0) {
+        return 12;
+    }
+    const char* protos = "h2,http/1.1";
+    if (ichor_eco_tls_ctx_set_alpn(srv_ctx, (uint64_t)(uintptr_t)protos, (int64_t)strlen(protos)) != 0) return 13;
+    if (ichor_eco_tls_ctx_set_alpn(cli_ctx, (uint64_t)(uintptr_t)protos, (int64_t)strlen(protos)) != 0) return 14;
+
+    const char* sni = "localhost";
+    uint64_t srv_sess = ichor_eco_tls_session_new(srv_ctx, 1, 0, 0);
+    uint64_t cli_sess = ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+    if (!srv_sess || !cli_sess) return 15;
+
+    pthread_t threads[4];
+    shared_sess_arg_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].cli_sess = cli_sess;
+        args[i].srv_sess = srv_sess;
+        args[i].worker_id = i;
+        if (pthread_create(&threads[i], NULL, shared_sess_worker, &args[i]) != 0) return 16;
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(threads[i], NULL);
+    }
+
+    if (ichor_eco_tls_session_free(cli_sess) != 0) return 17;
+    if (ichor_eco_tls_session_free(srv_sess) != 0) return 18;
+    if (ichor_eco_tls_ctx_free(cli_ctx) != 0) return 19;
+    if (ichor_eco_tls_ctx_free(srv_ctx) != 0) return 20;
+    return 0;
+}
+
+/* ============================================================================
+ * Scenario 2: Concurrent context mutations + concurrent session_new
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t cli_ctx;
+    uint64_t srv_ctx;
+    const char* fullchain;
+    size_t full_len;
+    _Atomic int stop;
+    _Atomic int errors;
+} shared_ctx_arg_t;
+
+static void* cli_ctx_mutator_thread(void* arg) {
+    shared_ctx_arg_t* a = (shared_ctx_arg_t*)arg;
+    const char* p1 = "h2,http/1.1";
+    const char* p2 = "http/1.1,h2";
+    int i = 0;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        const char* p = (i & 1) ? p1 : p2;
+        if (ichor_eco_tls_ctx_set_alpn(a->cli_ctx, (uint64_t)(uintptr_t)p, (int64_t)strlen(p)) != 0) {
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        if (ichor_eco_tls_ctx_set_verify(a->cli_ctx, (i & 1) ? 1 : 0) != 0) {
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        if ((i % 4) == 0) {
+            /* Duplicate CA additions are harmlessly rejected by OpenSSL X509_STORE,
+             * so we only require no crash or race. */
+            (void)ichor_eco_tls_ctx_load_ca_pem(
+                a->cli_ctx, (uint64_t)(uintptr_t)ROOT_CA_PEM, (int64_t)strlen(ROOT_CA_PEM));
+        }
+        i++;
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static void* srv_ctx_mutator_thread(void* arg) {
+    shared_ctx_arg_t* a = (shared_ctx_arg_t*)arg;
+    const char* p1 = "h2,http/1.1";
+    const char* p2 = "http/1.1,h2";
+    int i = 0;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        const char* p = (i & 1) ? p1 : p2;
+        if (ichor_eco_tls_ctx_set_alpn(a->srv_ctx, (uint64_t)(uintptr_t)p, (int64_t)strlen(p)) != 0) {
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        if (ichor_eco_tls_ctx_load_cert_key_pem(
+                a->srv_ctx,
+                (uint64_t)(uintptr_t)a->fullchain, (int64_t)a->full_len,
+                (uint64_t)(uintptr_t)LEAF_KEY_PEM, (int64_t)strlen(LEAF_KEY_PEM)) != 0) {
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        i++;
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static void* ctx_session_creator_thread(void* arg) {
+    shared_ctx_arg_t* a = (shared_ctx_arg_t*)arg;
+    const char* sni = "localhost";
+    for (int i = 0; i < 80; i++) {
+        uint64_t cs = ichor_eco_tls_session_new(
+            a->cli_ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+        if (!cs) {
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        uint64_t ss = ichor_eco_tls_session_new(a->srv_ctx, 1, 0, 0);
+        if (!ss) {
+            ichor_eco_tls_session_free(cs);
+            atomic_fetch_add(&a->errors, 1);
+            break;
+        }
+        ichor_eco_tls_session_free(cs);
+        ichor_eco_tls_session_free(ss);
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static int test_concurrent_ctx_mutation_and_session_new(const char* fullchain, size_t full_len) {
+    uint64_t srv_ctx = ichor_eco_tls_ctx_new(1);
+    uint64_t cli_ctx = ichor_eco_tls_ctx_new(0);
+    if (!srv_ctx || !cli_ctx) return 30;
+
+    if (ichor_eco_tls_ctx_load_cert_key_pem(
+            srv_ctx,
+            (uint64_t)(uintptr_t)fullchain, (int64_t)full_len,
+            (uint64_t)(uintptr_t)LEAF_KEY_PEM, (int64_t)strlen(LEAF_KEY_PEM)) != 0) {
+        return 31;
+    }
+
+    shared_ctx_arg_t arg;
+    arg.cli_ctx = cli_ctx;
+    arg.srv_ctx = srv_ctx;
+    arg.fullchain = fullchain;
+    arg.full_len = full_len;
+    atomic_init(&arg.stop, 0);
+    atomic_init(&arg.errors, 0);
+
+    pthread_t cli_mut, srv_mut;
+    pthread_t readers[3];
+    if (pthread_create(&cli_mut, NULL, cli_ctx_mutator_thread, &arg) != 0) return 32;
+    if (pthread_create(&srv_mut, NULL, srv_ctx_mutator_thread, &arg) != 0) return 33;
+    for (int i = 0; i < 3; i++) {
+        if (pthread_create(&readers[i], NULL, ctx_session_creator_thread, &arg) != 0) return 34;
+    }
+    for (int i = 0; i < 3; i++) {
+        pthread_join(readers[i], NULL);
+    }
+    atomic_store_explicit(&arg.stop, 1, memory_order_release);
+    pthread_join(cli_mut, NULL);
+    pthread_join(srv_mut, NULL);
+
+    ichor_eco_tls_ctx_free(cli_ctx);
+    ichor_eco_tls_ctx_free(srv_ctx);
+    return atomic_load(&arg.errors) == 0 ? 0 : 35;
+}
+
+/* ============================================================================
+ * Scenario 3: Concurrent session_free and ctx_free during active operations
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t sess;
+    _Atomic int started;
+} sess_free_race_arg_t;
+
+static void* sess_race_op_worker(void* arg) {
+    sess_free_race_arg_t* a = (sess_free_race_arg_t*)arg;
+    unsigned char buf[256];
+    char meta[32];
+    atomic_fetch_add_explicit(&a->started, 1, memory_order_release);
+    for (int i = 0; i < 30; i++) {
+        (void)ichor_eco_tls_handshake(a->sess);
+        (void)ichor_eco_tls_pending_cipher(a->sess);
+        (void)ichor_eco_tls_drain_cipher(a->sess, (uint64_t)(uintptr_t)buf, (int64_t)sizeof(buf));
+        (void)ichor_eco_tls_protocol_version(a->sess);
+        (void)ichor_eco_tls_alpn_selected(a->sess, (uint64_t)(uintptr_t)meta, (int64_t)sizeof(meta));
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static void* sess_race_free_worker(void* arg) {
+    sess_free_race_arg_t* a = (sess_free_race_arg_t*)arg;
+    while (atomic_load_explicit(&a->started, memory_order_acquire) < 2) {
+        /* spin briefly so ops are active */
+    }
+    (void)ichor_eco_tls_session_free(a->sess);
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+typedef struct {
+    uint64_t ctx;
+    _Atomic int started;
+} ctx_free_race_arg_t;
+
+static void* ctx_race_reader_worker(void* arg) {
+    ctx_free_race_arg_t* a = (ctx_free_race_arg_t*)arg;
+    const char* sni = "localhost";
+    atomic_fetch_add_explicit(&a->started, 1, memory_order_release);
+    for (int i = 0; i < 20; i++) {
+        uint64_t s = ichor_eco_tls_session_new(a->ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+        if (s) {
+            (void)ichor_eco_tls_session_free(s);
+        }
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static void* ctx_race_mutator_worker(void* arg) {
+    ctx_free_race_arg_t* a = (ctx_free_race_arg_t*)arg;
+    const char* protos = "h2,http/1.1";
+    atomic_fetch_add_explicit(&a->started, 1, memory_order_release);
+    for (int i = 0; i < 20; i++) {
+        (void)ichor_eco_tls_ctx_set_alpn(a->ctx, (uint64_t)(uintptr_t)protos, (int64_t)strlen(protos));
+        (void)ichor_eco_tls_ctx_set_verify(a->ctx, i & 1);
+    }
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static void* ctx_race_free_worker(void* arg) {
+    ctx_free_race_arg_t* a = (ctx_free_race_arg_t*)arg;
+    while (atomic_load_explicit(&a->started, memory_order_acquire) < 2) {
+        /* spin briefly so ops are active */
+    }
+    (void)ichor_eco_tls_ctx_free(a->ctx);
+    ichor_tls_thread_stop();
+    return NULL;
+}
+
+static int test_concurrent_free_during_active_ops(void) {
+    uint64_t base_ctx = ichor_eco_tls_ctx_new(0);
+    if (!base_ctx) return 40;
+    const char* sni = "localhost";
+
+    for (int round = 0; round < 16; round++) {
+        uint64_t sess = ichor_eco_tls_session_new(
+            base_ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+        if (!sess) {
+            ichor_eco_tls_ctx_free(base_ctx);
+            return 41;
+        }
+        sess_free_race_arg_t sarg;
+        sarg.sess = sess;
+        atomic_init(&sarg.started, 0);
+
+        pthread_t ops[3];
+        pthread_t closer;
+        for (int i = 0; i < 3; i++) {
+            if (pthread_create(&ops[i], NULL, sess_race_op_worker, &sarg) != 0) return 42;
+        }
+        if (pthread_create(&closer, NULL, sess_race_free_worker, &sarg) != 0) return 43;
+        for (int i = 0; i < 3; i++) {
+            pthread_join(ops[i], NULL);
+        }
+        pthread_join(closer, NULL);
+    }
+    ichor_eco_tls_ctx_free(base_ctx);
+
+    for (int round = 0; round < 16; round++) {
+        uint64_t ctx = ichor_eco_tls_ctx_new(0);
+        if (!ctx) return 44;
+        ctx_free_race_arg_t carg;
+        carg.ctx = ctx;
+        atomic_init(&carg.started, 0);
+
+        pthread_t r1, r2, mut, closer;
+        if (pthread_create(&r1, NULL, ctx_race_reader_worker, &carg) != 0) return 45;
+        if (pthread_create(&r2, NULL, ctx_race_reader_worker, &carg) != 0) return 46;
+        if (pthread_create(&mut, NULL, ctx_race_mutator_worker, &carg) != 0) return 47;
+        if (pthread_create(&closer, NULL, ctx_race_free_worker, &carg) != 0) return 48;
+        pthread_join(r1, NULL);
+        pthread_join(r2, NULL);
+        pthread_join(mut, NULL);
+        pthread_join(closer, NULL);
+    }
+
+    return 0;
+}
+
+int main(void) {
+    if (!ichor_eco_tls_is_available()) return 2;
+
+    size_t full_len = strlen(LEAF_CERT_PEM) + strlen(INTER_CA_PEM);
+    char* fullchain = (char*)malloc(full_len + 1);
+    if (!fullchain) return 3;
+    memcpy(fullchain, LEAF_CERT_PEM, strlen(LEAF_CERT_PEM));
+    memcpy(fullchain + strlen(LEAF_CERT_PEM), INTER_CA_PEM, strlen(INTER_CA_PEM) + 1);
+
+    int rc = test_concurrent_shared_session(fullchain, full_len);
+    if (rc != 0) { free(fullchain); return rc; }
+
+    rc = test_concurrent_ctx_mutation_and_session_new(fullchain, full_len);
+    if (rc != 0) { free(fullchain); return rc; }
+
+    rc = test_concurrent_free_during_active_ops();
+    free(fullchain);
+    if (rc != 0) return rc;
+
+    printf("OK\n");
+    return 0;
+}
+"####;
+
+    let harness_c = work_dir.join("tls_tsan_test.c");
+    std::fs::write(&harness_c, c_harness).expect("write tls_tsan_test.c");
+
+    struct SanitizerConfig<'a> {
+        label: &'a str,
+        san_flag: &'a str,
+        envs: &'a [(&'a str, &'a str)],
+    }
+
+    let configs = [
+        SanitizerConfig {
+            label: "tsan",
+            san_flag: "-fsanitize=thread",
+            envs: &[("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")],
+        },
+        SanitizerConfig {
+            label: "asan",
+            san_flag: "-fsanitize=address,undefined",
+            envs: &[
+                ("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1"),
+                ("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"),
+            ],
+        },
+    ];
+
+    for cfg in configs {
+        let label = cfg.label;
+        let san_flag = cfg.san_flag;
+        let envs = cfg.envs;
+        let bin = work_dir.join(format!("tls_concurrent_{}", label));
+        let mut cc = Command::new("cc");
+        cc.args([
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-pthread",
+            san_flag,
+            "-fno-omit-frame-pointer",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg("-I")
+        .arg(&runtime_dir)
+        .arg(&harness_c)
+        .arg(&eco_c)
+        .arg("-o")
+        .arg(&bin)
+        .arg("-lm");
+        #[cfg(target_os = "linux")]
+        cc.arg("-ldl");
+
+        let build_out = cc
+            .output()
+            .unwrap_or_else(|e| panic!("compile TLS {} harness: {}", label, e));
+        assert!(
+            build_out.status.success(),
+            "failed to compile TLS {} harness:\nstdout={}\nstderr={}",
+            label,
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let mut run_cmd = Command::new(&bin);
+        for (k, v) in envs {
+            run_cmd.env(k, v);
+        }
+        let run_out = run_cmd
+            .output_retry()
+            .unwrap_or_else(|e| panic!("run TLS {} harness: {}", label, e));
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "TLS {} harness failed (code={:?}):\nstdout={}\nstderr={}",
+            label,
+            run_out.status.code(),
+            stdout,
+            stderr
+        );
+        assert!(
+            !stderr.contains("ThreadSanitizer")
+                && !stderr.contains("AddressSanitizer")
+                && !stderr.contains("runtime error:"),
+            "sanitizer diagnostic in TLS {} harness:\n{}",
+            label,
+            stderr
+        );
+        assert_eq!(stdout.trim(), "OK");
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

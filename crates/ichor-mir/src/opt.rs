@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ichor_ast::{BinaryOp, UnaryOp};
 use ichor_typeck::Type;
@@ -44,18 +44,270 @@ pub fn optimize_mir_with_options(mir: &mut MirProgram, overflow_checks: bool) {
     );
 }
 
+/// Prunes functions unreachable from `main` when `mir` represents an executable program
+/// (i.e. contains a `main` function). Preserves original relative function order and leaves
+/// library/module-only MIR programs without `main` untouched.
+pub fn prune_unreachable_functions(mir: &mut MirProgram) {
+    let Some(main_idx) = mir.functions.iter().position(|f| f.name == "main") else {
+        return;
+    };
+    if mir.functions.len() <= 1 {
+        return;
+    }
+
+    let name_to_idx: HashMap<&str, usize> = mir
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.name.as_str(), idx))
+        .collect();
+
+    let mut visited = vec![false; mir.functions.len()];
+    let mut worklist = VecDeque::new();
+    visited[main_idx] = true;
+    worklist.push_back(main_idx);
+
+    fn mark_name(
+        name: &str,
+        name_to_idx: &HashMap<&str, usize>,
+        visited: &mut [bool],
+        worklist: &mut VecDeque<usize>,
+    ) {
+        if let Some(&idx) = name_to_idx.get(name) {
+            if !visited[idx] {
+                visited[idx] = true;
+                worklist.push_back(idx);
+            }
+        }
+    }
+
+    fn visit_operand(
+        op: &Operand,
+        name_to_idx: &HashMap<&str, usize>,
+        visited: &mut [bool],
+        worklist: &mut VecDeque<usize>,
+    ) {
+        match op {
+            Operand::FnAddr(name) => mark_name(name, name_to_idx, visited, worklist),
+            Operand::Copy(place) => visit_place(place, name_to_idx, visited, worklist),
+            _ => {}
+        }
+    }
+
+    fn visit_place(
+        place: &Place,
+        name_to_idx: &HashMap<&str, usize>,
+        visited: &mut [bool],
+        worklist: &mut VecDeque<usize>,
+    ) {
+        match place {
+            Place::Field { base, .. } => visit_place(base, name_to_idx, visited, worklist),
+            Place::Index { base, index, .. } => {
+                visit_place(base, name_to_idx, visited, worklist);
+                visit_operand(index, name_to_idx, visited, worklist);
+            }
+            Place::Local(_) | Place::Static(_) | Place::Deref(_) => {}
+        }
+    }
+
+    fn visit_rvalue(
+        rval: &Rvalue,
+        name_to_idx: &HashMap<&str, usize>,
+        visited: &mut [bool],
+        worklist: &mut VecDeque<usize>,
+    ) {
+        match rval {
+            Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) => {
+                visit_operand(op, name_to_idx, visited, worklist);
+            }
+            Rvalue::Binary(_, l, r) => {
+                visit_operand(l, name_to_idx, visited, worklist);
+                visit_operand(r, name_to_idx, visited, worklist);
+            }
+            Rvalue::Ref { place, .. } => visit_place(place, name_to_idx, visited, worklist),
+            Rvalue::BoxNew { value, .. } | Rvalue::ArrayRepeat { value, .. } => {
+                visit_operand(value, name_to_idx, visited, worklist);
+            }
+            Rvalue::StructInit { fields, .. } => {
+                for (_, op) in fields {
+                    visit_operand(op, name_to_idx, visited, worklist);
+                }
+            }
+            Rvalue::ArrayInit { elems, .. } => {
+                for op in elems {
+                    visit_operand(op, name_to_idx, visited, worklist);
+                }
+            }
+            Rvalue::SimdOp(_) => {}
+        }
+    }
+
+    while let Some(idx) = worklist.pop_front() {
+        let func = &mir.functions[idx];
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::Assign(place, rval) => {
+                        visit_place(place, &name_to_idx, &mut visited, &mut worklist);
+                        visit_rvalue(rval, &name_to_idx, &mut visited, &mut worklist);
+                    }
+                    MirStmt::Call { callee, args, .. } => {
+                        if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
+                            mark_name(target_fn, &name_to_idx, &mut visited, &mut worklist);
+                        } else if let Some(wname) = callee
+                            .strip_prefix("sync_scope_spawn_async::")
+                            .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"))
+                        {
+                            let poll_name = format!("__poll_{}", wname);
+                            mark_name(&poll_name, &name_to_idx, &mut visited, &mut worklist);
+                        } else if let Some(wname) = callee
+                            .strip_prefix("sync_scope_spawn_typed::")
+                            .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"))
+                        {
+                            mark_name(wname, &name_to_idx, &mut visited, &mut worklist);
+                        } else {
+                            mark_name(callee, &name_to_idx, &mut visited, &mut worklist);
+                        }
+                        for arg in args {
+                            visit_operand(arg, &name_to_idx, &mut visited, &mut worklist);
+                        }
+                    }
+                    MirStmt::CallIndirect { callee, args, .. } => {
+                        visit_operand(callee, &name_to_idx, &mut visited, &mut worklist);
+                        for arg in args {
+                            visit_operand(arg, &name_to_idx, &mut visited, &mut worklist);
+                        }
+                    }
+                    MirStmt::SimdStore {
+                        base_ptr,
+                        offset,
+                        mask,
+                        value,
+                        ..
+                    } => {
+                        visit_operand(base_ptr, &name_to_idx, &mut visited, &mut worklist);
+                        visit_operand(offset, &name_to_idx, &mut visited, &mut worklist);
+                        if let Some(m) = mask {
+                            visit_operand(m, &name_to_idx, &mut visited, &mut worklist);
+                        }
+                        visit_operand(value, &name_to_idx, &mut visited, &mut worklist);
+                    }
+                    MirStmt::BoundsCheck { index, .. } => {
+                        visit_operand(index, &name_to_idx, &mut visited, &mut worklist);
+                    }
+                    MirStmt::Drop { place, .. } => {
+                        visit_place(place, &name_to_idx, &mut visited, &mut worklist);
+                    }
+                }
+            }
+            match &bb.terminator {
+                Terminator::Branch { cond, .. } => {
+                    visit_operand(cond, &name_to_idx, &mut visited, &mut worklist);
+                }
+                Terminator::Return(Some(op)) => {
+                    visit_operand(op, &name_to_idx, &mut visited, &mut worklist);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if visited.iter().all(|&v| v) {
+        return;
+    }
+
+    let mut idx = 0usize;
+    mir.functions.retain(|_| {
+        let keep = visited[idx];
+        idx += 1;
+        keep
+    });
+}
+
+fn optimize_functions_parallel(funcs: &mut [MirFunction], overflow_checks: bool) {
+    const PARALLEL_MIN_FUNCS: usize = 16;
+    if funcs.len() < PARALLEL_MIN_FUNCS {
+        for func in funcs {
+            optimize_function(func, overflow_checks);
+        }
+        return;
+    }
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(funcs.len());
+    if num_threads <= 1 {
+        for func in funcs {
+            optimize_function(func, overflow_checks);
+        }
+        return;
+    }
+    let chunk_size = funcs.len().div_ceil(num_threads);
+    std::thread::scope(|s| {
+        for chunk in funcs.chunks_mut(chunk_size) {
+            s.spawn(move || {
+                for func in chunk {
+                    optimize_function(func, overflow_checks);
+                }
+            });
+        }
+    });
+}
+
+fn optimize_dirty_functions_parallel(
+    funcs: &mut [MirFunction],
+    dirty_funcs: &[usize],
+    overflow_checks: bool,
+) {
+    const PARALLEL_MIN_DIRTY: usize = 16;
+    if dirty_funcs.len() < PARALLEL_MIN_DIRTY {
+        for &func_idx in dirty_funcs {
+            optimize_function(&mut funcs[func_idx], overflow_checks);
+        }
+        return;
+    }
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(dirty_funcs.len());
+    if num_threads <= 1 {
+        for &func_idx in dirty_funcs {
+            optimize_function(&mut funcs[func_idx], overflow_checks);
+        }
+        return;
+    }
+    let mut is_dirty = vec![false; funcs.len()];
+    for &idx in dirty_funcs {
+        if idx < is_dirty.len() {
+            is_dirty[idx] = true;
+        }
+    }
+    let chunk_size = funcs.len().div_ceil(num_threads);
+    let dirty_ref = &is_dirty;
+    std::thread::scope(|s| {
+        for (chunk_idx, chunk) in funcs.chunks_mut(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            s.spawn(move || {
+                for (offset, func) in chunk.iter_mut().enumerate() {
+                    if dirty_ref[base + offset] {
+                        optimize_function(func, overflow_checks);
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Performs MIR-level optimizations controlled by `MirOptConfig`:
 /// - `opt_level == 0`: skips all MIR optimization passes.
 /// - `opt_level == 1`: runs per-function passes and limits inlining to 1 round of tiny single-block callees.
-/// - `opt_level >= 2`: runs full per-function passes and up to 2 rounds of bounded inlining.
+/// - `opt_level >= 2`: runs full per-function passes and up to 3 rounds of bounded inlining.
 pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
     if config.opt_level == 0 {
         return;
     }
 
-    for func in &mut mir.functions {
-        optimize_function(func, config.overflow_checks);
-    }
+    optimize_functions_parallel(&mut mir.functions, config.overflow_checks);
 
     let (inline_rounds, max_inline_blocks, max_inline_stmts) = if config.opt_level == 1 {
         (1usize, 1usize, 8usize)
@@ -69,9 +321,7 @@ pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
         if dirty_funcs.is_empty() {
             break;
         }
-        for func_idx in dirty_funcs {
-            optimize_function(&mut mir.functions[func_idx], config.overflow_checks);
-        }
+        optimize_dirty_functions_parallel(&mut mir.functions, &dirty_funcs, config.overflow_checks);
     }
 }
 
@@ -91,13 +341,12 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
         }
 
         // 2. Dominator-based internal SSA + SCCP + Scoped GVN
-        let addr_taken = compute_addr_taken(func);
+        let mut addr_taken = compute_addr_taken(func);
         if run_ssa_sccp_gvn(func, &addr_taken, overflow_checks) {
             changed = true;
+            // Recompute addr_taken only when SSA destruction actually mutated `func`.
+            addr_taken = compute_addr_taken(func);
         }
-
-        // Recompute addr_taken in case SSA destruction allocated new locals.
-        let addr_taken = compute_addr_taken(func);
 
         // 3. Intra-block constant & copy propagation
         if propagate_copies_and_consts(func, &addr_taken) {
@@ -1877,6 +2126,22 @@ fn step_range_stmt(
                     }
                     state[lid] = RangeFact::unknown(is_unsigned);
                 }
+                Rvalue::Binary(BinaryOp::BitAnd, lhs, rhs) => {
+                    let mask_opt = match (lhs, rhs) {
+                        (_, Operand::ConstInt(k, _)) | (Operand::ConstInt(k, _), _) => Some(*k),
+                        _ => None,
+                    };
+                    if let Some(k) = mask_opt {
+                        if is_unsigned || k >= 0 {
+                            state[lid] = RangeFact {
+                                nonneg: true,
+                                upper_excl: (k as u64).checked_add(1),
+                            };
+                            return;
+                        }
+                    }
+                    state[lid] = RangeFact::unknown(is_unsigned);
+                }
                 Rvalue::Binary(
                     op @ (BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
                     lhs,
@@ -2190,7 +2455,17 @@ fn simplify_cfg(func: &mut MirFunction) -> bool {
 }
 
 fn is_inlineable_callee(func: &MirFunction, max_blocks: usize, max_stmts: usize) -> bool {
-    if func.name == "main" {
+    if matches!(
+        func.name.as_str(),
+        "main"
+            | "wrapping_add_u64"
+            | "wrapping_sub_u64"
+            | "wrapping_mul_u64"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "hash_map_ctz16"
+    ) {
         return false;
     }
     if func.blocks.is_empty() || func.blocks.len() > max_blocks {
@@ -2622,16 +2897,51 @@ fn remap_inlineable_stmt(stmt: &MirStmt, local_base: usize) -> MirStmt {
 }
 
 fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: usize) -> Vec<usize> {
-    let callees: HashMap<String, MirFunction> = mir
+    let inlineable_meta: HashMap<&str, (usize, usize)> = mir
         .functions
         .iter()
-        .filter(|f| is_inlineable_callee(f, max_blocks, max_stmts))
-        .map(|f| (f.name.clone(), f.clone()))
+        .enumerate()
+        .filter(|(_, f)| is_inlineable_callee(f, max_blocks, max_stmts))
+        .map(|(idx, f)| (f.name.as_str(), (idx, f.params.len())))
         .collect();
 
-    if callees.is_empty() {
+    if inlineable_meta.is_empty() {
         return Vec::new();
     }
+
+    // Only clone inlineable callees that are actually called by an eligible caller (<= 256 stmts).
+    let mut needed_callee_indices: HashSet<usize> = HashSet::new();
+    for func in &mir.functions {
+        let total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
+        if total_stmts > 256 {
+            continue;
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, args, .. } = stmt {
+                    if callee != &func.name {
+                        if let Some(&(cidx, plen)) = inlineable_meta.get(callee.as_str()) {
+                            if plen == args.len() {
+                                needed_callee_indices.insert(cidx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if needed_callee_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let callees: HashMap<String, MirFunction> = needed_callee_indices
+        .into_iter()
+        .map(|idx| {
+            let f = &mir.functions[idx];
+            (f.name.clone(), f.clone())
+        })
+        .collect();
 
     let mut dirty_funcs = Vec::new();
 
@@ -4824,6 +5134,83 @@ mod tests {
             !has_calls,
             "3-round MIR inlining at opt_level=2 must eliminate all calls in top -> mid2 -> mid1 -> leaf"
         );
+    }
+
+    #[test]
+    fn prune_unreachable_functions_keeps_live_and_fnaddr_and_skips_libraries() {
+        let f_live = mk_simple_fn(
+            "live_helper",
+            vec![],
+            Type::I64,
+            vec![],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Terminator::Return(Some(Operand::ConstInt(1, Type::I64))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_indirect = mk_simple_fn(
+            "indirect_cb",
+            vec![],
+            Type::I64,
+            vec![],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Terminator::Return(Some(Operand::ConstInt(2, Type::I64))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_dead = mk_simple_fn(
+            "dead_helper",
+            vec![],
+            Type::I64,
+            vec![],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Terminator::Return(Some(Operand::ConstInt(3, Type::I64))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let f_main = mk_simple_fn(
+            "main",
+            vec![],
+            Type::I64,
+            vec![mk_local(0, "a", Type::I64), mk_local(1, "fp", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(0),
+                        callee: "live_helper".to_string(),
+                        args: vec![],
+                    },
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::FnAddr("indirect_cb".to_string())),
+                    ),
+                ],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        // Library program (no `main`) must not prune anything.
+        let mut lib_mir = mk_program(vec![f_live.clone(), f_dead.clone()]);
+        prune_unreachable_functions(&mut lib_mir);
+        assert_eq!(lib_mir.functions.len(), 2);
+
+        // Binary program (with `main`) keeps main, live_helper, indirect_cb, and prunes dead_helper.
+        let mut bin_mir = mk_program(vec![f_live, f_indirect, f_dead, f_main]);
+        prune_unreachable_functions(&mut bin_mir);
+        let names: Vec<&str> = bin_mir.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["live_helper", "indirect_cb", "main"]);
     }
 }
 

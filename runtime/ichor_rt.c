@@ -39,6 +39,11 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+extern long syscall(long number, ...);
+#endif
 #endif
 
 static int ichor_rt_saved_argc = 0;
@@ -583,12 +588,174 @@ int64_t ichor_rt_isatty(int64_t fd) {
     return isatty((int)fd) ? 1 : 0;
 }
 
-#if defined(__AVX2__)
+int64_t ichor_rt_openat(int64_t dirfd, uint64_t path_ptr, int64_t path_len, int64_t is_dir) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+#ifdef _WIN32
+    (void)dirfd;
+    (void)is_dir;
+    int fd = open(path_buf, O_RDONLY);
+#else
+    int dfd = (dirfd < 0) ? AT_FDCWD : (int)dirfd;
+    int oflags = O_RDONLY;
+#ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#endif
+#ifdef O_DIRECTORY
+    if (is_dir != 0) oflags |= O_DIRECTORY;
+#endif
+    int fd = openat(dfd, path_buf, oflags);
+#endif
+    if (fd < 0) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
+    }
+    return (int64_t)fd;
+}
+
+#ifdef __linux__
+struct ichor_linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+#endif
+
+int64_t ichor_rt_dir_read_batch(
+    int64_t dirfd,
+    uint64_t raw_buf,
+    int64_t raw_cap,
+    uint64_t offs_out,
+    uint64_t lens_out,
+    uint64_t kinds_out,
+    int64_t max_entries,
+    int64_t hidden,
+    uint64_t flags_out
+) {
+#if defined(__linux__) && defined(SYS_getdents64)
+    if (dirfd < 0 || raw_buf == 0 || raw_cap < 4096 || offs_out == 0 || lens_out == 0 || kinds_out == 0 || max_entries <= 0) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    uint8_t* base = (uint8_t*)(uintptr_t)raw_buf;
+    int64_t* offs = (int64_t*)(uintptr_t)offs_out;
+    int64_t* lens = (int64_t*)(uintptr_t)lens_out;
+    int64_t* kinds = (int64_t*)(uintptr_t)kinds_out;
+    int64_t used = 0;
+    int64_t count = 0;
+    int64_t flags = 0;
+    int more = 0;
+
+    while (raw_cap - used >= 4096) {
+        int64_t avail = raw_cap - used;
+        int64_t max_possible = avail / 24;
+        if (count + max_possible > max_entries) {
+            int64_t allowed = (max_entries - count) * 24;
+            if (allowed < 4096) {
+                more = 1;
+                break;
+            }
+            avail = allowed;
+        }
+        long nread = syscall(SYS_getdents64, (int)dirfd, base + used, (size_t)avail);
+        if (nread < 0) {
+            if (errno == EINTR) continue;
+            ichor_rt_saved_errno = errno;
+            return -errno;
+        }
+        if (nread == 0) {
+            more = 0;
+            break;
+        }
+        int64_t bpos = 0;
+        while (bpos < (int64_t)nread) {
+            const struct ichor_linux_dirent64* d = (const struct ichor_linux_dirent64*)(base + used + bpos);
+            uint16_t reclen = d->d_reclen;
+            if (reclen == 0) break;
+            bpos += (int64_t)reclen;
+            const char* name = d->d_name;
+            uint8_t c0 = (uint8_t)name[0];
+            if (c0 == '.') {
+                if (name[1] == '\0') continue;
+                if (name[1] == '.' && name[2] == '\0') continue;
+                if (strcmp(name, ".gitignore") == 0) {
+                    flags |= 1;
+                } else if (strcmp(name, ".ignore") == 0) {
+                    flags |= 2;
+                } else if (strcmp(name, ".git") == 0) {
+                    continue;
+                }
+                if (!hidden) continue;
+            }
+            uint8_t dt = d->d_type;
+#ifdef DT_LNK
+            if (dt == DT_LNK) continue;
+#endif
+            int64_t kind = 0;
+#ifdef DT_REG
+            if (dt == DT_REG) kind = 1;
+            else if (dt == DT_DIR) kind = 2;
+#endif
+            size_t nlen = strlen(name);
+            offs[count] = (int64_t)((const uint8_t*)name - base);
+            lens[count] = (int64_t)nlen;
+            kinds[count] = kind;
+            count++;
+        }
+        used += (int64_t)nread;
+        if (raw_cap - used < 4096) {
+            more = 1;
+            break;
+        }
+    }
+    if (more) {
+        flags |= 4;
+    }
+    if (flags_out != 0) {
+        *(int64_t*)(uintptr_t)flags_out = flags;
+    }
+    return count;
+#else
+    (void)dirfd; (void)raw_buf; (void)raw_cap;
+    (void)offs_out; (void)lens_out; (void)kinds_out;
+    (void)max_entries; (void)hidden; (void)flags_out;
+    return -ENOSYS;
+#endif
+}
+
+void ichor_rt_thread_yield(void) {
+#ifndef _WIN32
+    sched_yield();
+#endif
+}
+
+#if defined(__AVX2__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
+
+#if defined(__x86_64__) && !defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+#define ICHOR_RT_RUNTIME_AVX2 1
+static int ichor_rt_avx2_cached = -1;
+static inline int ichor_rt_has_avx2(void) {
+    int v = __atomic_load_n(&ichor_rt_avx2_cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        __builtin_cpu_init();
+        v = __builtin_cpu_supports("avx2") ? 1 : 0;
+        __atomic_store_n(&ichor_rt_avx2_cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
 #endif
 
 static inline int ichor_rt_ctz32(uint32_t m) {
@@ -622,10 +789,35 @@ int64_t ichor_rt_memchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
     return (int64_t)((const uint8_t*)found - base);
 }
 
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int64_t ichor_rt_memrchr_avx2(const uint8_t* base, int64_t hay_len, uint8_t target) {
+    int64_t i = hay_len;
+    __m256i vtarget = _mm256_set1_epi8((char)target);
+    while (i >= 32) {
+        i -= 32;
+        __m256i chunk = _mm256_loadu_si256((const __m256i*)(base + i));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vtarget));
+        if (m != 0u) {
+            return i + (31 - ichor_rt_clz32(m));
+        }
+    }
+    for (int64_t j = i - 1; j >= 0; j--) {
+        if (base[j] == target) return j;
+    }
+    return -1;
+}
+#endif
+
 int64_t ichor_rt_memrchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
     if (hay == 0 || hay_len <= 0) return -1;
     const uint8_t* base = (const uint8_t*)(uintptr_t)hay;
     uint8_t target = (uint8_t)(byte_val & 0xFF);
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+    if (hay_len >= 32 && ichor_rt_has_avx2()) {
+        return ichor_rt_memrchr_avx2(base, hay_len, target);
+    }
+#endif
     int64_t i = hay_len;
 #if defined(__AVX2__)
     if (i >= 32) {
@@ -664,6 +856,45 @@ int64_t ichor_rt_memcmp(uint64_t a, uint64_t b, int64_t len) {
     return (int64_t)memcmp((const void*)(uintptr_t)a, (const void*)(uintptr_t)b, (size_t)len);
 }
 
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int64_t ichor_rt_memmem_avx2(const uint8_t* h, size_t max_start, const uint8_t* n, size_t nlen) {
+    uint8_t first = n[0];
+    uint8_t last = n[nlen - 1];
+    size_t off2 = nlen - 1;
+    size_t pos = 0;
+    __m256i vfirst = _mm256_set1_epi8((char)first);
+    __m256i vlast = _mm256_set1_epi8((char)last);
+    while (pos + 32 <= max_start + 1) {
+        __m256i b0 = _mm256_loadu_si256((const __m256i*)(h + pos));
+        __m256i b1 = _mm256_loadu_si256((const __m256i*)(h + pos + off2));
+        __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi8(b0, vfirst), _mm256_cmpeq_epi8(b1, vlast));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        while (m != 0u) {
+            int bit = ichor_rt_ctz32(m);
+            size_t idx = pos + (size_t)bit;
+            if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                return (int64_t)idx;
+            }
+            m &= (m - 1u);
+        }
+        pos += 32;
+    }
+    while (pos <= max_start) {
+        const uint8_t* hit = (const uint8_t*)memchr(h + pos, (int)first, max_start - pos + 1);
+        if (hit == NULL) return -1;
+        size_t idx = (size_t)(hit - h);
+        if (h[idx + off2] == last) {
+            if (nlen == 2 || (nlen == 3 ? h[idx + 1] == n[1] : memcmp(h + idx + 1, n + 1, nlen - 2) == 0)) {
+                return (int64_t)idx;
+            }
+        }
+        pos = idx + 1;
+    }
+    return -1;
+}
+#endif
+
 int64_t ichor_rt_memmem(uint64_t hay, int64_t hay_len, uint64_t needle, int64_t needle_len) {
     if (needle_len <= 0) return 0;
     if (hay == 0 || needle == 0 || hay_len < needle_len) return -1;
@@ -673,11 +904,16 @@ int64_t ichor_rt_memmem(uint64_t hay, int64_t hay_len, uint64_t needle, int64_t 
         const void* f = memchr(h, (int)n[0], (size_t)hay_len);
         return f ? (int64_t)((const uint8_t*)f - h) : -1;
     }
+    size_t nlen = (size_t)needle_len;
+    size_t max_start = (size_t)(hay_len - needle_len);
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+    if (max_start + 1 >= 32 && ichor_rt_has_avx2()) {
+        return ichor_rt_memmem_avx2(h, max_start, n, nlen);
+    }
+#endif
     uint8_t first = n[0];
     uint8_t last = n[needle_len - 1];
-    size_t nlen = (size_t)needle_len;
     size_t off2 = nlen - 1;
-    size_t max_start = (size_t)(hay_len - needle_len);
     size_t pos = 0;
 
 #if defined(__AVX2__)
@@ -771,6 +1007,44 @@ static inline int ichor_rt_ci_verify(const uint8_t* h, const uint8_t* n, size_t 
     return 1;
 }
 
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int64_t ichor_rt_memmem_ci_avx2(
+    const uint8_t* h, size_t max_start, const uint8_t* n, size_t nlen,
+    uint8_t first_lo, uint8_t last_lo, uint8_t mask0_b, uint8_t mask1_b
+) {
+    size_t off2 = nlen - 1;
+    size_t pos = 0;
+    __m256i vpat0 = _mm256_set1_epi8((char)first_lo);
+    __m256i vpat1 = _mm256_set1_epi8((char)last_lo);
+    __m256i vmask0 = _mm256_set1_epi8((char)mask0_b);
+    __m256i vmask1 = _mm256_set1_epi8((char)mask1_b);
+    while (pos + 32 <= max_start + 1) {
+        __m256i b0 = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(h + pos)), vmask0);
+        __m256i b1 = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(h + pos + off2)), vmask1);
+        __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi8(b0, vpat0), _mm256_cmpeq_epi8(b1, vpat1));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        while (m != 0u) {
+            int bit = ichor_rt_ctz32(m);
+            size_t idx = pos + (size_t)bit;
+            if (nlen <= 2 || ichor_rt_ci_verify(h + idx, n, nlen)) {
+                return (int64_t)idx;
+            }
+            m &= (m - 1u);
+        }
+        pos += 32;
+    }
+    for (; pos <= max_start; pos++) {
+        if (((h[pos] | mask0_b) == first_lo) && ((h[pos + off2] | mask1_b) == last_lo)) {
+            if (nlen <= 2 || ichor_rt_ci_verify(h + pos, n, nlen)) {
+                return (int64_t)pos;
+            }
+        }
+    }
+    return -1;
+}
+#endif
+
 int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower, int64_t needle_len) {
     if (needle_len <= 0) return 0;
     if (hay == 0 || needle_lower == 0 || hay_len < needle_len) return -1;
@@ -784,6 +1058,11 @@ int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower,
     uint8_t last_lo = ichor_rt_ascii_lower(n[off2]);
     uint8_t mask0_b = (first_lo >= 'a' && first_lo <= 'z') ? 0x20u : 0x00u;
     uint8_t mask1_b = (last_lo >= 'a' && last_lo <= 'z') ? 0x20u : 0x00u;
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+    if (max_start + 1 >= 32 && ichor_rt_has_avx2()) {
+        return ichor_rt_memmem_ci_avx2(h, max_start, n, nlen, first_lo, last_lo, mask0_b, mask1_b);
+    }
+#endif
     size_t pos = 0;
 
 #if defined(__AVX2__)
@@ -892,11 +1171,46 @@ int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower,
     return -1;
 }
 
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int64_t ichor_rt_count_byte_avx2(const uint8_t* p, size_t rem, uint8_t target) {
+    int64_t count = 0;
+    __m256i vtarget = _mm256_set1_epi8((char)target);
+    __m256i vzero = _mm256_setzero_si256();
+    while (rem >= 32) {
+        size_t chunk_iters = rem / 32;
+        if (chunk_iters > 255) chunk_iters = 255;
+        __m256i acc = _mm256_setzero_si256();
+        for (size_t k = 0; k < chunk_iters; k++) {
+            __m256i v = _mm256_loadu_si256((const __m256i*)p);
+            acc = _mm256_sub_epi8(acc, _mm256_cmpeq_epi8(v, vtarget));
+            p += 32;
+        }
+        rem -= chunk_iters * 32;
+        __m256i sad = _mm256_sad_epu8(acc, vzero);
+        __m128i lo = _mm256_castsi256_si128(sad);
+        __m128i hi = _mm256_extracti128_si256(sad, 1);
+        __m128i sum = _mm_add_epi64(lo, hi);
+        count += (int64_t)(uint32_t)_mm_cvtsi128_si32(sum)
+               + (int64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(sum, 8));
+    }
+    for (size_t i = 0; i < rem; i++) {
+        if (p[i] == target) count++;
+    }
+    return count;
+}
+#endif
+
 int64_t ichor_rt_count_byte(uint64_t hay, int64_t hay_len, int64_t byte_val) {
     if (hay == 0 || hay_len <= 0) return 0;
     const uint8_t* p = (const uint8_t*)(uintptr_t)hay;
     size_t rem = (size_t)hay_len;
     uint8_t target = (uint8_t)(byte_val & 0xFF);
+#if defined(ICHOR_RT_RUNTIME_AVX2)
+    if (rem >= 32 && ichor_rt_has_avx2()) {
+        return ichor_rt_count_byte_avx2(p, rem, target);
+    }
+#endif
     int64_t count = 0;
 
 #if defined(__AVX2__)

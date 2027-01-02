@@ -139,6 +139,53 @@ pub fn partition_functions(
     bins
 }
 
+/// Deterministically partitions `functions` into `N` contiguous CGUs balanced by cumulative
+/// `function_weight`. Preserving contiguous source/module order keeps intra-module call chains
+/// in the same CGU so LLVM can mark them `internal`, inline them, and dead-strip the callees.
+pub fn partition_functions_contiguous(
+    functions: &[MirFunction],
+    requested_cgus: Option<usize>,
+) -> Vec<Vec<usize>> {
+    if functions.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    let weights: Vec<usize> = functions.iter().map(function_weight).collect();
+    let total_weight: usize = weights.iter().sum();
+    let n_cgus = effective_cgu_count(functions.len(), total_weight, requested_cgus);
+    if n_cgus <= 1 {
+        return vec![(0..functions.len()).collect()];
+    }
+
+    let mut bins: Vec<Vec<usize>> = Vec::with_capacity(n_cgus);
+    let mut start = 0usize;
+    let mut remaining_weight = total_weight;
+
+    for bin_idx in 0..n_cgus {
+        let bins_left = n_cgus - bin_idx;
+        if bins_left == 1 {
+            bins.push((start..functions.len()).collect());
+            break;
+        }
+        let max_end = functions.len() - (bins_left - 1);
+        let target = remaining_weight.div_ceil(bins_left);
+        let mut acc = 0usize;
+        let mut end = start;
+        while end < max_end {
+            acc += weights[end];
+            end += 1;
+            if acc >= target {
+                break;
+            }
+        }
+        bins.push((start..end).collect());
+        remaining_weight = remaining_weight.saturating_sub(acc);
+        start = end;
+    }
+
+    bins
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +324,26 @@ mod tests {
             assert!(p1.exists() && p2.exists());
         }
         assert!(!p1.exists() && !p2.exists());
+    }
+
+    #[test]
+    fn contiguous_partitioning_is_deterministic_contiguous_and_complete() {
+        let fns: Vec<MirFunction> = (0..32)
+            .map(|i| make_dummy_fn(&format!("f{}", i), 1 + (i % 5), 1 + (i % 4)))
+            .collect();
+        let p1 = partition_functions_contiguous(&fns, Some(4));
+        let p2 = partition_functions_contiguous(&fns, Some(4));
+        assert_eq!(p1, p2);
+        assert_eq!(p1.len(), 4);
+
+        let mut expected = 0usize;
+        for bin in &p1 {
+            assert!(!bin.is_empty());
+            for &idx in bin {
+                assert_eq!(idx, expected, "indices must be strictly contiguous");
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, fns.len());
     }
 }

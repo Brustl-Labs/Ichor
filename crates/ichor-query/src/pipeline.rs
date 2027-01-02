@@ -19,8 +19,8 @@ use crate::cache::{
     CachedConstSig, CachedFileMeta, CachedFnSig, CachedImplSig, CachedModuleSignature,
     CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, ModuleShardData, ModuleShardSummary,
     QueryDeltaData, QueryIndexData, CACHE_DELTA_FILENAME, CACHE_INDEX_FILENAME,
-    DELTA_COMPACT_MAX_REVISIONS, DELTA_COMPACT_MODULE_RATIO_DEN, DELTA_COMPACT_MODULE_RATIO_NUM,
-    LEGACY_CACHE_FILENAME,
+    CAP_FLAG_HAS_EXTERNAL_MOD, DELTA_COMPACT_MAX_REVISIONS, DELTA_COMPACT_MODULE_RATIO_DEN,
+    DELTA_COMPACT_MODULE_RATIO_NUM, LEGACY_CACHE_FILENAME,
 };
 use crate::engine::{ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 use crate::fingerprint::{
@@ -2846,6 +2846,8 @@ pub struct IncrementalFrontend {
     index_dirty: AtomicBool,
     // External `mod name;` tracking (`target_mod_id -> mod_name`):
     mod_loaded: ShardedModuleMap<String>,
+    // Tracks whether a parsed module declares any external `mod name;` item in this session:
+    module_has_external_mod: ShardedModuleMap<bool>,
     // Ephemeral per-session parsed ASTs, lowered modules, and typechecked expression maps
     // (only populated for dirty modules!):
     parsed_asts: ShardedModuleMap<Arc<Program>>,
@@ -2887,6 +2889,7 @@ impl IncrementalFrontend {
             delta_revisions: AtomicU32::new(0),
             index_dirty: AtomicBool::new(true),
             mod_loaded: ShardedModuleMap::new(),
+            module_has_external_mod: ShardedModuleMap::new(),
             parsed_asts: ShardedModuleMap::new(),
             lowered_modules: ShardedModuleMap::new(),
             fn_expr_types: ShardedMap::new(),
@@ -3000,6 +3003,7 @@ impl IncrementalFrontend {
                     delta_revisions: AtomicU32::new(delta_count),
                     index_dirty: AtomicBool::new(false),
                     mod_loaded: ShardedModuleMap::new(),
+                    module_has_external_mod: ShardedModuleMap::new(),
                     parsed_asts: ShardedModuleMap::new(),
                     lowered_modules: ShardedModuleMap::new(),
                     fn_expr_types: ShardedMap::new(),
@@ -3466,6 +3470,14 @@ impl IncrementalFrontend {
             return;
         }
         for &mid in topo_order {
+            let has_external_mod = self.module_has_external_mod.get_cloned(mid).unwrap_or_else(|| {
+                self.module_shard_summaries
+                    .with_val(mid, |s| (s.cap_intrinsic_flags & CAP_FLAG_HAS_EXTERNAL_MOD) != 0)
+                    .unwrap_or(false)
+            });
+            if !has_external_mod {
+                continue;
+            }
             let cur_path = PathBuf::from(self.module_path(mid));
             let Ok(src) = self.read_source(&cur_path) else {
                 continue;
@@ -4855,6 +4867,7 @@ impl IncrementalFrontend {
                 QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
                 let mut imps = Vec::new();
                 let mut diags = Vec::new();
+                let mut has_ext_mod = false;
                 for item in &prog_arc.items {
                     match item {
                         Item::Import(imp) => {
@@ -4873,6 +4886,7 @@ impl IncrementalFrontend {
                             }
                         }
                         Item::Mod(m) if m.items.is_none() => {
+                            has_ext_mod = true;
                             let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
                             let direct =
                                 base_dir.join(format!("{}.{}", m.name, SOURCE_EXTENSION));
@@ -4898,6 +4912,7 @@ impl IncrementalFrontend {
                         _ => {}
                     }
                 }
+                self.module_has_external_mod.insert(mod_id, has_ext_mod);
                 Ok((imps, diags))
             })?;
 
@@ -6057,15 +6072,23 @@ impl IncrementalFrontend {
                     has_diagnostics = true;
                 }
             }
-            let cap_intrinsic_flags = if self.loaded_caps.contains_key(mid) {
+            let mut cap_intrinsic_flags = if self.loaded_caps.contains_key(mid) {
                 self.module_signatures
                     .with_val(mid, |s| s.cap_summary.intrinsic_flags())
                     .unwrap_or(0)
             } else {
                 self.module_shard_summaries
-                    .with_val(mid, |s| s.cap_intrinsic_flags)
+                    .with_val(mid, |s| s.cap_intrinsic_flags & !CAP_FLAG_HAS_EXTERNAL_MOD)
                     .unwrap_or(0)
             };
+            let has_ext_mod = self.module_has_external_mod.get_cloned(mid).unwrap_or_else(|| {
+                self.module_shard_summaries
+                    .with_val(mid, |s| (s.cap_intrinsic_flags & CAP_FLAG_HAS_EXTERNAL_MOD) != 0)
+                    .unwrap_or(false)
+            });
+            if has_ext_mod {
+                cap_intrinsic_flags |= CAP_FLAG_HAS_EXTERNAL_MOD;
+            }
             let summary = ModuleShardSummary {
                 verified_at: min_verified,
                 has_diagnostics,
