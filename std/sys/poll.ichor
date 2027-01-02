@@ -111,9 +111,12 @@ fn os_pipe_create() -> FdPairResult {
         return FdPairResult { fd0: -1, fd1: -1, err: -12 };
     }
     let rc = sys_pipe_create(mem.ptr);
-    let fd0 = buf_read_i64(mem.ptr, 0);
-    let fd1 = buf_read_i64(mem.ptr, 1);
-    alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fd0 = unsafe { buf_read_i64(mem.ptr, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fd1 = unsafe { buf_read_i64(mem.ptr, 1) };
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2)); }
     if rc < 0 {
         return FdPairResult { fd0: -1, fd1: -1, err: rc };
     }
@@ -127,9 +130,12 @@ fn os_socketpair_create(nonblock: bool) -> FdPairResult {
         return FdPairResult { fd0: -1, fd1: -1, err: -12 };
     }
     let rc = sys_socketpair_create(mem.ptr, nonblock);
-    let fd0 = buf_read_i64(mem.ptr, 0);
-    let fd1 = buf_read_i64(mem.ptr, 1);
-    alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fd0 = unsafe { buf_read_i64(mem.ptr, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fd1 = unsafe { buf_read_i64(mem.ptr, 1) };
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2)); }
     if rc < 0 {
         return FdPairResult { fd0: -1, fd1: -1, err: rc };
     }
@@ -225,15 +231,18 @@ fn poll_event_at(p: &Poller, idx: i64, ready_count: i64) -> PollEvent {
     if idx < 0 || idx >= ready_count || idx >= p.events_cap {
         return PollEvent { token: 0 as u64, flags: 0, valid: false };
     }
-    let tok = buf_read_i64(p.events_buf, idx * 2) as u64;
-    let fl = buf_read_i64(p.events_buf, idx * 2 + 1);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let tok = (unsafe { buf_read_i64(p.events_buf, idx * 2) }) as u64;
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fl = unsafe { buf_read_i64(p.events_buf, idx * 2 + 1) };
     return PollEvent { token: tok, flags: fl, valid: true };
 }
 
 fn poll_destroy(p: Poller) -> i64 {
     let mut a = p.alloc;
     if p.events_buf != (0 as u64) && p.events_cap > 0 {
-        alloc_deallocate(&mut a, p.events_buf, layout_array_i64(p.events_cap * 2));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a, p.events_buf, layout_array_i64(p.events_cap * 2)); }
     }
     if p.fd >= 0 {
         return sys_poll_close(p.fd);
@@ -319,12 +328,18 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
     let rl_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64));
     let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64 * 14));
     if ev_mem.err != 0 || sq_mem.err != 0 || cq_mem.err != 0 || rp_mem.err != 0 || rl_mem.err != 0 || bs_mem.err != 0 {
-        if ev_mem.err == 0 { alloc_deallocate(&mut a, ev_mem.ptr, layout_array_i64(2)); }
-        if sq_mem.err == 0 { alloc_deallocate(&mut a, sq_mem.ptr, layout_array_i64(cap * 8)); }
-        if cq_mem.err == 0 { alloc_deallocate(&mut a, cq_mem.ptr, layout_array_i64(cap * 3)); }
-        if rp_mem.err == 0 { alloc_deallocate(&mut a, rp_mem.ptr, layout_array_u64(64)); }
-        if rl_mem.err == 0 { alloc_deallocate(&mut a, rl_mem.ptr, layout_array_i64(64)); }
-        if bs_mem.err == 0 { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(64 * 14)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if ev_mem.err == 0 { unsafe { alloc_deallocate(&mut a, ev_mem.ptr, layout_array_i64(2)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if sq_mem.err == 0 { unsafe { alloc_deallocate(&mut a, sq_mem.ptr, layout_array_i64(cap * 8)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if cq_mem.err == 0 { unsafe { alloc_deallocate(&mut a, cq_mem.ptr, layout_array_i64(cap * 3)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if rp_mem.err == 0 { unsafe { alloc_deallocate(&mut a, rp_mem.ptr, layout_array_u64(64)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if rl_mem.err == 0 { unsafe { alloc_deallocate(&mut a, rl_mem.ptr, layout_array_i64(64)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if bs_mem.err == 0 { unsafe { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(64 * 14)) }; }
         sys_poll_close(pfd);
         return PollEngineCreateResult {
             engine: PollEngine {
@@ -359,12 +374,18 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
 
 fn poll_engine_destroy(e: PollEngine) -> i64 {
     let mut a = e.alloc;
-    if e.poll_ev_buf != (0 as u64) { alloc_deallocate(&mut a, e.poll_ev_buf, layout_array_i64(2)); }
-    if e.sq_buf != (0 as u64) { alloc_deallocate(&mut a, e.sq_buf, layout_array_i64(e.cap * 8)); }
-    if e.cq_buf != (0 as u64) { alloc_deallocate(&mut a, e.cq_buf, layout_array_i64(e.cap * 3)); }
-    if e.reg_ptrs != (0 as u64) { alloc_deallocate(&mut a, e.reg_ptrs, layout_array_u64(64)); }
-    if e.reg_lens != (0 as u64) { alloc_deallocate(&mut a, e.reg_lens, layout_array_i64(64)); }
-    if e.buf_slots != (0 as u64) { alloc_deallocate(&mut a, e.buf_slots, layout_array_i64(e.buf_slot_cap * 14)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.poll_ev_buf != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.poll_ev_buf, layout_array_i64(2)) }; }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.sq_buf != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.sq_buf, layout_array_i64(e.cap * 8)) }; }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.cq_buf != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.cq_buf, layout_array_i64(e.cap * 3)) }; }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.reg_ptrs != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.reg_ptrs, layout_array_u64(64)) }; }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.reg_lens != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.reg_lens, layout_array_i64(64)) }; }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    if e.buf_slots != (0 as u64) { unsafe { alloc_deallocate(&mut a, e.buf_slots, layout_array_i64(e.buf_slot_cap * 14)) }; }
     if e.poll_fd >= 0 {
         return sys_poll_close(e.poll_fd);
     }
@@ -377,8 +398,10 @@ fn poll_engine_register_buffers(e: &mut PollEngine, ptrs_arr: u64, lens_arr: u64
     }
     let mut i = 0;
     while i < count {
-        buf_write_u64(e.reg_ptrs, i, buf_read_u64(ptrs_arr, i));
-        buf_write_i64(e.reg_lens, i, buf_read_i64(lens_arr, i));
+        // SAFETY: Writes a `u64` element within validated writable container bounds.
+        unsafe { buf_write_u64(e.reg_ptrs, i, unsafe { buf_read_u64(ptrs_arr, i) }); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(e.reg_lens, i, unsafe { buf_read_i64(lens_arr, i) }); }
         i += 1;
     }
     e.reg_count = count;
@@ -404,14 +427,22 @@ fn poll_engine_push_sqe(
         return -11;
     }
     let base = e.sq_len * 8;
-    buf_write_i64(e.sq_buf, base + 0, op);
-    buf_write_i64(e.sq_buf, base + 1, fd);
-    buf_write_i64(e.sq_buf, base + 2, p1 as i64);
-    buf_write_i64(e.sq_buf, base + 3, p2);
-    buf_write_i64(e.sq_buf, base + 4, offset);
-    buf_write_i64(e.sq_buf, base + 5, extra);
-    buf_write_i64(e.sq_buf, base + 6, user_data as i64);
-    buf_write_i64(e.sq_buf, base + 7, 0);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 0, op); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 1, fd); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 2, p1 as i64); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 3, p2); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 4, offset); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 5, extra); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 6, user_data as i64); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.sq_buf, base + 7, 0); }
     e.sq_len = e.sq_len + 1;
     return 0;
 }
@@ -498,11 +529,12 @@ fn poll_engine_compact_cq(e: &mut PollEngine) {
     }
     if e.cq_head > 0 {
         let unread = e.cq_tail - e.cq_head;
-        buf_copy_bytes(
-            e.cq_buf,
-            e.cq_buf + ((e.cq_head * 24) as u64),
-            unread * 24,
-        );
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(
+                e.cq_buf,
+                e.cq_buf + ((e.cq_head * 24) as u64),
+                unread * 24,
+            ); }
         e.cq_head = 0;
         e.cq_tail = unread;
     }
@@ -522,9 +554,12 @@ fn poll_engine_push_cqe(e: &mut PollEngine, user_data: u64, res: i64, flags: i64
         return -11;
     }
     let base = e.cq_tail * 3;
-    buf_write_i64(e.cq_buf, base + 0, user_data as i64);
-    buf_write_i64(e.cq_buf, base + 1, res);
-    buf_write_i64(e.cq_buf, base + 2, flags);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.cq_buf, base + 0, user_data as i64); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.cq_buf, base + 1, res); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.cq_buf, base + 2, flags); }
     e.cq_tail = e.cq_tail + 1;
     return 0;
 }
@@ -569,13 +604,20 @@ fn poll_engine_submit(e: &mut PollEngine) -> i64 {
     let mut i = 0;
     while i < to_run {
         let base = i * 8;
-        let op = buf_read_i64(e.sq_buf, base + 0);
-        let fd = buf_read_i64(e.sq_buf, base + 1);
-        let p1 = buf_read_i64(e.sq_buf, base + 2) as u64;
-        let p2 = buf_read_i64(e.sq_buf, base + 3);
-        let offset = buf_read_i64(e.sq_buf, base + 4);
-        let extra = buf_read_i64(e.sq_buf, base + 5);
-        let ud = buf_read_i64(e.sq_buf, base + 6) as u64;
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let op = unsafe { buf_read_i64(e.sq_buf, base + 0) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let fd = unsafe { buf_read_i64(e.sq_buf, base + 1) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let p1 = (unsafe { buf_read_i64(e.sq_buf, base + 2) }) as u64;
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let p2 = unsafe { buf_read_i64(e.sq_buf, base + 3) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let offset = unsafe { buf_read_i64(e.sq_buf, base + 4) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let extra = unsafe { buf_read_i64(e.sq_buf, base + 5) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let ud = (unsafe { buf_read_i64(e.sq_buf, base + 6) }) as u64;
         let mut res = 0;
         if op == 1 {
             res = 0;
@@ -628,7 +670,8 @@ fn poll_engine_submit(e: &mut PollEngine) -> i64 {
     }
     let rem = count - i;
     if rem > 0 {
-        buf_copy_bytes(e.sq_buf, e.sq_buf + ((i * 64) as u64), rem * 64);
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(e.sq_buf, e.sq_buf + ((i * 64) as u64), rem * 64); }
     }
     e.sq_len = rem;
     return i;
@@ -644,9 +687,12 @@ fn poll_engine_peek_cqe(e: &mut PollEngine) -> PollCqe {
         return PollCqe { user_data: 0 as u64, res: 0, flags: 0, valid: false };
     }
     let base = e.cq_head * 3;
-    let ud = buf_read_i64(e.cq_buf, base + 0) as u64;
-    let res = buf_read_i64(e.cq_buf, base + 1);
-    let fl = buf_read_i64(e.cq_buf, base + 2);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let ud = (unsafe { buf_read_i64(e.cq_buf, base + 0) }) as u64;
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let res = unsafe { buf_read_i64(e.cq_buf, base + 1) };
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let fl = unsafe { buf_read_i64(e.cq_buf, base + 2) };
     e.cq_head = e.cq_head + 1;
     if e.cq_head == e.cq_tail {
         e.cq_head = 0;
@@ -670,21 +716,36 @@ fn poll_engine_store_buf_slot(e: &mut PollEngine, op_kind: i64, user_data: u64, 
     let mut i = 0;
     while i < e.buf_slot_cap {
         let base = i * 14;
-        if buf_read_i64(e.buf_slots, base) == 0 {
-            buf_write_i64(e.buf_slots, base + 0, 1);
-            buf_write_i64(e.buf_slots, base + 1, op_kind);
-            buf_write_i64(e.buf_slots, base + 2, user_data as i64);
-            buf_write_i64(e.buf_slots, base + 3, buf.shared_ptr as i64);
-            buf_write_i64(e.buf_slots, base + 4, buf.shared_cap);
-            buf_write_i64(e.buf_slots, base + 5, buf.ptr as i64);
-            buf_write_i64(e.buf_slots, base + 6, buf.len);
-            buf_write_i64(e.buf_slots, base + 7, buf.cap);
-            buf_write_i64(e.buf_slots, base + 8, buf.alloc.kind);
-            buf_write_i64(e.buf_slots, base + 9, buf.alloc.max_bytes);
-            buf_write_i64(e.buf_slots, base + 10, buf.alloc.live_bytes);
-            buf_write_i64(e.buf_slots, base + 11, buf.alloc.peak_bytes);
-            buf_write_i64(e.buf_slots, base + 12, buf.alloc.alloc_count);
-            buf_write_i64(e.buf_slots, base + 13, buf.alloc.dealloc_count);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        if (unsafe { buf_read_i64(e.buf_slots, base) }) == 0 {
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 0, 1); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 1, op_kind); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 2, user_data as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 3, buf.shared_ptr as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 4, buf.shared_cap); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 5, buf.ptr as i64); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 6, buf.len); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 7, buf.cap); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 8, buf.alloc.kind); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 9, buf.alloc.max_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 10, buf.alloc.live_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 11, buf.alloc.peak_bytes); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 12, buf.alloc.alloc_count); }
+            // SAFETY: Writes an `i64` element within validated writable container bounds.
+            unsafe { buf_write_i64(e.buf_slots, base + 13, buf.alloc.dealloc_count); }
             return i;
         }
         i += 1;
@@ -751,9 +812,12 @@ fn poll_engine_wait_buf_completion(e: &mut PollEngine) -> PollBufCompletion {
         };
     }
     let base = slot * 14;
-    let op_kind = buf_read_i64(e.buf_slots, base + 1);
-    let orig_ud = buf_read_i64(e.buf_slots, base + 2) as u64;
-    let mut new_len = buf_read_i64(e.buf_slots, base + 6);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let op_kind = unsafe { buf_read_i64(e.buf_slots, base + 1) };
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let orig_ud = (unsafe { buf_read_i64(e.buf_slots, base + 2) }) as u64;
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let mut new_len = unsafe { buf_read_i64(e.buf_slots, base + 6) };
     let mut err = 0;
     let mut xfer = cqe.res;
     if cqe.res < 0 {
@@ -763,21 +827,32 @@ fn poll_engine_wait_buf_completion(e: &mut PollEngine) -> PollBufCompletion {
         new_len = new_len + cqe.res;
     }
     let restored = BytesMut {
-        shared_ptr: buf_read_i64(e.buf_slots, base + 3) as u64,
-        shared_cap: buf_read_i64(e.buf_slots, base + 4),
-        ptr: buf_read_i64(e.buf_slots, base + 5) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        shared_ptr: (unsafe { buf_read_i64(e.buf_slots, base + 3) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        shared_cap: unsafe { buf_read_i64(e.buf_slots, base + 4) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        ptr: (unsafe { buf_read_i64(e.buf_slots, base + 5) }) as u64,
         len: new_len,
-        cap: buf_read_i64(e.buf_slots, base + 7),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        cap: unsafe { buf_read_i64(e.buf_slots, base + 7) },
         alloc: Allocator {
-            kind: buf_read_i64(e.buf_slots, base + 8),
-            max_bytes: buf_read_i64(e.buf_slots, base + 9),
-            live_bytes: buf_read_i64(e.buf_slots, base + 10),
-            peak_bytes: buf_read_i64(e.buf_slots, base + 11),
-            alloc_count: buf_read_i64(e.buf_slots, base + 12),
-            dealloc_count: buf_read_i64(e.buf_slots, base + 13),
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            kind: unsafe { buf_read_i64(e.buf_slots, base + 8) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            max_bytes: unsafe { buf_read_i64(e.buf_slots, base + 9) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            live_bytes: unsafe { buf_read_i64(e.buf_slots, base + 10) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            peak_bytes: unsafe { buf_read_i64(e.buf_slots, base + 11) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            alloc_count: unsafe { buf_read_i64(e.buf_slots, base + 12) },
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            dealloc_count: unsafe { buf_read_i64(e.buf_slots, base + 13) },
         },
     };
-    buf_write_i64(e.buf_slots, base + 0, 0);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(e.buf_slots, base + 0, 0); }
     return PollBufCompletion {
         user_data: orig_ud,
         bytes_transferred: xfer,

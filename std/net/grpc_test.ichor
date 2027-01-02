@@ -410,7 +410,8 @@ fn test_grpc_timeout_and_hpack_hardening() -> i64 {
         if hpack_put_static_name(&mut sname.buf, sidx) != 0 { return 317; }
         let sn = bytes_mut_as_slice(&sname.buf);
         if sn.len <= 0 { return 318; }
-        if sn.len >= 2 && buf_read_u8(sn.ptr, 0) == 120 && buf_read_u8(sn.ptr, 1) == 45 {
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if sn.len >= 2 && (unsafe { buf_read_u8(sn.ptr, 0) }) == 120 && (unsafe { buf_read_u8(sn.ptr, 1) }) == 45 {
             return 319;
         }
         sidx += 1;

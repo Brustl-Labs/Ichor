@@ -96,11 +96,15 @@ fn task_join(h: &TaskHandle) -> i64 {
 }
 
 fn task_try_join(h: &TaskHandle) -> TryJoinResult {
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, 0);
+    // SAFETY: Allocates a single 8-byte-aligned `i64` out-slot owned exclusively by this call.
+    let slot = unsafe { mem_alloc(8, 8) };
+    // SAFETY: `slot` has 1 valid `i64` element for initialization before `task_rt_try_join`.
+    unsafe { mem_write_i64(slot, 0, 0); }
     let rc = task_rt_try_join(h.handle, slot);
-    let val = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    // SAFETY: `slot` is valid and initialized (written by `task_rt_try_join` or initialized to 0).
+    let val = unsafe { mem_read_i64(slot, 0) };
+    // SAFETY: `slot` was allocated with layout `(8, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(slot, 8, 8); }
     if rc == 0 {
         return TryJoinResult { ready: true, value: val };
     }

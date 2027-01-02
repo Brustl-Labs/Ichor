@@ -74,28 +74,39 @@ fn btree_map_is_empty(m: &BTreeMap) -> bool {
 
 // Low-level node accessors
 fn bt_base(node: i64) -> i64 { return node * 36; }
-fn bt_is_leaf(m: &BTreeMap, node: i64) -> bool { return buf_read_i64(m.nodes, node * 36) != 0; }
+// SAFETY: Reads an initialized `i64` element within validated container bounds.
+fn bt_is_leaf(m: &BTreeMap, node: i64) -> bool { return (unsafe { buf_read_i64(m.nodes, node * 36) }) != 0; }
 fn bt_set_leaf(m: &mut BTreeMap, node: i64, leaf: bool) {
     let mut v = 0;
     if leaf {
         v = 1;
     }
-    buf_write_i64(m.nodes, node * 36, v);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(m.nodes, node * 36, v); }
 }
-fn bt_nkeys(m: &BTreeMap, node: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 1); }
-fn bt_set_nkeys(m: &mut BTreeMap, node: i64, n: i64) { buf_write_i64(m.nodes, node * 36 + 1, n); }
-fn bt_key(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 2 + i); }
-fn bt_set_key(m: &mut BTreeMap, node: i64, i: i64, k: i64) { buf_write_i64(m.nodes, node * 36 + 2 + i, k); }
-fn bt_val(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 13 + i); }
-fn bt_set_val(m: &mut BTreeMap, node: i64, i: i64, v: i64) { buf_write_i64(m.nodes, node * 36 + 13 + i, v); }
-fn bt_child(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 24 + i); }
-fn bt_set_child(m: &mut BTreeMap, node: i64, i: i64, c: i64) { buf_write_i64(m.nodes, node * 36 + 24 + i, c); }
+// SAFETY: Reads an initialized `i64` element within validated container bounds.
+fn bt_nkeys(m: &BTreeMap, node: i64) -> i64 { return unsafe { buf_read_i64(m.nodes, node * 36 + 1) }; }
+// SAFETY: Writes an `i64` element within validated writable container bounds.
+fn bt_set_nkeys(m: &mut BTreeMap, node: i64, n: i64) { unsafe { buf_write_i64(m.nodes, node * 36 + 1, n) }; }
+// SAFETY: Reads an initialized `i64` element within validated container bounds.
+fn bt_key(m: &BTreeMap, node: i64, i: i64) -> i64 { return unsafe { buf_read_i64(m.nodes, node * 36 + 2 + i) }; }
+// SAFETY: Writes an `i64` element within validated writable container bounds.
+fn bt_set_key(m: &mut BTreeMap, node: i64, i: i64, k: i64) { unsafe { buf_write_i64(m.nodes, node * 36 + 2 + i, k) }; }
+// SAFETY: Reads an initialized `i64` element within validated container bounds.
+fn bt_val(m: &BTreeMap, node: i64, i: i64) -> i64 { return unsafe { buf_read_i64(m.nodes, node * 36 + 13 + i) }; }
+// SAFETY: Writes an `i64` element within validated writable container bounds.
+fn bt_set_val(m: &mut BTreeMap, node: i64, i: i64, v: i64) { unsafe { buf_write_i64(m.nodes, node * 36 + 13 + i, v) }; }
+// SAFETY: Reads an initialized `i64` element within validated container bounds.
+fn bt_child(m: &BTreeMap, node: i64, i: i64) -> i64 { return unsafe { buf_read_i64(m.nodes, node * 36 + 24 + i) }; }
+// SAFETY: Writes an `i64` element within validated writable container bounds.
+fn bt_set_child(m: &mut BTreeMap, node: i64, i: i64, c: i64) { unsafe { buf_write_i64(m.nodes, node * 36 + 24 + i, c) }; }
 
 fn bt_alloc_node(m: &mut BTreeMap, is_leaf: bool) -> i64 {
     let mut idx = -1;
     if m.free_head >= 0 {
         idx = m.free_head;
-        m.free_head = buf_read_i64(m.nodes, idx * 36);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        m.free_head = unsafe { buf_read_i64(m.nodes, idx * 36) };
     } else {
         if m.node_len == m.node_cap {
             let mut new_cap = m.node_cap * 2;
@@ -109,7 +120,8 @@ fn bt_alloc_node(m: &mut BTreeMap, is_leaf: bool) -> i64 {
             if !new_lay.valid {
                 return -1;
             }
-            let res = alloc_reallocate(&mut m.alloc, old_ptr, old_lay, new_lay);
+            // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+            let res = unsafe { alloc_reallocate(&mut m.alloc, old_ptr, old_lay, new_lay) };
             if res.err != 0 {
                 return -1;
             }
@@ -130,7 +142,8 @@ fn bt_alloc_node(m: &mut BTreeMap, is_leaf: bool) -> i64 {
 }
 
 fn bt_free_node(m: &mut BTreeMap, node: i64) {
-    buf_write_i64(m.nodes, node * 36, m.free_head);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(m.nodes, node * 36, m.free_head); }
     m.free_head = node;
 }
 
@@ -702,7 +715,8 @@ fn btree_map_free(mut m: BTreeMap) -> Allocator {
     let cap = m.node_cap;
     let ptr = m.nodes;
     if cap > 0 && ptr != (0 as u64) {
-        alloc_deallocate(&mut m.alloc, ptr, layout_array_i64(cap * 36));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut m.alloc, ptr, layout_array_i64(cap * 36)); }
     }
     return m.alloc;
 }

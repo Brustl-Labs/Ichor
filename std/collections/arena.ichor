@@ -76,7 +76,8 @@ fn arena_grow_chunk_table(a: &mut Arena) -> i64 {
     let old_caps = a.chunk_caps;
     let old_u64 = layout_array_u64(old_cap);
     let new_u64 = layout_array_u64(new_cap);
-    let r_ptrs = alloc_reallocate(&mut a.alloc, old_ptrs, old_u64, new_u64);
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let r_ptrs = unsafe { alloc_reallocate(&mut a.alloc, old_ptrs, old_u64, new_u64) };
     if r_ptrs.err != 0 {
         return r_ptrs.err;
     }
@@ -84,16 +85,18 @@ fn arena_grow_chunk_table(a: &mut Arena) -> i64 {
 
     let old_i64 = layout_array_i64(old_cap);
     let new_i64 = layout_array_i64(new_cap);
-    let r_caps = alloc_reallocate(&mut a.alloc, old_caps, old_i64, new_i64);
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let r_caps = unsafe { alloc_reallocate(&mut a.alloc, old_caps, old_i64, new_i64) };
     if r_caps.err != 0 {
         // Keep chunk_ptrs capacity consistent by rolling back if caps allocation failed.
         let cur_ptrs = a.chunk_ptrs;
-        let _ = alloc_reallocate(
-            &mut a.alloc,
-            cur_ptrs,
-            layout_array_u64(new_cap),
-            layout_array_u64(old_cap)
-        );
+        // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+        let _ = unsafe { alloc_reallocate(
+                &mut a.alloc,
+                cur_ptrs,
+                layout_array_u64(new_cap),
+                layout_array_u64(old_cap)
+            ) };
         return r_caps.err;
     }
     a.chunk_caps = r_caps.ptr;
@@ -110,7 +113,8 @@ fn arena_add_chunk(a: &mut Arena, min_elems: i64) -> i64 {
     }
     let mut cap = a.default_chunk_cap;
     if a.num_chunks > 0 {
-        let prev_cap = buf_read_i64(a.chunk_caps, a.num_chunks - 1);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let prev_cap = unsafe { buf_read_i64(a.chunk_caps, a.num_chunks - 1) };
         if prev_cap < 1_048_576 {
             cap = prev_cap * 2;
         } else {
@@ -129,8 +133,10 @@ fn arena_add_chunk(a: &mut Arena, min_elems: i64) -> i64 {
         return r.err;
     }
     let idx = a.num_chunks;
-    buf_write_u64(a.chunk_ptrs, idx, r.ptr);
-    buf_write_i64(a.chunk_caps, idx, cap);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(a.chunk_ptrs, idx, r.ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(a.chunk_caps, idx, cap); }
     a.num_chunks = idx + 1;
     a.cur_chunk = idx;
     a.cur_offset = 0;
@@ -150,7 +156,8 @@ fn arena_try_alloc_slice_i64(a: &mut Arena, count: i64) -> ArenaAllocResult {
 
     // Check if current chunk has room (also supports reused chunks after arena_reset)
     if a.cur_chunk >= 0 {
-        let cur_cap = buf_read_i64(a.chunk_caps, a.cur_chunk);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let cur_cap = unsafe { buf_read_i64(a.chunk_caps, a.cur_chunk) };
         if a.cur_offset + count <= cur_cap {
             let h = ArenaHandle {
                 chunk: a.cur_chunk,
@@ -158,10 +165,12 @@ fn arena_try_alloc_slice_i64(a: &mut Arena, count: i64) -> ArenaAllocResult {
                 len: count,
                 valid: true,
             };
-            let ptr = buf_read_u64(a.chunk_ptrs, a.cur_chunk);
+            // SAFETY: Reads an initialized `u64` element within validated container bounds.
+            let ptr = unsafe { buf_read_u64(a.chunk_ptrs, a.cur_chunk) };
             let mut i = 0;
             while i < count {
-                buf_write_i64(ptr, a.cur_offset + i, 0);
+                // SAFETY: Writes an `i64` element within validated writable container bounds.
+                unsafe { buf_write_i64(ptr, a.cur_offset + i, 0); }
                 i += 1;
             }
             a.cur_offset = a.cur_offset + count;
@@ -171,15 +180,18 @@ fn arena_try_alloc_slice_i64(a: &mut Arena, count: i64) -> ArenaAllocResult {
         // Try advancing into already-allocated next chunks (after reset)
         let mut next_c = a.cur_chunk + 1;
         while next_c < a.num_chunks {
-            let ncap = buf_read_i64(a.chunk_caps, next_c);
+            // SAFETY: Reads an initialized `i64` element within validated container bounds.
+            let ncap = unsafe { buf_read_i64(a.chunk_caps, next_c) };
             if count <= ncap {
                 a.cur_chunk = next_c;
                 a.cur_offset = count;
                 a.total_used_i64 = a.total_used_i64 + count;
-                let ptr = buf_read_u64(a.chunk_ptrs, next_c);
+                // SAFETY: Reads an initialized `u64` element within validated container bounds.
+                let ptr = unsafe { buf_read_u64(a.chunk_ptrs, next_c) };
                 let mut i = 0;
                 while i < count {
-                    buf_write_i64(ptr, i, 0);
+                    // SAFETY: Writes an `i64` element within validated writable container bounds.
+                    unsafe { buf_write_i64(ptr, i, 0); }
                     i += 1;
                 }
                 let h = ArenaHandle {
@@ -214,8 +226,10 @@ fn arena_try_alloc_i64(a: &mut Arena, value: i64) -> ArenaAllocResult {
     if res.err != 0 {
         return res;
     }
-    let ptr = buf_read_u64(a.chunk_ptrs, res.handle.chunk);
-    buf_write_i64(ptr, res.handle.offset, value);
+    // SAFETY: Reads an initialized `u64` element within validated container bounds.
+    let ptr = unsafe { buf_read_u64(a.chunk_ptrs, res.handle.chunk) };
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(ptr, res.handle.offset, value); }
     return res;
 }
 
@@ -223,16 +237,20 @@ fn arena_get_i64(a: &Arena, h: &ArenaHandle, idx: i64) -> OptionI64 {
     if !h.valid || idx < 0 || idx >= h.len || h.chunk < 0 || h.chunk >= a.num_chunks {
         return none_i64();
     }
-    let ptr = buf_read_u64(a.chunk_ptrs, h.chunk);
-    return some_i64(buf_read_i64(ptr, h.offset + idx));
+    // SAFETY: Reads an initialized `u64` element within validated container bounds.
+    let ptr = unsafe { buf_read_u64(a.chunk_ptrs, h.chunk) };
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(ptr, h.offset + idx) });
 }
 
 fn arena_set_i64(a: &mut Arena, h: &ArenaHandle, idx: i64, val: i64) -> bool {
     if !h.valid || idx < 0 || idx >= h.len || h.chunk < 0 || h.chunk >= a.num_chunks {
         return false;
     }
-    let ptr = buf_read_u64(a.chunk_ptrs, h.chunk);
-    buf_write_i64(ptr, h.offset + idx, val);
+    // SAFETY: Reads an initialized `u64` element within validated container bounds.
+    let ptr = unsafe { buf_read_u64(a.chunk_ptrs, h.chunk) };
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(ptr, h.offset + idx, val); }
     return true;
 }
 
@@ -249,19 +267,24 @@ fn arena_reset(a: &mut Arena) {
 fn arena_free(mut a: Arena) -> Allocator {
     let mut i = 0;
     while i < a.num_chunks {
-        let ptr = buf_read_u64(a.chunk_ptrs, i);
-        let cap = buf_read_i64(a.chunk_caps, i);
-        alloc_deallocate(&mut a.alloc, ptr, layout_array_i64(cap));
+        // SAFETY: Reads an initialized `u64` element within validated container bounds.
+        let ptr = unsafe { buf_read_u64(a.chunk_ptrs, i) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let cap = unsafe { buf_read_i64(a.chunk_caps, i) };
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a.alloc, ptr, layout_array_i64(cap)); }
         i += 1;
     }
     let ptrs = a.chunk_ptrs;
     let caps = a.chunk_caps;
     let ccap = a.chunks_cap;
     if ptrs != (0 as u64) && ccap > 0 {
-        alloc_deallocate(&mut a.alloc, ptrs, layout_array_u64(ccap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a.alloc, ptrs, layout_array_u64(ccap)); }
     }
     if caps != (0 as u64) && ccap > 0 {
-        alloc_deallocate(&mut a.alloc, caps, layout_array_i64(ccap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a.alloc, caps, layout_array_i64(ccap)); }
     }
     return a.alloc;
 }

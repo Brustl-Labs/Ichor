@@ -19,55 +19,63 @@ fn run_task(work_iters: i64, task_seed: i64) -> i64 {
 }
 
 fn task_worker(arg: u64) -> i64 {
-    let work_iters = mem_read_i64(arg, 0);
-    let task_seed = mem_read_i64(arg, 1);
+    // SAFETY: `arg` points to an initialized 2-i64 task slot in `tasks_buf` that outlives all joined tasks.
+    let work_iters = unsafe { mem_read_i64(arg, 0) };
+    // SAFETY: `arg` points to an initialized 2-i64 task slot in `tasks_buf` that outlives all joined tasks.
+    let task_seed = unsafe { mem_read_i64(arg, 1) };
     return run_task(work_iters, task_seed);
 }
 
 fn parse_i64_token(ptr: u64, pos_in: i64, limit: i64) -> i64 {
     let mut i = pos_in;
-    while i < limit {
-        let b = buf_read_u8(ptr, i);
-        if b != 32 && b != 9 && b != 13 && b != 10 {
-            break;
+    // SAFETY: Caller passes `ptr` from a live mmap slice with `0 <= pos_in <= limit <= total_len`.
+    unsafe {
+        while i < limit {
+            let b = buf_read_u8(ptr, i);
+            if b != 32 && b != 9 && b != 13 && b != 10 {
+                break;
+            }
+            i += 1;
         }
-        i += 1;
-    }
-    let mut neg = false;
-    if i < limit && buf_read_u8(ptr, i) == 45 {
-        neg = true;
-        i += 1;
-    }
-    let mut val: i64 = 0;
-    while i < limit {
-        let b = buf_read_u8(ptr, i);
-        if b < 48 || b > 57 {
-            break;
+        let mut neg = false;
+        if i < limit && buf_read_u8(ptr, i) == 45 {
+            neg = true;
+            i += 1;
         }
-        val = val * 10 + (b - 48);
-        i += 1;
+        let mut val: i64 = 0;
+        while i < limit {
+            let b = buf_read_u8(ptr, i);
+            if b < 48 || b > 57 {
+                break;
+            }
+            val = val * 10 + (b - 48);
+            i += 1;
+        }
+        if neg {
+            return 0 - val;
+        }
+        return val;
     }
-    if neg {
-        return 0 - val;
-    }
-    return val;
 }
 
 fn advance_token(ptr: u64, pos_in: i64, limit: i64) -> i64 {
     let mut i = pos_in;
-    while i < limit {
-        let b = buf_read_u8(ptr, i);
-        if b != 32 && b != 9 && b != 13 && b != 10 {
-            break;
+    // SAFETY: Caller passes `ptr` from a live mmap slice with `0 <= pos_in <= limit <= total_len`.
+    unsafe {
+        while i < limit {
+            let b = buf_read_u8(ptr, i);
+            if b != 32 && b != 9 && b != 13 && b != 10 {
+                break;
+            }
+            i += 1;
         }
-        i += 1;
-    }
-    while i < limit {
-        let b = buf_read_u8(ptr, i);
-        if b == 32 || b == 9 || b == 13 || b == 10 {
-            break;
+        while i < limit {
+            let b = buf_read_u8(ptr, i);
+            if b == 32 || b == 9 || b == 13 || b == 10 {
+                break;
+            }
+            i += 1;
         }
-        i += 1;
     }
     return i;
 }
@@ -87,49 +95,56 @@ fn main() -> i64 {
     let view = mr.view;
 
     let max_tasks: i64 = 4096;
-    let tasks_buf = mem_alloc(max_tasks * 16, 8);
+    // SAFETY: Allocating 8-byte aligned buffer for `max_tasks` 16-byte task slots; freed before `main` returns.
+    let tasks_buf = unsafe { mem_alloc(max_tasks * 16, 8) };
     let mut num_tasks: i64 = 0;
 
     let data = mmap_as_slice(&view);
     let ptr = slice_ptr(&data);
     let total_len = slice_len(&data);
     let mut pos: i64 = 0;
-    while pos < total_len && num_tasks < max_tasks {
-        let line_start = pos;
-        while pos < total_len && buf_read_u8(ptr, pos) != 10 {
-            pos += 1;
-        }
-        let line_end = pos;
-        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
-            pos += 1;
-        }
-        if line_end > line_start {
-            // Format: <task_id> <work_iters> <task_seed>
-            let after_id = advance_token(ptr, line_start, line_end);
-            let work = parse_i64_token(ptr, after_id, line_end);
-            let after_work = advance_token(ptr, after_id, line_end);
-            let tseed = parse_i64_token(ptr, after_work, line_end);
-            let slot_ptr = tasks_buf + ((num_tasks * 16) as u64);
-            mem_write_i64(slot_ptr, 0, work);
-            mem_write_i64(slot_ptr, 1, tseed);
-            num_tasks += 1;
+    // SAFETY: `ptr` is a live mmap slice of `total_len` bytes, and `num_tasks < max_tasks` bounds writes to `tasks_buf`.
+    unsafe {
+        while pos < total_len && num_tasks < max_tasks {
+            let line_start = pos;
+            while pos < total_len && buf_read_u8(ptr, pos) != 10 {
+                pos += 1;
+            }
+            let line_end = pos;
+            if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+                pos += 1;
+            }
+            if line_end > line_start {
+                // Format: <task_id> <work_iters> <task_seed>
+                let after_id = advance_token(ptr, line_start, line_end);
+                let work = parse_i64_token(ptr, after_id, line_end);
+                let after_work = advance_token(ptr, after_id, line_end);
+                let tseed = parse_i64_token(ptr, after_work, line_end);
+                let slot_ptr = tasks_buf + ((num_tasks * 16) as u64);
+                mem_write_i64(slot_ptr, 0, work);
+                mem_write_i64(slot_ptr, 1, tseed);
+                num_tasks += 1;
+            }
         }
     }
     mmap_close(view);
 
     if num_tasks == 0 {
-        mem_dealloc(tasks_buf, max_tasks * 16, 8);
+        // SAFETY: `tasks_buf` was allocated with `mem_alloc(max_tasks * 16, 8)` and is not used after this point.
+        unsafe { mem_dealloc(tasks_buf, max_tasks * 16, 8); }
         return 1;
     }
 
     let exec = executor_new(4);
-    let handles_buf = mem_alloc(num_tasks * 8, 8);
+    // SAFETY: Allocating 8-byte aligned buffer for `num_tasks` task handles; freed after all tasks are joined.
+    let handles_buf = unsafe { mem_alloc(num_tasks * 8, 8) };
 
     let mut i: i64 = 0;
     while i < num_tasks {
         let arg_ptr = tasks_buf + ((i * 16) as u64);
         let h = executor_spawn(&exec, fn_addr(task_worker), arg_ptr);
-        mem_write_u64(handles_buf, i, h.handle);
+        // SAFETY: `i < num_tasks` is within `handles_buf` capacity.
+        unsafe { mem_write_u64(handles_buf, i, h.handle); }
         i += 1;
     }
 
@@ -137,7 +152,8 @@ fn main() -> i64 {
     let mut sum_acc: i64 = 0;
     i = 0;
     while i < num_tasks {
-        let h = TaskHandle { handle: mem_read_u64(handles_buf, i) };
+        // SAFETY: `i < num_tasks` was initialized in the spawn loop above.
+        let h = TaskHandle { handle: unsafe { mem_read_u64(handles_buf, i) } };
         let res = task_join(&h);
         task_handle_free(h);
         xor_acc = xor_acc ^ res;
@@ -146,8 +162,11 @@ fn main() -> i64 {
     }
 
     executor_destroy(exec);
-    mem_dealloc(handles_buf, num_tasks * 8, 8);
-    mem_dealloc(tasks_buf, max_tasks * 16, 8);
+    // SAFETY: All tasks have been joined and `handles_buf`/`tasks_buf` match their original allocation layouts.
+    unsafe {
+        mem_dealloc(handles_buf, num_tasks * 8, 8);
+        mem_dealloc(tasks_buf, max_tasks * 16, 8);
+    }
 
     println_i64(xor_acc);
     println_i64(sum_acc);

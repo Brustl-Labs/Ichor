@@ -54,7 +54,8 @@ fn bytes_rc_dec_and_maybe_free(alloc: &mut Allocator, shared_ptr: u64, shared_ca
     }
     let prev = sync_atomic_fetch_sub(shared_ptr, 1, 3);
     if prev <= 1 {
-        alloc_deallocate(alloc, shared_ptr, layout_array_u8(shared_cap + bytes_header_size()));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(alloc, shared_ptr, layout_array_u8(shared_cap + bytes_header_size())); }
     }
 }
 
@@ -98,7 +99,8 @@ fn bytes_get(b: &Bytes, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= b.len || b.ptr == (0 as u64) {
         return none_i64();
     }
-    return some_i64(buf_read_u8(b.ptr, idx));
+    // SAFETY: Reads an initialized byte within validated container bounds.
+    return some_i64(unsafe { buf_read_u8(b.ptr, idx) });
 }
 
 // Zero-copy, zero-allocation shallow clone (increments refcount).
@@ -329,7 +331,8 @@ fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
         let old_shared = b.shared_ptr;
         let old_lay = layout_array_u8(b.shared_cap + hdr);
         let new_lay = layout_array_u8(new_cap + hdr);
-        let res = alloc_reallocate(&mut b.alloc, old_shared, old_lay, new_lay);
+        // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+        let res = unsafe { alloc_reallocate(&mut b.alloc, old_shared, old_lay, new_lay) };
         if res.err != 0 {
             return res.err;
         }
@@ -349,7 +352,8 @@ fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
     sync_atomic_store(res.ptr, 1, 0);
     let new_data_ptr = res.ptr + (hdr as u64);
     if b.len > 0 && b.ptr != (0 as u64) {
-        buf_copy_bytes(new_data_ptr, b.ptr, b.len);
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(new_data_ptr, b.ptr, b.len); }
     }
     let old_shared = b.shared_ptr;
     let old_shared_cap = b.shared_cap;
@@ -369,7 +373,8 @@ fn bytes_mut_put_u8(b: &mut BytesMut, val: i64) -> i64 {
             return err;
         }
     }
-    buf_write_u8(b.ptr, b.len, val & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len, val & 255); }
     b.len = b.len + 1;
     return alloc_ok();
 }
@@ -379,8 +384,10 @@ fn bytes_mut_put_u16_be(b: &mut BytesMut, val: i64) -> i64 {
     if err != 0 {
         return err;
     }
-    buf_write_u8(b.ptr, b.len, (val >> 8) & 255);
-    buf_write_u8(b.ptr, b.len + 1, val & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len, (val >> 8) & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len + 1, val & 255); }
     b.len = b.len + 2;
     return alloc_ok();
 }
@@ -390,10 +397,14 @@ fn bytes_mut_put_u32_be(b: &mut BytesMut, val: i64) -> i64 {
     if err != 0 {
         return err;
     }
-    buf_write_u8(b.ptr, b.len, (val >> 24) & 255);
-    buf_write_u8(b.ptr, b.len + 1, (val >> 16) & 255);
-    buf_write_u8(b.ptr, b.len + 2, (val >> 8) & 255);
-    buf_write_u8(b.ptr, b.len + 3, val & 255);
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len, (val >> 24) & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len + 1, (val >> 16) & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len + 2, (val >> 8) & 255); }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    unsafe { buf_write_u8(b.ptr, b.len + 3, val & 255); }
     b.len = b.len + 4;
     return alloc_ok();
 }
@@ -406,7 +417,8 @@ fn bytes_mut_put_u64_be(b: &mut BytesMut, val: i64) -> i64 {
     let mut i = 0;
     while i < 8 {
         let shift = (7 - i) * 8;
-        buf_write_u8(b.ptr, b.len + i, (val >> shift) & 255);
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(b.ptr, b.len + i, (val >> shift) & 255); }
         i += 1;
     }
     b.len = b.len + 8;
@@ -421,7 +433,8 @@ fn bytes_mut_put_slice(b: &mut BytesMut, src: &Slice) -> i64 {
     if err != 0 {
         return err;
     }
-    buf_copy_bytes(b.ptr + (b.len as u64), src.ptr, src.len);
+    // SAFETY: Copies bytes between validated container buffer ranges.
+    unsafe { buf_copy_bytes(b.ptr + (b.len as u64), src.ptr, src.len); }
     b.len = b.len + src.len;
     return alloc_ok();
 }

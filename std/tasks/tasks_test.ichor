@@ -45,12 +45,17 @@ fn test_stackless_async_await() -> i64 {
 // 2. Stackless pollable Future on M:N work-stealing executor (canonical waker poll ABI)
 // State layout: [0]: step (__state), [1]: acc (__result), [2]: target
 fn poll_counter_future(state_ptr: u64, waker: u64) -> i64 {
-    let step = mem_read_i64(state_ptr, 0);
-    let acc = mem_read_i64(state_ptr, 1);
-    let target = mem_read_i64(state_ptr, 2);
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let step = unsafe { mem_read_i64(state_ptr, 0) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let acc = unsafe { mem_read_i64(state_ptr, 1) };
+    // SAFETY: Reads an initialized `i64` element within validated buffer bounds.
+    let target = unsafe { mem_read_i64(state_ptr, 2) };
     if step < target {
-        mem_write_i64(state_ptr, 0, step + 1);
-        mem_write_i64(state_ptr, 1, acc + step + 1);
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(state_ptr, 0, step + 1); }
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(state_ptr, 1, acc + step + 1); }
         task_rt_waker_wake(waker);
         return 0; // Pending -> re-queued via waker without OS stack
     }
@@ -61,19 +66,24 @@ fn test_executor_stackless_futures() -> i64 {
     let exec = executor_new(4);
     let mut sc = scope_new(&exec);
 
-    let states = mem_alloc(32 * 24, 8);
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let states = unsafe { mem_alloc(32 * 24, 8) };
     let mut i = 0;
     while i < 32 {
         let sptr = states + ((i * 24) as u64);
-        mem_write_i64(sptr, 0, 0); // step = 0
-        mem_write_i64(sptr, 1, 0); // acc (__result) = 0
-        mem_write_i64(sptr, 2, 10); // target = 10 -> sum(1..=10) = 55
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(sptr, 0, 0); } // step = 0
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(sptr, 1, 0); } // acc (__result) = 0
+        // SAFETY: Writes an `i64` element within validated writable buffer bounds.
+        unsafe { mem_write_i64(sptr, 2, 10); } // target = 10 -> sum(1..=10) = 55
         let fut = future_from_raw(fn_addr(poll_counter_future), sptr, 24);
         scope_spawn_future_result(&mut sc, fut);
         i += 1;
     }
     let jr = scope_join_all(sc);
-    mem_dealloc(states, 32 * 24, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(states, 32 * 24, 8); }
     executor_destroy(exec);
     // 32 * 55 = 1760
     if !jr.ok || jr.completed != 32 || jr.sum != 1760 { return 10; }
@@ -96,8 +106,10 @@ fn failing_child(arg: u64) -> i64 {
 }
 
 fn cancellable_sibling(arg: u64) -> i64 {
-    let started_ptr = mem_read_u64(arg, 0);
-    let seen_ptr = mem_read_u64(arg, 1);
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let started_ptr = unsafe { mem_read_u64(arg, 0) };
+    // SAFETY: Reads an initialized `u64` element within validated buffer bounds.
+    let seen_ptr = unsafe { mem_read_u64(arg, 1) };
     sync_atomic_fetch_add(started_ptr, 1, ordering_acq_rel());
     let mut spins = 0;
     while spins < 2000 {
@@ -115,9 +127,12 @@ fn test_scope_cancellation_cascade() -> i64 {
     let exec = executor_new(4);
     let started = atomic_new(0);
     let cancelled_seen = atomic_new(0);
-    let ctx = mem_alloc(16, 8);
-    mem_write_u64(ctx, 0, atomic_raw(&started));
-    mem_write_u64(ctx, 1, atomic_raw(&cancelled_seen));
+    // SAFETY: Allocates an owned heap buffer with validated size and alignment.
+    let ctx = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(ctx, 0, atomic_raw(&started)); }
+    // SAFETY: Writes a `u64` element within validated writable buffer bounds.
+    unsafe { mem_write_u64(ctx, 1, atomic_raw(&cancelled_seen)); }
     let mut sc = scope_new(&exec);
 
     scope_spawn(&mut sc, fn_addr(failing_child), atomic_raw(&started));
@@ -128,7 +143,8 @@ fn test_scope_cancellation_cascade() -> i64 {
     }
     let jr = scope_join_all(sc);
     let seen = atomic_load(&cancelled_seen, ordering_seq_cst());
-    mem_dealloc(ctx, 16, 8);
+    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+    unsafe { mem_dealloc(ctx, 16, 8); }
     atomic_free(started);
     atomic_free(cancelled_seen);
     executor_destroy(exec);

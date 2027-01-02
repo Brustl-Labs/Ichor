@@ -553,12 +553,18 @@ async fn compute_async(x: i64) -> i64 {
 
 // Stackless pollable Future state layout: [0]=step, [1]=acc (__result), [2]=target
 fn poll_sum_future(state_ptr: u64, waker: u64) -> i64 {
-    let step = mem_read_i64(state_ptr, 0);
-    let acc = mem_read_i64(state_ptr, 1);
-    let target = mem_read_i64(state_ptr, 2);
+    // SAFETY: `state_ptr` points to 3 initialized `i64` slots allocated for this future.
+    let step = unsafe { mem_read_i64(state_ptr, 0) };
+    // SAFETY: Slot 1 is within the 3-slot future state buffer.
+    let acc = unsafe { mem_read_i64(state_ptr, 1) };
+    // SAFETY: Slot 2 is within the 3-slot future state buffer.
+    let target = unsafe { mem_read_i64(state_ptr, 2) };
     if step < target {
-        mem_write_i64(state_ptr, 0, step + 1);
-        mem_write_i64(state_ptr, 1, acc + (step + 1));
+        // SAFETY: Updates slots 0 and 1 within the future state buffer before waking.
+        unsafe {
+            mem_write_i64(state_ptr, 0, step + 1);
+            mem_write_i64(state_ptr, 1, acc + (step + 1));
+        }
         task_rt_waker_wake(waker);
         return 0;
     }
@@ -574,19 +580,24 @@ fn main() -> i64 {
     let mut sc = scope_new(&exec);
 
     let task_count: i64 = 16;
-    let states = mem_alloc(task_count * 24, 8);
+    // SAFETY: Allocates `task_count` 24-byte future state slots owned until `scope_join_all` completes.
+    let states = unsafe { mem_alloc(task_count * 24, 8) };
     let mut i: i64 = 0;
     while i < task_count {
         let sptr = states + ((i * 24) as u64);
-        mem_write_i64(sptr, 0, 0);
-        mem_write_i64(sptr, 1, 0);
-        mem_write_i64(sptr, 2, 10); // sum(1..=10) = 55
+        // SAFETY: Initializes the 3 `i64` fields of future state `i`.
+        unsafe {
+            mem_write_i64(sptr, 0, 0);
+            mem_write_i64(sptr, 1, 0);
+            mem_write_i64(sptr, 2, 10); // sum(1..=10) = 55
+        }
         let fut = future_from_raw(fn_addr(poll_sum_future), sptr, 24);
         scope_spawn_future_result(&mut sc, fut);
         i += 1;
     }
     let jr = scope_join_all(sc);
-    mem_dealloc(states, task_count * 24, 8);
+    // SAFETY: All scoped tasks have joined; frees `states` with matching layout `(task_count * 24, 8)`.
+    unsafe { mem_dealloc(states, task_count * 24, 8); }
     executor_destroy(exec);
 
     if !jr.ok || jr.completed != task_count {

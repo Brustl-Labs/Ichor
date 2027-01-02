@@ -451,6 +451,47 @@ pub struct TypedProgram {
     pub try_catch_err_types: HashMap<(ModuleId, LocalExprId), Type>,
 }
 
+/// Returns the diagnostic safety note if `name` is an unsafe built-in intrinsic
+/// that requires an `unsafe` block or `unsafe fn` (`E0402`), or `None` if safe.
+fn unsafe_builtin_note(name: &str) -> Option<&'static str> {
+    match name {
+        "str_from_raw" => Some(
+            "constructing a `str` from a raw pointer and length requires valid UTF-8 memory for the slice lifetime",
+        ),
+        "mem_alloc"
+        | "mem_realloc"
+        | "mem_dealloc"
+        | "mem_read_i64"
+        | "mem_write_i64"
+        | "mem_read_u64"
+        | "mem_write_u64"
+        | "mem_read_u8"
+        | "mem_write_u8"
+        | "mem_copy_bytes"
+        | "mem_zero_bytes"
+        | "mem_read"
+        | "mem_write"
+        | "mem_ref"
+        | "mem_ref_mut"
+        | "mem_slice"
+        | "mem_slice_mut" => Some(
+            "raw memory intrinsics bypass bounds, alignment, lifetime, and aliasing checks",
+        ),
+        "sync_mutex_get" | "sync_rwlock_get" => Some(
+            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard`, `RwLockReadGuard`, or `RwLockWriteGuard` in safe code",
+        ),
+        "sync_mutex_set" | "sync_rwlock_set" => Some(
+            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard` or `RwLockWriteGuard` in safe code",
+        ),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `name` is a built-in intrinsic that requires `unsafe`.
+pub fn is_unsafe_builtin(name: &str) -> bool {
+    unsafe_builtin_note(name).is_some()
+}
+
 /// Returns `true` if `name` is one of the built-in portable SIMD intrinsics.
 pub fn is_simd_builtin(name: &str) -> bool {
     matches!(
@@ -5579,6 +5620,47 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn check_static_access(&mut self, name: &str, span: Span) -> Option<Type> {
+        let st = self.statics.get(name)?;
+        if st.mutable && self.unsafe_depth == 0 {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0404",
+                    format!(
+                        // SAFETY-REVIEW: diagnostic string literal enforcing E0404 unsafe boundary.
+                        "use of mutable static `{}` requires an `unsafe` block or `unsafe fn`",
+                        name
+                    ),
+                    span,
+                )
+                .with_note(
+                    "mutable global state can cause data races and aliasing violations",
+                    Some(st.span),
+                ),
+            );
+        }
+        Some(st.ty.clone())
+    }
+
+    fn check_unsafe_builtin(&mut self, callee: &str, span: Span) {
+        if let Some(note) = unsafe_builtin_note(callee) {
+            if self.unsafe_depth == 0 {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0402",
+                        format!(
+                            // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary.
+                            "call to unsafe intrinsic `{}` requires an `unsafe` block or `unsafe fn`",
+                            callee
+                        ),
+                        span,
+                    )
+                    .with_note(note, None),
+                );
+            }
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
         let is_try_operand = std::mem::replace(&mut self.in_try_op_operand, false);
         let ty = match &expr.kind {
@@ -5612,24 +5694,8 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(t) => t,
                 None => {
-                    if let Some(st) = self.statics.get(name) {
-                        if st.mutable && self.unsafe_depth == 0 {
-                            self.errors.push(
-                                Diagnostic::error(
-                                    "E0404",
-                                    format!(
-                                        "use of mutable static `{}` requires an `unsafe` block or `unsafe fn`",
-                                        name
-                                    ),
-                                    expr.span,
-                                )
-                                .with_note(
-                                    "mutable global state can cause data races and aliasing violations",
-                                    Some(st.span),
-                                ),
-                            );
-                        }
-                        st.ty.clone()
+                    if let Some(ty) = self.check_static_access(name, expr.span) {
+                        ty
                     } else if let Some(sig) = self.functions.get(name) {
                         let effects = self
                             .env
@@ -6406,8 +6472,8 @@ impl<'a> FnChecker<'a> {
                             return Type::Enum(prefix.clone());
                         }
                     }
-                    if let Some(st) = self.statics.get(last) {
-                        return st.ty.clone();
+                    if let Some(ty) = self.check_static_access(last, expr.span) {
+                        return ty;
                     }
                     if let Some(sig) = self.functions.get(last) {
                         let effects = self
@@ -6426,9 +6492,13 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Enum(prefix.clone())
                 } else if let Some(name) = segments.first() {
-                    self.lookup(name)
-                        .or_else(|| self.statics.get(name).map(|s| s.ty.clone()))
-                        .unwrap_or(Type::Error)
+                    if let Some(ty) = self.lookup(name) {
+                        ty
+                    } else if let Some(ty) = self.check_static_access(name, expr.span) {
+                        ty
+                    } else {
+                        Type::Error
+                    }
                 } else {
                     Type::Error
                 }
@@ -7769,6 +7839,7 @@ impl<'a> FnChecker<'a> {
         if is_simd_builtin(callee) {
             return self.check_simd_call(callee, args, expected, span);
         }
+        self.check_unsafe_builtin(callee, span);
         match callee {
             "cpu_has_avx2" | "cpu_has_fma" | "cpu_has_sse4_2" | "cpu_has_bmi1" | "cpu_has_bmi2" => {
                 self.check_builtin_args(callee, args, &[], span);
@@ -9134,44 +9205,10 @@ impl<'a> FnChecker<'a> {
                 return Type::Bool;
             }
             "sync_mutex_get" | "sync_rwlock_get" => {
-                if self.unsafe_depth == 0 {
-                    self.errors.push(
-                        Diagnostic::error(
-                            "E0402",
-                            format!(
-                                // SAFETY-REVIEW: diagnostic string literal explaining unsafe context requirement
-                                "call to unsafe intrinsic `{}` requires an `unsafe` block or `unsafe fn`",
-                                callee
-                            ),
-                            span,
-                        )
-                        .with_note(
-                            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard`, `RwLockReadGuard`, or `RwLockWriteGuard` in safe code",
-                            None,
-                        ),
-                    );
-                }
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::I64;
             }
             "sync_mutex_set" | "sync_rwlock_set" => {
-                if self.unsafe_depth == 0 {
-                    self.errors.push(
-                        Diagnostic::error(
-                            "E0402",
-                            format!(
-                                // SAFETY-REVIEW: diagnostic string literal explaining unsafe context requirement
-                                "call to unsafe intrinsic `{}` requires an `unsafe` block or `unsafe fn`",
-                                callee
-                            ),
-                            span,
-                        )
-                        .with_note(
-                            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard` or `RwLockWriteGuard` in safe code",
-                            None,
-                        ),
-                    );
-                }
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
             }
@@ -12173,6 +12210,120 @@ mod effect_safety_and_spawn_scoped_tests {
             checker.errors.is_empty(),
             "valid cyclic Sync &self handlers should terminate cleanly with no errors, got {:?}",
             checker.errors
+        );
+    }
+
+    #[test]
+    fn unsafe_builtin_guard_rejects_safe_and_allows_unsafe_context() {
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+
+        let unsafe_builtins = [
+            "str_from_raw",
+            "mem_alloc",
+            "mem_realloc",
+            "mem_dealloc",
+            "mem_read_i64",
+            "mem_write_i64",
+            "mem_read_u64",
+            "mem_write_u64",
+            "mem_read_u8",
+            "mem_write_u8",
+            "mem_copy_bytes",
+            "mem_zero_bytes",
+            "mem_read",
+            "mem_write",
+            "mem_ref",
+            "mem_ref_mut",
+            "mem_slice",
+            "mem_slice_mut",
+            "sync_mutex_get",
+            "sync_rwlock_get",
+            "sync_mutex_set",
+            "sync_rwlock_set",
+        ];
+
+        for name in unsafe_builtins {
+            assert!(is_unsafe_builtin(name), "`{}` must be classified as unsafe", name);
+
+            let mut safe_checker =
+                FnChecker::new(&structs, &functions, &statics, &trait_impls, "safe_fn", false);
+            safe_checker.check_unsafe_builtin(name, Span::new(1, 5));
+            assert!(
+                safe_checker.errors.iter().any(|d| d.code == "E0402" && d.message.contains(name)),
+                "safe call to `{}` must emit E0402, got {:?}",
+                name,
+                safe_checker.errors
+            );
+
+            let mut unsafe_checker =
+                FnChecker::new(&structs, &functions, &statics, &trait_impls, "unsafe_fn", true);
+            unsafe_checker.check_unsafe_builtin(name, Span::new(1, 5));
+            assert!(
+                unsafe_checker.errors.is_empty(),
+                "unsafe call to `{}` must not emit E0402, got {:?}",
+                name,
+                unsafe_checker.errors
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_and_unqualified_static_mut_paths_emit_e0404_when_safe() {
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let mut statics = HashMap::new();
+        statics.insert(
+            "COUNTER".to_string(),
+            StaticInfo {
+                name: "COUNTER".to_string(),
+                mutable: true,
+                is_const: false,
+                ty: Type::I64,
+                init_value: None,
+                span: Span::new(0, 10),
+            },
+        );
+        let trait_impls = HashMap::new();
+
+        let multi_path = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(1),
+            kind: ExprKind::PathExpr(vec!["state".to_string(), "COUNTER".to_string()]),
+            span: Span::new(20, 34),
+        };
+        let single_path = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(2),
+            kind: ExprKind::PathExpr(vec!["COUNTER".to_string()]),
+            span: Span::new(40, 47),
+        };
+
+        let mut safe_checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "safe_fn", false);
+        assert_eq!(safe_checker.check_expr(&multi_path, None), Type::I64);
+        assert_eq!(safe_checker.check_expr(&single_path, None), Type::I64);
+        let e0404_count = safe_checker
+            .errors
+            .iter()
+            .filter(|d| d.code == "E0404" && d.message.contains("COUNTER"))
+            .count();
+        assert_eq!(
+            e0404_count, 2,
+            "expected E0404 for both multi-segment and single-segment PathExpr, got {:?}",
+            safe_checker.errors
+        );
+
+        let mut unsafe_checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "unsafe_fn", true);
+        assert_eq!(unsafe_checker.check_expr(&multi_path, None), Type::I64);
+        assert_eq!(unsafe_checker.check_expr(&single_path, None), Type::I64);
+        assert!(
+            unsafe_checker.errors.is_empty(),
+            "unsafe context must allow qualified static mut access, got {:?}",
+            unsafe_checker.errors
         );
     }
 }

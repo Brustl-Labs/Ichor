@@ -65,19 +65,29 @@ fn scope_task_count(s: &Scope) -> i64 {
 // If any child fails (returns < 0), sibling tasks are immediately cancelled in the runtime
 // and awaited before freeing all scope resources.
 fn scope_join_all(s: Scope) -> ScopeJoinResult {
-    let stats = mem_alloc(5 * 8, 8);
-    mem_write_i64(stats, 0, 1);
-    mem_write_i64(stats, 1, 0);
-    mem_write_i64(stats, 2, 0);
-    mem_write_i64(stats, 3, 0);
-    mem_write_i64(stats, 4, 0);
+    // SAFETY: Allocates a 5-slot 8-byte-aligned output buffer owned exclusively by this call.
+    let stats = unsafe { mem_alloc(5 * 8, 8) };
+    // SAFETY: `stats` has 5 valid `i64` slots for initialization before `task_rt_scope_join_all`.
+    unsafe {
+        mem_write_i64(stats, 0, 1);
+        mem_write_i64(stats, 1, 0);
+        mem_write_i64(stats, 2, 0);
+        mem_write_i64(stats, 3, 0);
+        mem_write_i64(stats, 4, 0);
+    }
     task_rt_scope_join_all(s.handle, stats);
-    let ok_i = mem_read_i64(stats, 0);
-    let first_err = mem_read_i64(stats, 1);
-    let completed = mem_read_i64(stats, 2);
-    let cancelled = mem_read_i64(stats, 3);
-    let sum = mem_read_i64(stats, 4);
-    mem_dealloc(stats, 5 * 8, 8);
+    // SAFETY: `task_rt_scope_join_all` has completed and populated slots 0..5.
+    let ok_i = unsafe { mem_read_i64(stats, 0) };
+    // SAFETY: Slot 1 is within the 5-slot `stats` buffer.
+    let first_err = unsafe { mem_read_i64(stats, 1) };
+    // SAFETY: Slot 2 is within the 5-slot `stats` buffer.
+    let completed = unsafe { mem_read_i64(stats, 2) };
+    // SAFETY: Slot 3 is within the 5-slot `stats` buffer.
+    let cancelled = unsafe { mem_read_i64(stats, 3) };
+    // SAFETY: Slot 4 is within the 5-slot `stats` buffer.
+    let sum = unsafe { mem_read_i64(stats, 4) };
+    // SAFETY: `stats` was allocated with layout `(5 * 8, 8)` above and is not used afterwards.
+    unsafe { mem_dealloc(stats, 5 * 8, 8); }
     return ScopeJoinResult {
         ok: ok_i != 0,
         first_err: first_err,

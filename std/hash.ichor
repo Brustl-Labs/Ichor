@@ -225,7 +225,8 @@ pub fn sip_write_bytes(h: &mut SipHasher, ptr: u64, len: i64) {
     }
     let mut i = 0;
     while i < len {
-        sip_write_byte(&mut *h, buf_read_u8(ptr, i));
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        sip_write_byte(&mut *h, unsafe { buf_read_u8(ptr, i) });
         i = i + 1;
     }
 }

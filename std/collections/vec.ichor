@@ -100,7 +100,8 @@ fn vec_try_reserve(v: &mut Vec, additional: i64) -> i64 {
     if !new_lay.valid {
         return alloc_err_overflow();
     }
-    let res = alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay);
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let res = unsafe { alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay) };
     if res.err != 0 {
         return res.err;
     }
@@ -116,7 +117,8 @@ fn vec_try_push(v: &mut Vec, value: i64) -> i64 {
             return err;
         }
     }
-    buf_write_i64(v.ptr, v.len, value);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(v.ptr, v.len, value); }
     v.len = v.len + 1;
     return alloc_ok();
 }
@@ -126,7 +128,8 @@ fn vec_pop(v: &mut Vec) -> OptionI64 {
         return none_i64();
     }
     v.len = v.len - 1;
-    let val = buf_read_i64(v.ptr, v.len);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let val = unsafe { buf_read_i64(v.ptr, v.len) };
     return some_i64(val);
 }
 
@@ -134,14 +137,16 @@ fn vec_get(v: &Vec, index: i64) -> OptionI64 {
     if index < 0 || index >= v.len {
         return none_i64();
     }
-    return some_i64(buf_read_i64(v.ptr, index));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(v.ptr, index) });
 }
 
 fn vec_set(v: &mut Vec, index: i64, value: i64) -> bool {
     if index < 0 || index >= v.len {
         return false;
     }
-    buf_write_i64(v.ptr, index, value);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(v.ptr, index, value); }
     return true;
 }
 
@@ -149,11 +154,14 @@ fn vec_swap_remove(v: &mut Vec, index: i64) -> OptionI64 {
     if index < 0 || index >= v.len {
         return none_i64();
     }
-    let removed = buf_read_i64(v.ptr, index);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let removed = unsafe { buf_read_i64(v.ptr, index) };
     let last_idx = v.len - 1;
     if index != last_idx {
-        let last_val = buf_read_i64(v.ptr, last_idx);
-        buf_write_i64(v.ptr, index, last_val);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let last_val = unsafe { buf_read_i64(v.ptr, last_idx) };
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(v.ptr, index, last_val); }
     }
     v.len = last_idx;
     return some_i64(removed);
@@ -181,7 +189,8 @@ fn vec_try_shrink_to_fit(v: &mut Vec) -> i64 {
         if v.ptr != (0 as u64) && v.cap > 0 {
             let old_ptr = v.ptr;
             let old_cap = v.cap;
-            alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap)); }
         }
         v.ptr = 0 as u64;
         v.cap = 0;
@@ -190,7 +199,8 @@ fn vec_try_shrink_to_fit(v: &mut Vec) -> i64 {
     let old_ptr = v.ptr;
     let old_lay = layout_array_i64(v.cap);
     let new_lay = layout_array_i64(v.len);
-    let res = alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay);
+    // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+    let res = unsafe { alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay) };
     if res.err != 0 {
         return res.err;
     }
@@ -200,7 +210,8 @@ fn vec_try_shrink_to_fit(v: &mut Vec) -> i64 {
 }
 
 fn vec_as_slice(v: &Vec) -> SliceI64 {
-    return slice_i64_new(v.ptr, v.len);
+    // SAFETY: Constructs a `SliceI64` over a live owned `i64` buffer for its valid length.
+    return unsafe { slice_i64_new(v.ptr, v.len) };
 }
 
 fn vec_iter(v: &Vec) -> VecIter {
@@ -215,7 +226,8 @@ fn vec_iter_next(it: &mut VecIter) -> OptionI64 {
     if it.index >= it.len || it.ptr == (0 as u64) {
         return none_i64();
     }
-    let val = buf_read_i64(it.ptr, it.index);
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    let val = unsafe { buf_read_i64(it.ptr, it.index) };
     it.index = it.index + 1;
     return some_i64(val);
 }
@@ -224,7 +236,8 @@ fn vec_free(mut v: Vec) -> Allocator {
     if v.ptr != (0 as u64) && v.cap > 0 {
         let old_ptr = v.ptr;
         let old_cap = v.cap;
-        alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap)); }
     }
     return v.alloc;
 }
@@ -279,7 +292,8 @@ impl<T> Iter<T> {
         }
         let idx = self.index;
         self.index = idx + 1;
-        return Option::Some(buf_ref::<T>(self.ptr, idx));
+        // SAFETY: Borrows an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_ref::<T>(self.ptr, idx) });
     }
 
     pub fn filter(self: &Iter<T>, pred: fn(view T) -> bool) -> FilterIter<T> {
@@ -307,7 +321,8 @@ impl<T> FilterIter<T> {
         while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
             let idx = self.index;
             self.index = idx + 1;
-            let elem = buf_ref::<T>(self.ptr, idx);
+            // SAFETY: Borrows an initialized typed element within validated container bounds.
+            let elem = unsafe { buf_ref::<T>(self.ptr, idx) };
             if f(elem) {
                 return Option::Some(elem);
             }
@@ -319,7 +334,8 @@ impl<T> FilterIter<T> {
         let f = self.pred;
         let mut n = 0;
         while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
-            let elem = buf_ref::<T>(self.ptr, self.index);
+            // SAFETY: Borrows an initialized typed element within validated container bounds.
+            let elem = unsafe { buf_ref::<T>(self.ptr, self.index) };
             self.index = self.index + 1;
             if f(elem) {
                 n = n + 1;
@@ -336,7 +352,8 @@ impl<T> IterMut<T> {
         }
         let idx = self.index;
         self.index = idx + 1;
-        return Option::Some(buf_ref_mut::<T>(self.ptr, idx));
+        // SAFETY: Exclusively borrows an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_ref_mut::<T>(self.ptr, idx) });
     }
 
     pub fn count(mut self: IterMut<T>) -> i64 {
@@ -355,7 +372,8 @@ impl<T> IntoIter<T> {
             if self.ptr != (0 as u64) && self.cap > 0 {
                 let old_ptr = self.ptr;
                 let old_cap = self.cap;
-                alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap));
+                // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+                unsafe { alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap)); }
                 self.ptr = 0 as u64;
                 self.cap = 0;
             }
@@ -363,7 +381,8 @@ impl<T> IntoIter<T> {
         }
         let idx = self.index;
         self.index = idx + 1;
-        return Option::Some(buf_read::<T>(self.ptr, idx));
+        // SAFETY: Reads an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_read::<T>(self.ptr, idx) });
     }
 
     pub fn count(mut self: IntoIter<T>) -> i64 {
@@ -372,7 +391,8 @@ impl<T> IntoIter<T> {
         if self.ptr != (0 as u64) && self.cap > 0 {
             let old_ptr = self.ptr;
             let old_cap = self.cap;
-            alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap)); }
             self.ptr = 0 as u64;
             self.cap = 0;
         }
@@ -386,7 +406,8 @@ impl<T> IntoIter<T> {
     pub fn free(move self: IntoIter<T>) {
         if self.ptr != (0 as u64) && self.cap > 0 {
             let mut a = self.alloc;
-            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap)); }
         }
     }
 
@@ -394,7 +415,8 @@ impl<T> IntoIter<T> {
     pub fn free_into_alloc(move self: IntoIter<T>) -> Allocator {
         let mut a = self.alloc;
         if self.ptr != (0 as u64) && self.cap > 0 {
-            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap)); }
         }
         return a;
     }
@@ -466,7 +488,8 @@ impl<T> Vec<T> {
         if !new_lay.valid {
             return false;
         }
-        let res = alloc_reallocate(&mut self.alloc, old_ptr, old_lay, new_lay);
+        // SAFETY: Reallocates a live buffer owned by this container with its matching old layout.
+        let res = unsafe { alloc_reallocate(&mut self.alloc, old_ptr, old_lay, new_lay) };
         if res.err != 0 {
             return false;
         }
@@ -481,7 +504,8 @@ impl<T> Vec<T> {
                 return false;
             }
         }
-        buf_write::<T>(self.ptr, self.len, value);
+        // SAFETY: Writes a typed element within validated writable container bounds.
+        unsafe { buf_write::<T>(self.ptr, self.len, value); }
         self.len = self.len + 1;
         return true;
     }
@@ -491,7 +515,8 @@ impl<T> Vec<T> {
             return Option::None;
         }
         self.len = self.len - 1;
-        return Option::Some(buf_read::<T>(self.ptr, self.len));
+        // SAFETY: Reads an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_read::<T>(self.ptr, self.len) });
     }
 
     pub fn clear(self: &mut Vec<T>) {
@@ -503,7 +528,8 @@ impl<T> Vec<T> {
         if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
-        return Option::Some(buf_ref::<T>(self.ptr, index));
+        // SAFETY: Borrows an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_ref::<T>(self.ptr, index) });
     }
 
     /// Exclusively borrows the element at `index` mutably without cloning.
@@ -511,7 +537,8 @@ impl<T> Vec<T> {
         if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
-        return Option::Some(buf_ref_mut::<T>(self.ptr, index));
+        // SAFETY: Exclusively borrows an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_ref_mut::<T>(self.ptr, index) });
     }
 
     /// Explicit opt-in clone of the element at `index`.
@@ -519,7 +546,8 @@ impl<T> Vec<T> {
         if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
-        return Option::Some(buf_read::<T>(self.ptr, index));
+        // SAFETY: Reads an initialized typed element within validated container bounds.
+        return Option::Some(unsafe { buf_read::<T>(self.ptr, index) });
     }
 
     /// First-class lazy borrowing iterator yielding `view T`.
@@ -556,11 +584,14 @@ impl<T> Vec<T> {
         let mut write_idx = 0;
         let mut read_idx = 0;
         while read_idx < self.len {
-            let elem = buf_ref::<T>(self.ptr, read_idx);
+            // SAFETY: Borrows an initialized typed element within validated container bounds.
+            let elem = unsafe { buf_ref::<T>(self.ptr, read_idx) };
             if pred(elem) {
                 if write_idx != read_idx {
-                    let moved = buf_read::<T>(self.ptr, read_idx);
-                    buf_write::<T>(self.ptr, write_idx, moved);
+                    // SAFETY: Reads an initialized typed element within validated container bounds.
+                    let moved = unsafe { buf_read::<T>(self.ptr, read_idx) };
+                    // SAFETY: Writes a typed element within validated writable container bounds.
+                    unsafe { buf_write::<T>(self.ptr, write_idx, moved); }
                 }
                 write_idx = write_idx + 1;
             }
@@ -574,9 +605,11 @@ impl<T> Vec<T> {
         let mut out: Vec<T> = Vec::new();
         let mut i = 0;
         while i < self.len {
-            let elem = buf_ref::<T>(self.ptr, i);
+            // SAFETY: Borrows an initialized typed element within validated container bounds.
+            let elem = unsafe { buf_ref::<T>(self.ptr, i) };
             if pred(elem) {
-                out.push(buf_read::<T>(self.ptr, i));
+                // SAFETY: Reads an initialized typed element within validated container bounds.
+                out.push(unsafe { buf_read::<T>(self.ptr, i) });
             }
             i = i + 1;
         }
@@ -587,7 +620,8 @@ impl<T> Vec<T> {
     pub fn free(move self: Vec<T>) {
         if self.ptr != (0 as u64) && self.cap > 0 {
             let mut a = self.alloc;
-            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+            // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+            unsafe { alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap)); }
         }
     }
 }

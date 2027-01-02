@@ -116,20 +116,26 @@ fn soa_try_reserve(s: &mut SoA, additional: i64) -> i64 {
     }
     let r1 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
     if r1.err != 0 {
-        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap)); }
         return r1.err;
     }
     let r2 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
     if r2.err != 0 {
-        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
-        alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap)); }
         return r2.err;
     }
     let r3 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
     if r3.err != 0 {
-        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
-        alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap));
-        alloc_deallocate(&mut s.alloc, r2.ptr, layout_array_i64(new_cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, r2.ptr, layout_array_i64(new_cap)); }
         return r3.err;
     }
 
@@ -140,14 +146,22 @@ fn soa_try_reserve(s: &mut SoA, additional: i64) -> i64 {
     let old_c3 = s.col3;
     if old_cap > 0 {
         let copy_bytes = s.len * 8;
-        buf_copy_bytes(r0.ptr, old_c0, copy_bytes);
-        buf_copy_bytes(r1.ptr, old_c1, copy_bytes);
-        buf_copy_bytes(r2.ptr, old_c2, copy_bytes);
-        buf_copy_bytes(r3.ptr, old_c3, copy_bytes);
-        alloc_deallocate(&mut s.alloc, old_c0, layout_array_i64(old_cap));
-        alloc_deallocate(&mut s.alloc, old_c1, layout_array_i64(old_cap));
-        alloc_deallocate(&mut s.alloc, old_c2, layout_array_i64(old_cap));
-        alloc_deallocate(&mut s.alloc, old_c3, layout_array_i64(old_cap));
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r0.ptr, old_c0, copy_bytes); }
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r1.ptr, old_c1, copy_bytes); }
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r2.ptr, old_c2, copy_bytes); }
+        // SAFETY: Copies bytes between validated container buffer ranges.
+        unsafe { buf_copy_bytes(r3.ptr, old_c3, copy_bytes); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, old_c0, layout_array_i64(old_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, old_c1, layout_array_i64(old_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, old_c2, layout_array_i64(old_cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, old_c3, layout_array_i64(old_cap)); }
     }
 
     s.col0 = r0.ptr;
@@ -166,10 +180,14 @@ fn soa_try_push(s: &mut SoA, c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
         }
     }
     let idx = s.len;
-    buf_write_i64(s.col0, idx, c0);
-    buf_write_i64(s.col1, idx, c1);
-    buf_write_i64(s.col2, idx, c2);
-    buf_write_i64(s.col3, idx, c3);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col0, idx, c0); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col1, idx, c1); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col2, idx, c2); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col3, idx, c3); }
     s.len = idx + 1;
     return alloc_ok();
 }
@@ -180,10 +198,14 @@ fn soa_get_row(s: &SoA, idx: i64) -> SoARowOption {
     }
     return SoARowOption {
         found: true,
-        c0: buf_read_i64(s.col0, idx),
-        c1: buf_read_i64(s.col1, idx),
-        c2: buf_read_i64(s.col2, idx),
-        c3: buf_read_i64(s.col3, idx),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c0: unsafe { buf_read_i64(s.col0, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c1: unsafe { buf_read_i64(s.col1, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c2: unsafe { buf_read_i64(s.col2, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c3: unsafe { buf_read_i64(s.col3, idx) },
     };
 }
 
@@ -191,10 +213,14 @@ fn soa_set_row(s: &mut SoA, idx: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> boo
     if idx < 0 || idx >= s.len {
         return false;
     }
-    buf_write_i64(s.col0, idx, c0);
-    buf_write_i64(s.col1, idx, c1);
-    buf_write_i64(s.col2, idx, c2);
-    buf_write_i64(s.col3, idx, c3);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col0, idx, c0); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col1, idx, c1); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col2, idx, c2); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(s.col3, idx, c3); }
     return true;
 }
 
@@ -202,44 +228,52 @@ fn soa_get_col0(s: &SoA, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= s.len {
         return none_i64();
     }
-    return some_i64(buf_read_i64(s.col0, idx));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(s.col0, idx) });
 }
 
 fn soa_get_col1(s: &SoA, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= s.len {
         return none_i64();
     }
-    return some_i64(buf_read_i64(s.col1, idx));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(s.col1, idx) });
 }
 
 fn soa_get_col2(s: &SoA, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= s.len {
         return none_i64();
     }
-    return some_i64(buf_read_i64(s.col2, idx));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(s.col2, idx) });
 }
 
 fn soa_get_col3(s: &SoA, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= s.len {
         return none_i64();
     }
-    return some_i64(buf_read_i64(s.col3, idx));
+    // SAFETY: Reads an initialized `i64` element within validated container bounds.
+    return some_i64(unsafe { buf_read_i64(s.col3, idx) });
 }
 
 fn soa_col0_slice(s: &SoA) -> SliceI64 {
-    return slice_i64_new(s.col0, s.len);
+    // SAFETY: Constructs a `SliceI64` over a live owned `i64` buffer for its valid length.
+    return unsafe { slice_i64_new(s.col0, s.len) };
 }
 
 fn soa_col1_slice(s: &SoA) -> SliceI64 {
-    return slice_i64_new(s.col1, s.len);
+    // SAFETY: Constructs a `SliceI64` over a live owned `i64` buffer for its valid length.
+    return unsafe { slice_i64_new(s.col1, s.len) };
 }
 
 fn soa_col2_slice(s: &SoA) -> SliceI64 {
-    return slice_i64_new(s.col2, s.len);
+    // SAFETY: Constructs a `SliceI64` over a live owned `i64` buffer for its valid length.
+    return unsafe { slice_i64_new(s.col2, s.len) };
 }
 
 fn soa_col3_slice(s: &SoA) -> SliceI64 {
-    return slice_i64_new(s.col3, s.len);
+    // SAFETY: Constructs a `SliceI64` over a live owned `i64` buffer for its valid length.
+    return unsafe { slice_i64_new(s.col3, s.len) };
 }
 
 // Cache-friendly contiguous column reduction (touches only col0!)
@@ -247,7 +281,8 @@ fn soa_sum_col0(s: &SoA) -> i64 {
     let mut acc = 0;
     let mut i = 0;
     while i < s.len {
-        acc += buf_read_i64(s.col0, i);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        acc += unsafe { buf_read_i64(s.col0, i) };
         i += 1;
     }
     return acc;
@@ -257,9 +292,12 @@ fn soa_sum_col0(s: &SoA) -> i64 {
 fn soa_axpy_col0_col1(s: &mut SoA, scale: i64) {
     let mut i = 0;
     while i < s.len {
-        let a = buf_read_i64(s.col0, i);
-        let b = buf_read_i64(s.col1, i);
-        buf_write_i64(s.col0, i, a + scale * b);
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let a = unsafe { buf_read_i64(s.col0, i) };
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        let b = unsafe { buf_read_i64(s.col1, i) };
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(s.col0, i, a + scale * b); }
         i += 1;
     }
 }
@@ -270,17 +308,25 @@ fn soa_swap_remove(s: &mut SoA, idx: i64) -> SoARowOption {
     }
     let out = SoARowOption {
         found: true,
-        c0: buf_read_i64(s.col0, idx),
-        c1: buf_read_i64(s.col1, idx),
-        c2: buf_read_i64(s.col2, idx),
-        c3: buf_read_i64(s.col3, idx),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c0: unsafe { buf_read_i64(s.col0, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c1: unsafe { buf_read_i64(s.col1, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c2: unsafe { buf_read_i64(s.col2, idx) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        c3: unsafe { buf_read_i64(s.col3, idx) },
     };
     let last = s.len - 1;
     if idx != last {
-        buf_write_i64(s.col0, idx, buf_read_i64(s.col0, last));
-        buf_write_i64(s.col1, idx, buf_read_i64(s.col1, last));
-        buf_write_i64(s.col2, idx, buf_read_i64(s.col2, last));
-        buf_write_i64(s.col3, idx, buf_read_i64(s.col3, last));
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(s.col0, idx, unsafe { buf_read_i64(s.col0, last) }); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(s.col1, idx, unsafe { buf_read_i64(s.col1, last) }); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(s.col2, idx, unsafe { buf_read_i64(s.col2, last) }); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(s.col3, idx, unsafe { buf_read_i64(s.col3, last) }); }
     }
     s.len = last;
     return out;
@@ -310,10 +356,14 @@ fn soa_free(mut s: SoA) -> Allocator {
     let c2 = s.col2;
     let c3 = s.col3;
     if cap > 0 {
-        alloc_deallocate(&mut s.alloc, c0, layout_array_i64(cap));
-        alloc_deallocate(&mut s.alloc, c1, layout_array_i64(cap));
-        alloc_deallocate(&mut s.alloc, c2, layout_array_i64(cap));
-        alloc_deallocate(&mut s.alloc, c3, layout_array_i64(cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, c0, layout_array_i64(cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, c1, layout_array_i64(cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, c2, layout_array_i64(cap)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut s.alloc, c3, layout_array_i64(cap)); }
     }
     return s.alloc;
 }

@@ -61,8 +61,10 @@ fn iovec_list_new(cap: i64) -> IoVecListCreateResult {
     let p_mem = alloc_allocate_zeroed(&mut a, layout_array_u64(c));
     let l_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(c));
     if p_mem.err != 0 || l_mem.err != 0 {
-        if p_mem.err == 0 { alloc_deallocate(&mut a, p_mem.ptr, layout_array_u64(c)); }
-        if l_mem.err == 0 { alloc_deallocate(&mut a, l_mem.ptr, layout_array_i64(c)); }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if p_mem.err == 0 { unsafe { alloc_deallocate(&mut a, p_mem.ptr, layout_array_u64(c)) }; }
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        if l_mem.err == 0 { unsafe { alloc_deallocate(&mut a, l_mem.ptr, layout_array_i64(c)) }; }
         return IoVecListCreateResult {
             list: IoVecList { ptrs: 0 as u64, lens: 0 as u64, count: 0, cap: 0, alloc: a },
             err: io_err_out_of_memory(),
@@ -82,8 +84,10 @@ fn iovec_list_push_raw(v: &mut IoVecList, ptr: u64, len: i64) -> i64 {
     if v.count >= v.cap || len < 0 {
         return io_err_invalid_input();
     }
-    buf_write_u64(v.ptrs, v.count, ptr);
-    buf_write_i64(v.lens, v.count, len);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(v.ptrs, v.count, ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(v.lens, v.count, len); }
     v.count = v.count + 1;
     return io_ok();
 }
@@ -95,10 +99,12 @@ fn iovec_list_push_slice(v: &mut IoVecList, s: &Slice) -> i64 {
 fn iovec_list_free(v: IoVecList) {
     let mut a = v.alloc;
     if v.ptrs != (0 as u64) && v.cap > 0 {
-        alloc_deallocate(&mut a, v.ptrs, layout_array_u64(v.cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a, v.ptrs, layout_array_u64(v.cap)); }
     }
     if v.lens != (0 as u64) && v.cap > 0 {
-        alloc_deallocate(&mut a, v.lens, layout_array_i64(v.cap));
+        // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+        unsafe { alloc_deallocate(&mut a, v.lens, layout_array_i64(v.cap)); }
     }
 }
 
@@ -468,9 +474,12 @@ fn io_peek_batch_cqe(e: &mut IoEngine, out_buf: u64, max_count: i64) -> i64 {
             break;
         }
         let base = n * 3;
-        buf_write_i64(out_buf, base + 0, c.user_data as i64);
-        buf_write_i64(out_buf, base + 1, c.res);
-        buf_write_i64(out_buf, base + 2, c.flags);
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(out_buf, base + 0, c.user_data as i64); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(out_buf, base + 1, c.res); }
+        // SAFETY: Writes an `i64` element within validated writable container bounds.
+        unsafe { buf_write_i64(out_buf, base + 2, c.flags); }
         n += 1;
     }
     return n;
@@ -479,9 +488,12 @@ fn io_peek_batch_cqe(e: &mut IoEngine, out_buf: u64, max_count: i64) -> i64 {
 fn io_cqe_batch_get(out_buf: u64, idx: i64) -> IoCompletion {
     let base = idx * 3;
     return IoCompletion {
-        user_data: buf_read_i64(out_buf, base + 0) as u64,
-        res: buf_read_i64(out_buf, base + 1),
-        flags: buf_read_i64(out_buf, base + 2),
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        user_data: (unsafe { buf_read_i64(out_buf, base + 0) }) as u64,
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        res: unsafe { buf_read_i64(out_buf, base + 1) },
+        // SAFETY: Reads an initialized `i64` element within validated container bounds.
+        flags: unsafe { buf_read_i64(out_buf, base + 2) },
         valid: true,
     };
 }

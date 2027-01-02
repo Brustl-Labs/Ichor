@@ -41,15 +41,19 @@ impl !Send for Rc {}
 impl !Sync for Rc {}
 
 fn rc_new(val: i64) -> Rc {
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, val);
+    // SAFETY: Allocates an 8-byte-aligned `i64` slot owned by the returned `Rc`.
+    let slot = unsafe { mem_alloc(8, 8) };
+    // SAFETY: `slot` was just allocated with space for one `i64`.
+    unsafe { mem_write_i64(slot, 0, val); }
     return Rc { ptr: slot, strong_count: 1 };
 }
 
 fn rc_get(r: &Rc) -> i64 {
-    return mem_read_i64(r.ptr, 0);
+    // SAFETY: `r.ptr` is live for the duration of `&Rc` and holds an initialized `i64`.
+    return unsafe { mem_read_i64(r.ptr, 0) };
 }
 
 fn rc_free(r: Rc) {
-    mem_dealloc(r.ptr, 8, 8);
+    // SAFETY: `r` is consumed by value and `r.ptr` was allocated with layout `(8, 8)` by `rc_new`.
+    unsafe { mem_dealloc(r.ptr, 8, 8); }
 }

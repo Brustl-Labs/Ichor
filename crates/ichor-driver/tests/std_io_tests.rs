@@ -318,7 +318,8 @@ import std::tasks::future;
 // [0] inited, [1] __result, [2] p_ptr, [3] p_len, [4] fd, [5] buf,
 // [6] size, [7] total, [8] err, [9] op_handle, [10] started_atom
 fn poll_cancel_file_read(state_ptr: u64, waker: u64) -> i64 {{
-    let inited = mem_read_i64(state_ptr, 0);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let inited = unsafe {{ mem_read_i64(state_ptr, 0) }};
     let mut fut = FileReadAllFuture {{
         fd: -1,
         buf: 0 as u64,
@@ -329,36 +330,54 @@ fn poll_cancel_file_read(state_ptr: u64, waker: u64) -> i64 {{
         __result: FileBytes {{ ptr: 0 as u64, len: 0, err: 0 }},
     }};
     if inited == 0 {{
-        let p_ptr = mem_read_u64(state_ptr, 2);
-        let p_len = mem_read_i64(state_ptr, 3);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let p_ptr = unsafe {{ mem_read_u64(state_ptr, 2) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        let p_len = unsafe {{ mem_read_i64(state_ptr, 3) }};
         fut = fs_read_file_async(p_ptr, p_len);
-        mem_write_i64(state_ptr, 0, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 0, 1); }}
     }} else {{
-        fut.fd = mem_read_i64(state_ptr, 4);
-        fut.buf = mem_read_u64(state_ptr, 5);
-        fut.size = mem_read_i64(state_ptr, 6);
-        fut.total = mem_read_i64(state_ptr, 7);
-        fut.err = mem_read_i64(state_ptr, 8);
-        fut.op_handle = mem_read_u64(state_ptr, 9);
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.fd = unsafe {{ mem_read_i64(state_ptr, 4) }};
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        fut.buf = unsafe {{ mem_read_u64(state_ptr, 5) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.size = unsafe {{ mem_read_i64(state_ptr, 6) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.total = unsafe {{ mem_read_i64(state_ptr, 7) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.err = unsafe {{ mem_read_i64(state_ptr, 8) }};
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        fut.op_handle = unsafe {{ mem_read_u64(state_ptr, 9) }};
     }}
     let st = __poll_FileReadAllFuture(&mut fut, waker);
-    mem_write_i64(state_ptr, 4, fut.fd);
-    mem_write_u64(state_ptr, 5, fut.buf);
-    mem_write_i64(state_ptr, 6, fut.size);
-    mem_write_i64(state_ptr, 7, fut.total);
-    mem_write_i64(state_ptr, 8, fut.err);
-    mem_write_u64(state_ptr, 9, fut.op_handle);
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 4, fut.fd); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 5, fut.buf); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 6, fut.size); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 7, fut.total); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 8, fut.err); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 9, fut.op_handle); }}
     if inited == 0 {{
-        let started_atom = mem_read_u64(state_ptr, 10);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let started_atom = unsafe {{ mem_read_u64(state_ptr, 10) }};
         sync_atomic_store(started_atom, 1, ordering_release());
     }}
     if st == 1 {{
-        mem_write_i64(state_ptr, 1, fut.__result.err);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, fut.__result.err); }}
         fs_free_file_bytes(fut.__result);
         return 1;
     }}
     if st == 2 {{
-        mem_write_i64(state_ptr, 1, -125);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, -125); }}
         return 2;
     }}
     return 0;
@@ -368,7 +387,8 @@ fn poll_cancel_file_read(state_ptr: u64, waker: u64) -> i64 {{
 // [0] inited, [1] __result, [2] p_ptr, [3] p_len, [4] fd, [5] data_ptr,
 // [6] data_len, [7] written, [8] err, [9] op_handle, [10] started_atom
 fn poll_cancel_file_write(state_ptr: u64, waker: u64) -> i64 {{
-    let inited = mem_read_i64(state_ptr, 0);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let inited = unsafe {{ mem_read_i64(state_ptr, 0) }};
     let mut fut = FileWriteAllFuture {{
         fd: -1,
         data_ptr: 0 as u64,
@@ -379,35 +399,53 @@ fn poll_cancel_file_write(state_ptr: u64, waker: u64) -> i64 {{
         __result: 0,
     }};
     if inited == 0 {{
-        let p_ptr = mem_read_u64(state_ptr, 2);
-        let p_len = mem_read_i64(state_ptr, 3);
-        let d_ptr = mem_read_u64(state_ptr, 5);
-        let d_len = mem_read_i64(state_ptr, 6);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let p_ptr = unsafe {{ mem_read_u64(state_ptr, 2) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        let p_len = unsafe {{ mem_read_i64(state_ptr, 3) }};
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let d_ptr = unsafe {{ mem_read_u64(state_ptr, 5) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        let d_len = unsafe {{ mem_read_i64(state_ptr, 6) }};
         fut = fs_write_file_async(p_ptr, p_len, d_ptr, d_len);
-        mem_write_i64(state_ptr, 0, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 0, 1); }}
     }} else {{
-        fut.fd = mem_read_i64(state_ptr, 4);
-        fut.data_ptr = mem_read_u64(state_ptr, 5);
-        fut.data_len = mem_read_i64(state_ptr, 6);
-        fut.written = mem_read_i64(state_ptr, 7);
-        fut.err = mem_read_i64(state_ptr, 8);
-        fut.op_handle = mem_read_u64(state_ptr, 9);
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.fd = unsafe {{ mem_read_i64(state_ptr, 4) }};
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        fut.data_ptr = unsafe {{ mem_read_u64(state_ptr, 5) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.data_len = unsafe {{ mem_read_i64(state_ptr, 6) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.written = unsafe {{ mem_read_i64(state_ptr, 7) }};
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        fut.err = unsafe {{ mem_read_i64(state_ptr, 8) }};
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        fut.op_handle = unsafe {{ mem_read_u64(state_ptr, 9) }};
     }}
     let st = __poll_FileWriteAllFuture(&mut fut, waker);
-    mem_write_i64(state_ptr, 4, fut.fd);
-    mem_write_i64(state_ptr, 7, fut.written);
-    mem_write_i64(state_ptr, 8, fut.err);
-    mem_write_u64(state_ptr, 9, fut.op_handle);
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 4, fut.fd); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 7, fut.written); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 8, fut.err); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 9, fut.op_handle); }}
     if inited == 0 {{
-        let started_atom = mem_read_u64(state_ptr, 10);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let started_atom = unsafe {{ mem_read_u64(state_ptr, 10) }};
         sync_atomic_store(started_atom, 1, ordering_release());
     }}
     if st == 1 {{
-        mem_write_i64(state_ptr, 1, fut.__result);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, fut.__result); }}
         return 1;
     }}
     if st == 2 {{
-        mem_write_i64(state_ptr, 1, -125);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, -125); }}
         return 2;
     }}
     return 0;
@@ -416,19 +454,25 @@ fn poll_cancel_file_write(state_ptr: u64, waker: u64) -> i64 {{
 // State layout for TcpAcceptFuture cancel wrapper (6 x 8 = 48 bytes):
 // [0] inited, [1] __result, [2] listen_fd, [3] op_handle, [4] started_atom, [5] gate_atom
 fn poll_cancel_tcp_accept(state_ptr: u64, waker: u64) -> i64 {{
-    let inited = mem_read_i64(state_ptr, 0);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let inited = unsafe {{ mem_read_i64(state_ptr, 0) }};
     let mut fut = TcpAcceptFuture {{
-        listen_fd: mem_read_i64(state_ptr, 2),
-        op_handle: mem_read_u64(state_ptr, 3),
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        listen_fd: unsafe {{ mem_read_i64(state_ptr, 2) }},
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        op_handle: unsafe {{ mem_read_u64(state_ptr, 3) }},
         __result: TcpStream {{ fd: -1, err: 0 }},
     }};
     if inited == 0 {{
-        mem_write_i64(state_ptr, 0, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 0, 1); }}
     }}
     let st = __poll_TcpAcceptFuture(&mut fut, waker);
-    mem_write_u64(state_ptr, 3, fut.op_handle);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 3, fut.op_handle); }}
     if inited == 0 {{
-        let started_atom = mem_read_u64(state_ptr, 4);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let started_atom = unsafe {{ mem_read_u64(state_ptr, 4) }};
         sync_atomic_store(started_atom, 1, ordering_release());
     }}
     if st == 1 {{
@@ -436,11 +480,13 @@ fn poll_cancel_tcp_accept(state_ptr: u64, waker: u64) -> i64 {{
             let mut s = fut.__result;
             tcp_stream_close(&mut s);
         }}
-        mem_write_i64(state_ptr, 1, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, 1); }}
         return 1;
     }}
     if st == 2 {{
-        mem_write_i64(state_ptr, 1, -125);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, -125); }}
         return 2;
     }}
     return 0;
@@ -449,22 +495,28 @@ fn poll_cancel_tcp_accept(state_ptr: u64, waker: u64) -> i64 {{
 // State layout for TcpConnectFuture cancel wrapper (5 x 8 = 40 bytes):
 // [0] inited, [1] __result, [2] port, [3] op_handle, [4] started_atom
 fn poll_cancel_tcp_connect(state_ptr: u64, waker: u64) -> i64 {{
-    let inited = mem_read_i64(state_ptr, 0);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let inited = unsafe {{ mem_read_i64(state_ptr, 0) }};
     let mut fut = TcpConnectFuture {{
         host_ptr: 0 as u64,
         host_len: 0,
-        port: mem_read_i64(state_ptr, 2),
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        port: unsafe {{ mem_read_i64(state_ptr, 2) }},
         is_loopback: true,
-        op_handle: mem_read_u64(state_ptr, 3),
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        op_handle: unsafe {{ mem_read_u64(state_ptr, 3) }},
         __result: TcpStream {{ fd: -1, err: 0 }},
     }};
     if inited == 0 {{
-        mem_write_i64(state_ptr, 0, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 0, 1); }}
     }}
     let st = __poll_TcpConnectFuture(&mut fut, waker);
-    mem_write_u64(state_ptr, 3, fut.op_handle);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 3, fut.op_handle); }}
     if inited == 0 {{
-        let started_atom = mem_read_u64(state_ptr, 4);
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let started_atom = unsafe {{ mem_read_u64(state_ptr, 4) }};
         sync_atomic_store(started_atom, 1, ordering_release());
     }}
     if st == 1 {{
@@ -472,11 +524,13 @@ fn poll_cancel_tcp_connect(state_ptr: u64, waker: u64) -> i64 {{
             let mut s = fut.__result;
             tcp_stream_close(&mut s);
         }}
-        mem_write_i64(state_ptr, 1, 1);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, 1); }}
         return 1;
     }}
     if st == 2 {{
-        mem_write_i64(state_ptr, 1, -125);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(state_ptr, 1, -125); }}
         return 2;
     }}
     return 0;
@@ -490,15 +544,18 @@ fn main() -> i64 {{
 
     // Prepare a 1 MiB source file and a 1 MiB write buffer (kept alive until after executor_destroy)
     let buf_sz = 1048576;
-    let wbuf = mem_alloc(buf_sz, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let wbuf = unsafe {{ mem_alloc(buf_sz, 8) }};
     let mut k = 0;
     while k < 1024 {{
-        mem_write_i64(wbuf, k, k + 17);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(wbuf, k, k + 17); }}
         k += 1;
     }}
     let init_w = fs_write_file(rp_ptr, rp_len, wbuf, buf_sz);
     if init_w != 0 {{
-        mem_dealloc(wbuf, buf_sz, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(wbuf, buf_sz, 8); }}
         return 1;
     }}
 
@@ -506,7 +563,8 @@ fn main() -> i64 {{
     let mut probe0 = tcp_listen_loopback(0);
     if !tcp_listener_is_ok(&probe0) {{
         fs_remove(rp_ptr, rp_len);
-        mem_dealloc(wbuf, buf_sz, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(wbuf, buf_sz, 8); }}
         return 2;
     }}
     let fd_before = probe0.fd;
@@ -519,18 +577,30 @@ fn main() -> i64 {{
     while i < 20 {{
         let started = atomic_new(0);
         let tok = cancel_token_new();
-        let st_mem = mem_alloc(88, 8);
-        mem_write_i64(st_mem, 0, 0);
-        mem_write_i64(st_mem, 1, 0);
-        mem_write_u64(st_mem, 2, rp_ptr);
-        mem_write_i64(st_mem, 3, rp_len);
-        mem_write_i64(st_mem, 4, -1);
-        mem_write_u64(st_mem, 5, 0 as u64);
-        mem_write_i64(st_mem, 6, 0);
-        mem_write_i64(st_mem, 7, 0);
-        mem_write_i64(st_mem, 8, 0);
-        mem_write_u64(st_mem, 9, 0 as u64);
-        mem_write_u64(st_mem, 10, atomic_raw(&started));
+        // SAFETY: Test allocates an owned buffer.
+        let st_mem = unsafe {{ mem_alloc(88, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 0, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 1, 0); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 2, rp_ptr); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 3, rp_len); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 4, -1); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 5, 0 as u64); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 6, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 7, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 8, 0); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 9, 0 as u64); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 10, atomic_raw(&started)); }}
 
         let fut = future_from_raw(fn_addr(poll_cancel_file_read), st_mem, 88);
         let h = executor_spawn_future(&exec, fut, &tok);
@@ -545,7 +615,8 @@ fn main() -> i64 {{
         task_handle_free(h);
         cancel_token_free(tok);
         atomic_free(started);
-        mem_dealloc(st_mem, 88, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(st_mem, 88, 8); }}
         i += 1;
     }}
 
@@ -554,18 +625,30 @@ fn main() -> i64 {{
     while i < 20 {{
         let started = atomic_new(0);
         let tok = cancel_token_new();
-        let st_mem = mem_alloc(88, 8);
-        mem_write_i64(st_mem, 0, 0);
-        mem_write_i64(st_mem, 1, 0);
-        mem_write_u64(st_mem, 2, wp_ptr);
-        mem_write_i64(st_mem, 3, wp_len);
-        mem_write_i64(st_mem, 4, -1);
-        mem_write_u64(st_mem, 5, wbuf);
-        mem_write_i64(st_mem, 6, buf_sz);
-        mem_write_i64(st_mem, 7, 0);
-        mem_write_i64(st_mem, 8, 0);
-        mem_write_u64(st_mem, 9, 0 as u64);
-        mem_write_u64(st_mem, 10, atomic_raw(&started));
+        // SAFETY: Test allocates an owned buffer.
+        let st_mem = unsafe {{ mem_alloc(88, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 0, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 1, 0); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 2, wp_ptr); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 3, wp_len); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 4, -1); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 5, wbuf); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 6, buf_sz); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 7, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 8, 0); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 9, 0 as u64); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 10, atomic_raw(&started)); }}
 
         let fut = future_from_raw(fn_addr(poll_cancel_file_write), st_mem, 88);
         let h = executor_spawn_future(&exec, fut, &tok);
@@ -580,7 +663,8 @@ fn main() -> i64 {{
         task_handle_free(h);
         cancel_token_free(tok);
         atomic_free(started);
-        mem_dealloc(st_mem, 88, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(st_mem, 88, 8); }}
         i += 1;
     }}
 
@@ -590,7 +674,8 @@ fn main() -> i64 {{
         executor_destroy(exec);
         fs_remove(rp_ptr, rp_len);
         fs_remove(wp_ptr, wp_len);
-        mem_dealloc(wbuf, buf_sz, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(wbuf, buf_sz, 8); }}
         return 3;
     }}
     let lport = tcp_listener_port(&listener);
@@ -598,13 +683,20 @@ fn main() -> i64 {{
     while i < 24 {{
         let started = atomic_new(0);
         let tok = cancel_token_new();
-        let st_mem = mem_alloc(48, 8);
-        mem_write_i64(st_mem, 0, 0);
-        mem_write_i64(st_mem, 1, 0);
-        mem_write_i64(st_mem, 2, listener.fd);
-        mem_write_u64(st_mem, 3, 0 as u64);
-        mem_write_u64(st_mem, 4, atomic_raw(&started));
-        mem_write_u64(st_mem, 5, 0 as u64);
+        // SAFETY: Test allocates an owned buffer.
+        let st_mem = unsafe {{ mem_alloc(48, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 0, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 1, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 2, listener.fd); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 3, 0 as u64); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 4, atomic_raw(&started)); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 5, 0 as u64); }}
 
         let fut = future_from_raw(fn_addr(poll_cancel_tcp_accept), st_mem, 48);
         let h = executor_spawn_future(&exec, fut, &tok);
@@ -628,7 +720,8 @@ fn main() -> i64 {{
         task_handle_free(h);
         cancel_token_free(tok);
         atomic_free(started);
-        mem_dealloc(st_mem, 48, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(st_mem, 48, 8); }}
         i += 1;
     }}
 
@@ -637,12 +730,18 @@ fn main() -> i64 {{
     while i < 24 {{
         let started = atomic_new(0);
         let tok = cancel_token_new();
-        let st_mem = mem_alloc(40, 8);
-        mem_write_i64(st_mem, 0, 0);
-        mem_write_i64(st_mem, 1, 0);
-        mem_write_i64(st_mem, 2, lport);
-        mem_write_u64(st_mem, 3, 0 as u64);
-        mem_write_u64(st_mem, 4, atomic_raw(&started));
+        // SAFETY: Test allocates an owned buffer.
+        let st_mem = unsafe {{ mem_alloc(40, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 0, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 1, 0); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(st_mem, 2, lport); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 3, 0 as u64); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(st_mem, 4, atomic_raw(&started)); }}
 
         let fut = future_from_raw(fn_addr(poll_cancel_tcp_connect), st_mem, 40);
         let h = executor_spawn_future(&exec, fut, &tok);
@@ -657,7 +756,8 @@ fn main() -> i64 {{
         task_handle_free(h);
         cancel_token_free(tok);
         atomic_free(started);
-        mem_dealloc(st_mem, 40, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(st_mem, 40, 8); }}
         i += 1;
     }}
 
@@ -665,7 +765,8 @@ fn main() -> i64 {{
     executor_destroy(exec);
     fs_remove(rp_ptr, rp_len);
     fs_remove(wp_ptr, wp_len);
-    mem_dealloc(wbuf, buf_sz, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(wbuf, buf_sz, 8); }}
 
     // Verify no open FD leaks accumulated across 88 cancelled I/O operations
     let mut probe1 = tcp_listen_loopback(0);
@@ -726,10 +827,13 @@ import std::tasks::future;
 // active_tasks reaches 0 while the accept SQE remains in flight on the reactor.
 // Layout: [0] listen_fd, [1] __result, [2] op_handle
 fn poll_submit_and_leave_inflight(state_ptr: u64, waker: u64) -> i64 {
-    let lfd = mem_read_i64(state_ptr, 0);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let lfd = unsafe {{ mem_read_i64(state_ptr, 0) }};
     let op = task_rt_io_tcp_accept_start(lfd, waker);
-    mem_write_u64(state_ptr, 2, op);
-    mem_write_i64(state_ptr, 1, 1);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(state_ptr, 2, op); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(state_ptr, 1, 1); }}
     return 1;
 }
 
@@ -741,10 +845,14 @@ fn main() -> i64 {
 
     let exec = executor_new(1);
     let tok = cancel_token_new();
-    let st_mem = mem_alloc(24, 8);
-    mem_write_i64(st_mem, 0, listener.fd);
-    mem_write_i64(st_mem, 1, 0);
-    mem_write_u64(st_mem, 2, 0 as u64);
+    // SAFETY: Test allocates an owned buffer.
+    let st_mem = unsafe {{ mem_alloc(24, 8) }};
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(st_mem, 0, listener.fd); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(st_mem, 1, 0); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(st_mem, 2, 0 as u64); }}
 
     let fut = future_from_raw(fn_addr(poll_submit_and_leave_inflight), st_mem, 24);
     let h = executor_spawn_future(&exec, fut, &tok);
@@ -757,12 +865,14 @@ fn main() -> i64 {
 
     // Shut down the executor while the accept SQE and its retained waker are still in flight.
     // ichor_reactor_destroy must close ring_fd and release the tracked op's reactor reference.
-    let op_h = mem_read_u64(st_mem, 2);
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let op_h = unsafe {{ mem_read_u64(st_mem, 2) }};
     executor_destroy(exec);
     if op_h != (0 as u64) {
         task_rt_io_op_destroy(op_h);
     }
-    mem_dealloc(st_mem, 24, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(st_mem, 24, 8); }}
     tcp_listener_close(&mut listener);
 
     println_i64(0);
@@ -881,18 +991,21 @@ fn probe_lowest_fd() -> i64 {
     let p_ptr = cstr_ptr_u64("/dev/null");
     let p_len = cstr_len("/dev/null");
     // SAFETY: Valid constant path `/dev/null` for probing lowest free file descriptor.
-    let fd = unsafe { ichor_rt_open(p_ptr, p_len, fs_open_rdonly(), 0) };
+    let fd = unsafe {{ ichor_rt_open(p_ptr, p_len, fs_open_rdonly(), 0) }};
     if fd >= 0 {
         // SAFETY: Closing descriptor opened immediately above.
-        unsafe { ichor_rt_close(fd); }
+        unsafe {{ ichor_rt_close(fd); }}
     }
     return fd;
 }
 
 fn cancel_file_read_worker(arg: u64) -> i64 {
-    let path_ptr = mem_read_u64(arg, 0);
-    let path_len = mem_read_i64(arg, 1);
-    let tok_h = mem_read_u64(arg, 2);
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let path_ptr = unsafe {{ mem_read_u64(arg, 0) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let path_len = unsafe {{ mem_read_i64(arg, 1) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let tok_h = unsafe {{ mem_read_u64(arg, 2) }};
 
     let mut f = fs_read_file_async(path_ptr, path_len);
     let st1 = __poll_FileReadAllFuture(&mut f, 0 as u64);
@@ -914,11 +1027,16 @@ fn cancel_file_read_worker(arg: u64) -> i64 {
 }
 
 fn cancel_file_write_worker(arg: u64) -> i64 {
-    let path_ptr = mem_read_u64(arg, 0);
-    let path_len = mem_read_i64(arg, 1);
-    let wbuf = mem_read_u64(arg, 2);
-    let wlen = mem_read_i64(arg, 3);
-    let tok_h = mem_read_u64(arg, 4);
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let path_ptr = unsafe {{ mem_read_u64(arg, 0) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let path_len = unsafe {{ mem_read_i64(arg, 1) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let wbuf = unsafe {{ mem_read_u64(arg, 2) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let wlen = unsafe {{ mem_read_i64(arg, 3) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let tok_h = unsafe {{ mem_read_u64(arg, 4) }};
 
     let mut f = fs_write_file_async(path_ptr, path_len, wbuf, wlen);
     let st1 = __poll_FileWriteAllFuture(&mut f, 0 as u64);
@@ -937,9 +1055,12 @@ fn cancel_file_write_worker(arg: u64) -> i64 {
 }
 
 fn cancel_tcp_accept_pending_worker(arg: u64) -> i64 {
-    let listen_fd = mem_read_i64(arg, 0);
-    let port = mem_read_i64(arg, 1);
-    let tok_h = mem_read_u64(arg, 2);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let listen_fd = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe {{ mem_read_i64(arg, 1) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let tok_h = unsafe {{ mem_read_u64(arg, 2) }};
     let l = TcpListener { fd: listen_fd, port: port, err: 0 };
 
     let mut f = tcp_accept_async(&l);
@@ -959,17 +1080,23 @@ fn cancel_tcp_accept_pending_worker(arg: u64) -> i64 {
 }
 
 fn start_tcp_accept_op_worker(arg: u64) -> i64 {
-    let listen_fd = mem_read_i64(arg, 0);
-    let out_op_slot = mem_read_u64(arg, 1);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let listen_fd = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let out_op_slot = unsafe {{ mem_read_u64(arg, 1) }};
     let op = task_rt_io_tcp_accept_start(listen_fd, 0 as u64);
-    mem_write_u64(out_op_slot, 0, op);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(out_op_slot, 0, op); }}
     return 1;
 }
 
 fn cancel_ready_tcp_accept_worker(arg: u64) -> i64 {
-    let listen_fd = mem_read_i64(arg, 0);
-    let op_h = mem_read_u64(arg, 1);
-    let tok_h = mem_read_u64(arg, 2);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let listen_fd = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let op_h = unsafe {{ mem_read_u64(arg, 1) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let tok_h = unsafe {{ mem_read_u64(arg, 2) }};
     task_rt_cancel_token_cancel(tok_h);
     let mut f = TcpAcceptFuture {
         listen_fd: listen_fd,
@@ -984,17 +1111,23 @@ fn cancel_ready_tcp_accept_worker(arg: u64) -> i64 {
 }
 
 fn start_tcp_connect_op_worker(arg: u64) -> i64 {
-    let port = mem_read_i64(arg, 0);
-    let out_op_slot = mem_read_u64(arg, 1);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let out_op_slot = unsafe {{ mem_read_u64(arg, 1) }};
     let op = task_rt_io_tcp_connect_loopback_start(port, 0 as u64);
-    mem_write_u64(out_op_slot, 0, op);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(out_op_slot, 0, op); }}
     return 1;
 }
 
 fn cancel_ready_tcp_connect_worker(arg: u64) -> i64 {
-    let port = mem_read_i64(arg, 0);
-    let op_h = mem_read_u64(arg, 1);
-    let tok_h = mem_read_u64(arg, 2);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let op_h = unsafe {{ mem_read_u64(arg, 1) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let tok_h = unsafe {{ mem_read_u64(arg, 2) }};
     task_rt_cancel_token_cancel(tok_h);
     let mut f = TcpConnectFuture {
         host_ptr: 0 as u64,
@@ -1012,10 +1145,13 @@ fn cancel_ready_tcp_connect_worker(arg: u64) -> i64 {
 }
 
 fn submit_inflight_accept_for_shutdown(arg: u64) -> i64 {
-    let listen_fd = mem_read_i64(arg, 0);
-    let out_op_slot = mem_read_u64(arg, 1);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let listen_fd = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let out_op_slot = unsafe {{ mem_read_u64(arg, 1) }};
     let op = task_rt_io_tcp_accept_start(listen_fd, 0 as u64);
-    mem_write_u64(out_op_slot, 0, op);
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(out_op_slot, 0, op); }}
     return 1;
 }
 
@@ -1027,15 +1163,18 @@ fn main() {
 
     // Prepare a 256 KiB test payload file for async read/write cancellation tests.
     let buf_len = 262144;
-    let payload = mem_alloc(buf_len, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let payload = unsafe {{ mem_alloc(buf_len, 8) }};
     let mut bi = 0;
     while bi < buf_len {
-        mem_write_u8(payload, bi, 65);
+        // SAFETY: Test writes a byte within bounds.
+        unsafe {{ mem_write_u8(payload, bi, 65); }}
         bi += 1;
     }
     let wrc = fs_write_file(path_ptr, path_len, payload, buf_len);
     if wrc != 0 {
-        mem_dealloc(payload, buf_len, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(payload, buf_len, 8); }}
         println_i64(-1);
         return;
     }
@@ -1045,7 +1184,8 @@ fn main() {
     let mut listener = tcp_listen_loopback(0);
     if !tcp_listener_is_ok(&listener) {
         executor_destroy(exec);
-        mem_dealloc(payload, buf_len, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(payload, buf_len, 8); }}
         fs_remove(path_ptr, path_len);
         println_i64(-2);
         return;
@@ -1056,19 +1196,25 @@ fn main() {
     let mut i = 0;
     while i < 24 {
         let tok = cancel_token_new();
-        let arg = mem_alloc(3 * 8, 8);
-        mem_write_u64(arg, 0, path_ptr);
-        mem_write_i64(arg, 1, path_len);
-        mem_write_u64(arg, 2, tok.handle);
+        // SAFETY: Test allocates an owned buffer.
+        let arg = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 0, path_ptr); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 1, path_len); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 2, tok.handle); }}
         let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_file_read_worker), arg, &tok);
         let rc = task_join(&h);
         task_handle_free(h);
         cancel_token_free(tok);
-        mem_dealloc(arg, 3 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(arg, 3 * 8, 8); }}
         if rc < 0 {
             tcp_listener_close(&mut listener);
             executor_destroy(exec);
-            mem_dealloc(payload, buf_len, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, buf_len, 8); }}
             fs_remove(path_ptr, path_len);
             println_i64(rc);
             return;
@@ -1080,21 +1226,29 @@ fn main() {
     i = 0;
     while i < 24 {
         let tok = cancel_token_new();
-        let arg = mem_alloc(5 * 8, 8);
-        mem_write_u64(arg, 0, wpath_ptr);
-        mem_write_i64(arg, 1, wpath_len);
-        mem_write_u64(arg, 2, payload);
-        mem_write_i64(arg, 3, buf_len);
-        mem_write_u64(arg, 4, tok.handle);
+        // SAFETY: Test allocates an owned buffer.
+        let arg = unsafe {{ mem_alloc(5 * 8, 8) }};
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 0, wpath_ptr); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 1, wpath_len); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 2, payload); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 3, buf_len); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 4, tok.handle); }}
         let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_file_write_worker), arg, &tok);
         let rc = task_join(&h);
         task_handle_free(h);
         cancel_token_free(tok);
-        mem_dealloc(arg, 5 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(arg, 5 * 8, 8); }}
         if rc < 0 {
             tcp_listener_close(&mut listener);
             executor_destroy(exec);
-            mem_dealloc(payload, buf_len, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, buf_len, 8); }}
             fs_remove(path_ptr, path_len);
             fs_remove(wpath_ptr, wpath_len);
             println_i64(rc);
@@ -1107,19 +1261,25 @@ fn main() {
     i = 0;
     while i < 24 {
         let tok = cancel_token_new();
-        let arg = mem_alloc(3 * 8, 8);
-        mem_write_i64(arg, 0, listener.fd);
-        mem_write_i64(arg, 1, port);
-        mem_write_u64(arg, 2, tok.handle);
+        // SAFETY: Test allocates an owned buffer.
+        let arg = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 0, listener.fd); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 1, port); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 2, tok.handle); }}
         let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_tcp_accept_pending_worker), arg, &tok);
         let rc = task_join(&h);
         task_handle_free(h);
         cancel_token_free(tok);
-        mem_dealloc(arg, 3 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(arg, 3 * 8, 8); }}
         if rc < 0 {
             tcp_listener_close(&mut listener);
             executor_destroy(exec);
-            mem_dealloc(payload, buf_len, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, buf_len, 8); }}
             fs_remove(path_ptr, path_len);
             fs_remove(wpath_ptr, wpath_len);
             println_i64(rc);
@@ -1131,17 +1291,25 @@ fn main() {
     // 3b. Cancel ready-before-cancel async TCP accepts (16 iterations)
     i = 0;
     while i < 16 {
-        let op_slot = mem_alloc(8, 8);
-        mem_write_u64(op_slot, 0, 0 as u64);
-        let sarg = mem_alloc(2 * 8, 8);
-        mem_write_i64(sarg, 0, listener.fd);
-        mem_write_u64(sarg, 1, op_slot);
+        // SAFETY: Test allocates an owned buffer.
+        let op_slot = unsafe {{ mem_alloc(8, 8) }};
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(op_slot, 0, 0 as u64); }}
+        // SAFETY: Test allocates an owned buffer.
+        let sarg = unsafe {{ mem_alloc(2 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(sarg, 0, listener.fd); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(sarg, 1, op_slot); }}
         let sh = executor_spawn(&exec, fn_addr(start_tcp_accept_op_worker), sarg);
         let _ = task_join(&sh);
         task_handle_free(sh);
-        mem_dealloc(sarg, 2 * 8, 8);
-        let op_h = mem_read_u64(op_slot, 0);
-        mem_dealloc(op_slot, 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(sarg, 2 * 8, 8); }}
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let op_h = unsafe {{ mem_read_u64(op_slot, 0) }};
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(op_slot, 8, 8); }}
 
         let mut cli = tcp_connect_loopback(port);
         let mut spins = 0;
@@ -1151,20 +1319,26 @@ fn main() {
         }
 
         let tok = cancel_token_new();
-        let arg = mem_alloc(3 * 8, 8);
-        mem_write_i64(arg, 0, listener.fd);
-        mem_write_u64(arg, 1, op_h);
-        mem_write_u64(arg, 2, tok.handle);
+        // SAFETY: Test allocates an owned buffer.
+        let arg = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 0, listener.fd); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 1, op_h); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 2, tok.handle); }}
         let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_ready_tcp_accept_worker), arg, &tok);
         let rc = task_join(&h);
         task_handle_free(h);
         cancel_token_free(tok);
-        mem_dealloc(arg, 3 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(arg, 3 * 8, 8); }}
         tcp_stream_close(&mut cli);
         if rc < 0 {
             tcp_listener_close(&mut listener);
             executor_destroy(exec);
-            mem_dealloc(payload, buf_len, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, buf_len, 8); }}
             fs_remove(path_ptr, path_len);
             fs_remove(wpath_ptr, wpath_len);
             println_i64(rc);
@@ -1176,17 +1350,25 @@ fn main() {
     // 4. Cancel async TCP connects (16 iterations) and drain accepted server sockets
     i = 0;
     while i < 16 {
-        let op_slot = mem_alloc(8, 8);
-        mem_write_u64(op_slot, 0, 0 as u64);
-        let sarg = mem_alloc(2 * 8, 8);
-        mem_write_i64(sarg, 0, port);
-        mem_write_u64(sarg, 1, op_slot);
+        // SAFETY: Test allocates an owned buffer.
+        let op_slot = unsafe {{ mem_alloc(8, 8) }};
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(op_slot, 0, 0 as u64); }}
+        // SAFETY: Test allocates an owned buffer.
+        let sarg = unsafe {{ mem_alloc(2 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(sarg, 0, port); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(sarg, 1, op_slot); }}
         let sh = executor_spawn(&exec, fn_addr(start_tcp_connect_op_worker), sarg);
         let _ = task_join(&sh);
         task_handle_free(sh);
-        mem_dealloc(sarg, 2 * 8, 8);
-        let op_h = mem_read_u64(op_slot, 0);
-        mem_dealloc(op_slot, 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(sarg, 2 * 8, 8); }}
+        // SAFETY: Test reads an initialized `u64` slot within bounds.
+        let op_h = unsafe {{ mem_read_u64(op_slot, 0) }};
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(op_slot, 8, 8); }}
 
         let mut spins = 0;
         while task_rt_io_op_poll(op_h, 0 as u64) == 0 && spins < 5000 {
@@ -1195,15 +1377,20 @@ fn main() {
         }
 
         let tok = cancel_token_new();
-        let arg = mem_alloc(3 * 8, 8);
-        mem_write_i64(arg, 0, port);
-        mem_write_u64(arg, 1, op_h);
-        mem_write_u64(arg, 2, tok.handle);
+        // SAFETY: Test allocates an owned buffer.
+        let arg = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(arg, 0, port); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 1, op_h); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(arg, 2, tok.handle); }}
         let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_ready_tcp_connect_worker), arg, &tok);
         let rc = task_join(&h);
         task_handle_free(h);
         cancel_token_free(tok);
-        mem_dealloc(arg, 3 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(arg, 3 * 8, 8); }}
         let mut srv_s = tcp_accept(&listener);
         if tcp_stream_is_ok(&srv_s) {
             tcp_stream_close(&mut srv_s);
@@ -1211,7 +1398,8 @@ fn main() {
         if rc < 0 {
             tcp_listener_close(&mut listener);
             executor_destroy(exec);
-            mem_dealloc(payload, buf_len, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, buf_len, 8); }}
             fs_remove(path_ptr, path_len);
             fs_remove(wpath_ptr, wpath_len);
             println_i64(rc);
@@ -1221,17 +1409,25 @@ fn main() {
     }
 
     // 5. Leave an in-flight io_uring/epoll accept op active across executor_destroy to verify zero leaks on shutdown
-    let op_slot = mem_alloc(8, 8);
-    mem_write_u64(op_slot, 0, 0 as u64);
-    let sarg = mem_alloc(2 * 8, 8);
-    mem_write_i64(sarg, 0, listener.fd);
-    mem_write_u64(sarg, 1, op_slot);
+    // SAFETY: Test allocates an owned buffer.
+    let op_slot = unsafe {{ mem_alloc(8, 8) }};
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(op_slot, 0, 0 as u64); }}
+    // SAFETY: Test allocates an owned buffer.
+    let sarg = unsafe {{ mem_alloc(2 * 8, 8) }};
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(sarg, 0, listener.fd); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(sarg, 1, op_slot); }}
     let sh = executor_spawn(&exec, fn_addr(submit_inflight_accept_for_shutdown), sarg);
     let _ = task_join(&sh);
     task_handle_free(sh);
-    mem_dealloc(sarg, 2 * 8, 8);
-    let inflight_op = mem_read_u64(op_slot, 0);
-    mem_dealloc(op_slot, 8, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(sarg, 2 * 8, 8); }}
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let inflight_op = unsafe {{ mem_read_u64(op_slot, 0) }};
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(op_slot, 8, 8); }}
 
     // Destroy executor while `inflight_op` is still tracked in io_uring/epoll.
     executor_destroy(exec);
@@ -1239,7 +1435,8 @@ fn main() {
         task_rt_io_op_destroy(inflight_op);
     }
     tcp_listener_close(&mut listener);
-    mem_dealloc(payload, buf_len, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(payload, buf_len, 8); }}
     fs_remove(path_ptr, path_len);
     fs_remove(wpath_ptr, wpath_len);
 
@@ -1308,13 +1505,18 @@ import std::tasks::cancel;
 // 1. Burst of async file write + read (exercises batched local SQEs, offloaded open/fstat,
 //    worker-local op free list, and task_rt_io_op_result without per-completion mem_alloc).
 fn file_roundtrip_task(arg: u64) -> i64 {
-    let idx = mem_read_i64(arg, 0);
-    let path_ptr = mem_read_u64(arg, 1);
-    let path_len = mem_read_i64(arg, 2);
-    let payload = mem_alloc(128, 8);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let idx = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let path_ptr = unsafe {{ mem_read_u64(arg, 1) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let path_len = unsafe {{ mem_read_i64(arg, 2) }};
+    // SAFETY: Test allocates an owned buffer.
+    let payload = unsafe {{ mem_alloc(128, 8) }};
     let mut i = 0;
     while i < 128 {
-        mem_write_u8(payload, i, ((idx * 13 + i) & 255) as i64);
+        // SAFETY: Test writes a byte within bounds.
+        unsafe {{ mem_write_u8(payload, i, ((idx * 13 + i) & 255) as i64); }}
         i += 1;
     }
 
@@ -1327,13 +1529,15 @@ fn file_roundtrip_task(arg: u64) -> i64 {
             break;
         }
         if st == 2 {
-            mem_dealloc(payload, 128, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, 128, 8); }}
             return -10;
         }
         task_rt_yield_now();
     }
     if wres != 0 {
-        mem_dealloc(payload, 128, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(payload, 128, 8); }}
         return -11;
     }
 
@@ -1346,16 +1550,19 @@ fn file_roundtrip_task(arg: u64) -> i64 {
                 if rf.__result.ptr != (0 as u64) {
                     fs_free_file_bytes(rf.__result);
                 }
-                mem_dealloc(payload, 128, 8);
+                // SAFETY: Test frees an allocated buffer with matching layout.
+                unsafe {{ mem_dealloc(payload, 128, 8); }}
                 return -12;
             }
             let mut j = 0;
             while j < 128 {
-                let got = mem_read_u8(rf.__result.ptr, j);
+                // SAFETY: Test reads an initialized byte within bounds.
+                let got = unsafe {{ mem_read_u8(rf.__result.ptr, j) }};
                 let exp = ((idx * 13 + j) & 255);
                 if got != exp {
                     fs_free_file_bytes(rf.__result);
-                    mem_dealloc(payload, 128, 8);
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(payload, 128, 8); }}
                     return -13;
                 }
                 j += 1;
@@ -1365,25 +1572,31 @@ fn file_roundtrip_task(arg: u64) -> i64 {
             break;
         }
         if st == 2 {
-            mem_dealloc(payload, 128, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(payload, 128, 8); }}
             return -14;
         }
         task_rt_yield_now();
     }
-    mem_dealloc(payload, 128, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(payload, 128, 8); }}
     return ok;
 }
 
 // 2. Async TCP connect by hostname ("localhost") + accept + read/write across repeated
 //    open/close cycles to exercise offloaded getaddrinfo and epoll fd reuse after close(2).
 fn tcp_client_task(arg: u64) -> i64 {
-    let port = mem_read_i64(arg, 0);
-    let rounds = mem_read_i64(arg, 1);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let rounds = unsafe {{ mem_read_i64(arg, 1) }};
     let host_ptr = cstr_ptr_u64("localhost");
     let host_len = cstr_len("localhost");
     let host_slice = Slice { ptr: host_ptr, len: host_len };
-    let wbuf = mem_alloc(32, 8);
-    let rbuf = mem_alloc(32, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let wbuf = unsafe {{ mem_alloc(32, 8) }};
+    // SAFETY: Test allocates an owned buffer.
+    let rbuf = unsafe {{ mem_alloc(32, 8) }};
 
     let mut r = 0;
     while r < rounds {
@@ -1398,21 +1611,27 @@ fn tcp_client_task(arg: u64) -> i64 {
             task_rt_yield_now();
         }
         if !tcp_stream_is_ok(&stream) {
-            mem_dealloc(wbuf, 32, 8);
-            mem_dealloc(rbuf, 32, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(wbuf, 32, 8); }}
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(rbuf, 32, 8); }}
             return -20;
         }
 
-        mem_write_u8(wbuf, 0, (r + 1) & 255);
-        mem_write_u8(wbuf, 1, 42);
+        // SAFETY: Test writes a byte within bounds.
+        unsafe {{ mem_write_u8(wbuf, 0, (r + 1) & 255); }}
+        // SAFETY: Test writes a byte within bounds.
+        unsafe {{ mem_write_u8(wbuf, 1, 42); }}
         let mut wf = tcp_write_async(&stream, wbuf, 2);
         while true {
             let st = __poll_TcpWriteFuture(&mut wf, 0 as u64);
             if st == 1 {
                 if wf.__result != 2 {
                     tcp_stream_close(&mut stream);
-                    mem_dealloc(wbuf, 32, 8);
-                    mem_dealloc(rbuf, 32, 8);
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(wbuf, 32, 8); }}
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(rbuf, 32, 8); }}
                     return -21;
                 }
                 break;
@@ -1426,35 +1645,46 @@ fn tcp_client_task(arg: u64) -> i64 {
             if st == 1 {
                 if rf.__result != 2 {
                     tcp_stream_close(&mut stream);
-                    mem_dealloc(wbuf, 32, 8);
-                    mem_dealloc(rbuf, 32, 8);
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(wbuf, 32, 8); }}
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(rbuf, 32, 8); }}
                     return -22;
                 }
                 break;
             }
             task_rt_yield_now();
         }
-        if mem_read_u8(rbuf, 0) != ((r + 1) & 255) || mem_read_u8(rbuf, 1) != 99 {
+        // SAFETY: Test reads initialized bytes 0 and 1 from `rbuf`.
+        if unsafe { mem_read_u8(rbuf, 0) } != ((r + 1) & 255) || unsafe { mem_read_u8(rbuf, 1) } != 99 {
             tcp_stream_close(&mut stream);
-            mem_dealloc(wbuf, 32, 8);
-            mem_dealloc(rbuf, 32, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(wbuf, 32, 8); }}
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(rbuf, 32, 8); }}
             return -23;
         }
         tcp_stream_close(&mut stream);
         r += 1;
     }
 
-    mem_dealloc(wbuf, 32, 8);
-    mem_dealloc(rbuf, 32, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(wbuf, 32, 8); }}
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(rbuf, 32, 8); }}
     return 1;
 }
 
 fn tcp_server_task(arg: u64) -> i64 {
-    let listen_fd = mem_read_i64(arg, 0);
-    let port = mem_read_i64(arg, 1);
-    let rounds = mem_read_i64(arg, 2);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let listen_fd = unsafe {{ mem_read_i64(arg, 0) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe {{ mem_read_i64(arg, 1) }};
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let rounds = unsafe {{ mem_read_i64(arg, 2) }};
     let listener = TcpListener { fd: listen_fd, port: port, err: 0 };
-    let buf = mem_alloc(32, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let buf = unsafe {{ mem_alloc(32, 8) }};
 
     let mut r = 0;
     while r < rounds {
@@ -1469,7 +1699,8 @@ fn tcp_server_task(arg: u64) -> i64 {
             task_rt_yield_now();
         }
         if !tcp_stream_is_ok(&conn) {
-            mem_dealloc(buf, 32, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(buf, 32, 8); }}
             return -30;
         }
         let mut rf = tcp_read_async(&conn, buf, 2);
@@ -1478,21 +1709,24 @@ fn tcp_server_task(arg: u64) -> i64 {
             if st == 1 {
                 if rf.__result != 2 {
                     tcp_stream_close(&mut conn);
-                    mem_dealloc(buf, 32, 8);
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(buf, 32, 8); }}
                     return -31;
                 }
                 break;
             }
             task_rt_yield_now();
         }
-        mem_write_u8(buf, 1, 99);
+        // SAFETY: Test writes a byte within bounds.
+        unsafe {{ mem_write_u8(buf, 1, 99); }}
         let mut wf = tcp_write_async(&conn, buf, 2);
         while true {
             let st = __poll_TcpWriteFuture(&mut wf, 0 as u64);
             if st == 1 {
                 if wf.__result != 2 {
                     tcp_stream_close(&mut conn);
-                    mem_dealloc(buf, 32, 8);
+                    // SAFETY: Test frees an allocated buffer with matching layout.
+                    unsafe {{ mem_dealloc(buf, 32, 8); }}
                     return -32;
                 }
                 break;
@@ -1503,7 +1737,8 @@ fn tcp_server_task(arg: u64) -> i64 {
         r += 1;
     }
 
-    mem_dealloc(buf, 32, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(buf, 32, 8); }}
     return 1;
 }
 
@@ -1559,34 +1794,59 @@ fn main() {
     let p1 = "/tmp/ichor_batch_test_1.bin";
     let p2 = "/tmp/ichor_batch_test_2.bin";
     let p3 = "/tmp/ichor_batch_test_3.bin";
-    let paths = mem_alloc(4 * 2 * 8, 8);
-    mem_write_u64(paths, 0, cstr_ptr_u64(p0));
-    mem_write_i64(paths, 1, cstr_len(p0));
-    mem_write_u64(paths, 2, cstr_ptr_u64(p1));
-    mem_write_i64(paths, 3, cstr_len(p1));
-    mem_write_u64(paths, 4, cstr_ptr_u64(p2));
-    mem_write_i64(paths, 5, cstr_len(p2));
-    mem_write_u64(paths, 6, cstr_ptr_u64(p3));
-    mem_write_i64(paths, 7, cstr_len(p3));
+    // SAFETY: Test allocates an owned buffer.
+    let paths = unsafe {{ mem_alloc(4 * 2 * 8, 8) }};
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(paths, 0, cstr_ptr_u64(p0)); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(paths, 1, cstr_len(p0)); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(paths, 2, cstr_ptr_u64(p1)); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(paths, 3, cstr_len(p1)); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(paths, 4, cstr_ptr_u64(p2)); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(paths, 5, cstr_len(p2)); }}
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe {{ mem_write_u64(paths, 6, cstr_ptr_u64(p3)); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(paths, 7, cstr_len(p3)); }}
 
     let mut round = 0;
     while round < 4 {
-        let a0 = mem_alloc(3 * 8, 8);
-        let a1 = mem_alloc(3 * 8, 8);
-        let a2 = mem_alloc(3 * 8, 8);
-        let a3 = mem_alloc(3 * 8, 8);
-        mem_write_i64(a0, 0, round * 4 + 0);
-        mem_write_u64(a0, 1, mem_read_u64(paths, 0));
-        mem_write_i64(a0, 2, mem_read_i64(paths, 1));
-        mem_write_i64(a1, 0, round * 4 + 1);
-        mem_write_u64(a1, 1, mem_read_u64(paths, 2));
-        mem_write_i64(a1, 2, mem_read_i64(paths, 3));
-        mem_write_i64(a2, 0, round * 4 + 2);
-        mem_write_u64(a2, 1, mem_read_u64(paths, 4));
-        mem_write_i64(a2, 2, mem_read_i64(paths, 5));
-        mem_write_i64(a3, 0, round * 4 + 3);
-        mem_write_u64(a3, 1, mem_read_u64(paths, 6));
-        mem_write_i64(a3, 2, mem_read_i64(paths, 7));
+        // SAFETY: Test allocates an owned buffer.
+        let a0 = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test allocates an owned buffer.
+        let a1 = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test allocates an owned buffer.
+        let a2 = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test allocates an owned buffer.
+        let a3 = unsafe {{ mem_alloc(3 * 8, 8) }};
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a0, 0, round * 4 + 0); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(a0, 1, mem_read_u64(paths, 0)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a0, 2, mem_read_i64(paths, 1)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a1, 0, round * 4 + 1); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(a1, 1, mem_read_u64(paths, 2)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a1, 2, mem_read_i64(paths, 3)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a2, 0, round * 4 + 2); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(a2, 1, mem_read_u64(paths, 4)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a2, 2, mem_read_i64(paths, 5)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a3, 0, round * 4 + 3); }}
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe {{ mem_write_u64(a3, 1, mem_read_u64(paths, 6)); }}
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe {{ mem_write_i64(a3, 2, mem_read_i64(paths, 7)); }}
 
         let h0 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a0);
         let h1 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a1);
@@ -1601,13 +1861,18 @@ fn main() {
         task_handle_free(h1);
         task_handle_free(h2);
         task_handle_free(h3);
-        mem_dealloc(a0, 3 * 8, 8);
-        mem_dealloc(a1, 3 * 8, 8);
-        mem_dealloc(a2, 3 * 8, 8);
-        mem_dealloc(a3, 3 * 8, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(a0, 3 * 8, 8); }}
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(a1, 3 * 8, 8); }}
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(a2, 3 * 8, 8); }}
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe {{ mem_dealloc(a3, 3 * 8, 8); }}
         if r0 != 1 || r1 != 1 || r2 != 1 || r3 != 1 {
             executor_destroy(exec);
-            mem_dealloc(paths, 4 * 2 * 8, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe {{ mem_dealloc(paths, 4 * 2 * 8, 8); }}
             println_i64(-100);
             return;
         }
@@ -1618,7 +1883,8 @@ fn main() {
     fs_remove(cstr_ptr_u64(p1), cstr_len(p1));
     fs_remove(cstr_ptr_u64(p2), cstr_len(p2));
     fs_remove(cstr_ptr_u64(p3), cstr_len(p3));
-    mem_dealloc(paths, 4 * 2 * 8, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(paths, 4 * 2 * 8, 8); }}
 
     // TCP hostname connect ("localhost") + 8 accept/read/write/close rounds (fd reuse).
     let mut listener = tcp_listen_loopback(0);
@@ -1627,13 +1893,20 @@ fn main() {
         println_i64(-200);
         return;
     }
-    let sarg = mem_alloc(3 * 8, 8);
-    mem_write_i64(sarg, 0, listener.fd);
-    mem_write_i64(sarg, 1, listener.port);
-    mem_write_i64(sarg, 2, 8);
-    let carg = mem_alloc(2 * 8, 8);
-    mem_write_i64(carg, 0, listener.port);
-    mem_write_i64(carg, 1, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let sarg = unsafe {{ mem_alloc(3 * 8, 8) }};
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(sarg, 0, listener.fd); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(sarg, 1, listener.port); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(sarg, 2, 8); }}
+    // SAFETY: Test allocates an owned buffer.
+    let carg = unsafe {{ mem_alloc(2 * 8, 8) }};
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(carg, 0, listener.port); }}
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe {{ mem_write_i64(carg, 1, 8); }}
 
     let sh = executor_spawn(&exec, fn_addr(tcp_server_task), sarg);
     let ch = executor_spawn(&exec, fn_addr(tcp_client_task), carg);
@@ -1641,8 +1914,10 @@ fn main() {
     let cr = task_join(&ch);
     task_handle_free(sh);
     task_handle_free(ch);
-    mem_dealloc(sarg, 3 * 8, 8);
-    mem_dealloc(carg, 2 * 8, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(sarg, 3 * 8, 8); }}
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe {{ mem_dealloc(carg, 2 * 8, 8); }}
     tcp_listener_close(&mut listener);
     if sr != 1 || cr != 1 {
         executor_destroy(exec);

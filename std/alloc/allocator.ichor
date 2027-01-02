@@ -216,7 +216,8 @@ fn alloc_allocate(a: &mut Allocator, layout: Layout) -> AllocResult {
             return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_budget_exceeded() };
         }
     }
-    let ptr = mem_alloc(layout.size, layout.align);
+    // SAFETY: `layout` was validated above and `layout.size > 0`.
+    let ptr = unsafe { mem_alloc(layout.size, layout.align) };
     if ptr == (0 as u64) {
         return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_out_of_memory() };
     }
@@ -231,12 +232,14 @@ fn alloc_allocate(a: &mut Allocator, layout: Layout) -> AllocResult {
 fn alloc_allocate_zeroed(a: &mut Allocator, layout: Layout) -> AllocResult {
     let res = alloc_allocate(a, layout);
     if res.err == 0 && res.size > 0 {
-        mem_zero_bytes(res.ptr, res.size);
+        // SAFETY: `res.ptr` was just allocated with at least `res.size` writable bytes.
+        unsafe { mem_zero_bytes(res.ptr, res.size); }
     }
     return res;
 }
 
-fn alloc_reallocate(
+// SAFETY: Caller must pass either 0 or a live pointer allocated by `a` with `old_layout`.
+unsafe fn alloc_reallocate(
     a: &mut Allocator,
     ptr: u64,
     old_layout: Layout,
@@ -274,7 +277,8 @@ fn alloc_reallocate(
     return AllocResult { ptr: new_ptr, size: new_layout.size, err: alloc_ok() };
 }
 
-fn alloc_deallocate(a: &mut Allocator, ptr: u64, layout: Layout) {
+// SAFETY: Caller must pass either 0 or a live pointer allocated by `a` with `layout`, and must not use it afterwards.
+unsafe fn alloc_deallocate(a: &mut Allocator, ptr: u64, layout: Layout) {
     if ptr == (0 as u64) || layout.size <= 0 {
         return;
     }
@@ -305,7 +309,8 @@ struct SliceI64 {
     len: i64,
 }
 
-fn slice_i64_new(ptr: u64, len: i64) -> SliceI64 {
+// SAFETY: Caller guarantees `ptr` points to at least `len` initialized `i64` elements for the lifetime of the slice.
+unsafe fn slice_i64_new(ptr: u64, len: i64) -> SliceI64 {
     if len <= 0 || ptr == (0 as u64) {
         return SliceI64 { ptr: 0 as u64, len: 0 };
     }
@@ -324,7 +329,8 @@ fn slice_i64_get(s: &SliceI64, idx: i64) -> OptionI64 {
     if idx < 0 || idx >= s.len || s.ptr == (0 as u64) {
         return none_i64();
     }
-    return some_i64(mem_read_i64(s.ptr, idx));
+    // SAFETY: `s` was constructed via `unsafe fn slice_i64_new` and `0 <= idx < s.len`.
+    return some_i64(unsafe { mem_read_i64(s.ptr, idx) });
 }
 
 fn slice_i64_subslice(s: &SliceI64, start: i64, end: i64) -> SliceI64 {
@@ -339,67 +345,83 @@ fn slice_i64_subslice(s: &SliceI64, start: i64, end: i64) -> SliceI64 {
 // Isolated Core Buffer Primitives (used internally by std/collections)
 // ============================================================================
 
-fn buf_read_i64(ptr: u64, idx: i64) -> i64 {
+// SAFETY: Caller guarantees `ptr` is aligned for `i64` and `idx` is within an initialized allocation.
+unsafe fn buf_read_i64(ptr: u64, idx: i64) -> i64 {
     return mem_read_i64(ptr, idx);
 }
 
-fn buf_write_i64(ptr: u64, idx: i64, val: i64) {
+// SAFETY: Caller guarantees `ptr` is aligned for `i64` and `idx` is within a writable allocation.
+unsafe fn buf_write_i64(ptr: u64, idx: i64, val: i64) {
     mem_write_i64(ptr, idx, val);
 }
 
-fn buf_read_u64(ptr: u64, idx: i64) -> u64 {
+// SAFETY: Caller guarantees `ptr` is aligned for `u64` and `idx` is within an initialized allocation.
+unsafe fn buf_read_u64(ptr: u64, idx: i64) -> u64 {
     return mem_read_u64(ptr, idx);
 }
 
-fn buf_write_u64(ptr: u64, idx: i64, val: u64) {
+// SAFETY: Caller guarantees `ptr` is aligned for `u64` and `idx` is within a writable allocation.
+unsafe fn buf_write_u64(ptr: u64, idx: i64, val: u64) {
     mem_write_u64(ptr, idx, val);
 }
 
-fn buf_read_u8(ptr: u64, idx: i64) -> i64 {
+// SAFETY: Caller guarantees `ptr + idx` is within an initialized byte allocation.
+unsafe fn buf_read_u8(ptr: u64, idx: i64) -> i64 {
     return mem_read_u8(ptr, idx);
 }
 
-fn buf_write_u8(ptr: u64, idx: i64, val: i64) {
+// SAFETY: Caller guarantees `ptr + idx` is within a writable byte allocation.
+unsafe fn buf_write_u8(ptr: u64, idx: i64, val: i64) {
     mem_write_u8(ptr, idx, val);
 }
 
-fn buf_copy_bytes(dst: u64, src: u64, len_bytes: i64) {
+// SAFETY: Caller guarantees `[dst, dst + len_bytes)` and `[src, src + len_bytes)` are valid memory ranges.
+unsafe fn buf_copy_bytes(dst: u64, src: u64, len_bytes: i64) {
     mem_copy_bytes(dst, src, len_bytes);
 }
 
-fn buf_zero_bytes(dst: u64, len_bytes: i64) {
+// SAFETY: Caller guarantees `[dst, dst + len_bytes)` is a valid writable memory range.
+unsafe fn buf_zero_bytes(dst: u64, len_bytes: i64) {
     mem_zero_bytes(dst, len_bytes);
 }
 
-fn buf_read<T>(ptr: u64, idx: i64) -> T {
+// SAFETY: Caller guarantees `ptr` is aligned for `T` and element `idx` is initialized and valid to read.
+unsafe fn buf_read<T>(ptr: u64, idx: i64) -> T {
     return mem_read::<T>(ptr, idx);
 }
 
-fn buf_write<T>(ptr: u64, idx: i64, val: T) {
+// SAFETY: Caller guarantees `ptr` is aligned for `T` and element `idx` is within a writable allocation.
+unsafe fn buf_write<T>(ptr: u64, idx: i64, val: T) {
     mem_write::<T>(ptr, idx, val);
 }
 
-fn buf_ref<T>(ptr: u64, idx: i64) -> &T {
+// SAFETY: Caller guarantees `ptr` is aligned for `T`, element `idx` is initialized, and aliasing rules for `&T` hold.
+unsafe fn buf_ref<T>(ptr: u64, idx: i64) -> &T {
     return mem_ref::<T>(ptr, idx);
 }
 
-fn buf_ref_mut<T>(ptr: u64, idx: i64) -> &mut T {
+// SAFETY: Caller guarantees `ptr` is aligned for `T`, element `idx` is initialized, and exclusive `&mut T` aliasing holds.
+unsafe fn buf_ref_mut<T>(ptr: u64, idx: i64) -> &mut T {
     return mem_ref_mut::<T>(ptr, idx);
 }
 
-fn buf_as_slice<T>(ptr: u64, len: i64) -> &[T] {
+// SAFETY: Caller guarantees `ptr` is aligned for `T`, `len` elements are initialized, and shared slice aliasing holds.
+unsafe fn buf_as_slice<T>(ptr: u64, len: i64) -> &[T] {
     return mem_slice::<T>(ptr, len);
 }
 
-fn buf_as_slice_mut<T>(ptr: u64, len: i64) -> &mut [T] {
+// SAFETY: Caller guarantees `ptr` is aligned for `T`, `len` elements are initialized, and exclusive slice aliasing holds.
+unsafe fn buf_as_slice_mut<T>(ptr: u64, len: i64) -> &mut [T] {
     return mem_slice_mut::<T>(ptr, len);
 }
 
-fn buf_as_slice_u8(ptr: u64, len: i64) -> &[u8] {
+// SAFETY: Caller guarantees `[ptr, ptr + len)` is initialized and shared byte-slice aliasing holds.
+unsafe fn buf_as_slice_u8(ptr: u64, len: i64) -> &[u8] {
     return mem_slice::<u8>(ptr, len);
 }
 
-fn buf_as_slice_u8_mut(ptr: u64, len: i64) -> &mut [u8] {
+// SAFETY: Caller guarantees `[ptr, ptr + len)` is initialized and exclusive byte-slice aliasing holds.
+unsafe fn buf_as_slice_u8_mut(ptr: u64, len: i64) -> &mut [u8] {
     return mem_slice_mut::<u8>(ptr, len);
 }
 

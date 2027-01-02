@@ -1,0 +1,9 @@
+// category: unsafe-boundary
+// description: Calling raw str_from_raw intrinsic outside an unsafe block
+// expect-error: E0402
+// expect-substring: str_from_raw
+
+fn main() -> i64 {
+    let s = str_from_raw(0 as u64, 0);
+    return str_len(s);
+}

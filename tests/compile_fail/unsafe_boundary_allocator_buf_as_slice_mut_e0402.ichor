@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Calling unsafe std::alloc::allocator::buf_as_slice_mut wrapper outside an unsafe block
+// expect-error: E0402
+// expect-substring: buf_as_slice_mut
+
+import std::alloc::allocator;
+
+fn main() -> i64 {
+    let mut a = system_allocator();
+    let res = alloc_allocate(&mut a, layout_from_size_align(16, 8));
+    let s = buf_as_slice_mut::<i64>(res.ptr, 2);
+    return s[0];
+}

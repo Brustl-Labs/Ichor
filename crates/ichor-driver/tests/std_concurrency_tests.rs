@@ -946,17 +946,22 @@ async fn async_echo_server(listen_fd: i64, port: i64, n_conns: i64) -> i64 {
         if !tcp_stream_is_ok(&s) {
             return -10 - i;
         }
-        let buf = mem_alloc(16, 8);
+        // SAFETY: Test allocates an owned buffer.
+        let buf = unsafe { mem_alloc(16, 8) };
         let nr = await tcp_read_async(&s, buf, 8);
         if nr != 8 {
-            mem_dealloc(buf, 16, 8);
+            // SAFETY: Test frees an allocated buffer with matching layout.
+            unsafe { mem_dealloc(buf, 16, 8); }
             tcp_stream_close(&mut s);
             return -20 - i;
         }
-        let v = mem_read_i64(buf, 0);
-        mem_write_i64(buf, 0, v + 1000);
+        // SAFETY: Test reads an initialized `i64` slot within bounds.
+        let v = unsafe { mem_read_i64(buf, 0) };
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe { mem_write_i64(buf, 0, v + 1000); }
         let nw = await tcp_write_async(&s, buf, 8);
-        mem_dealloc(buf, 16, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe { mem_dealloc(buf, 16, 8); }
         tcp_stream_close(&mut s);
         if nw != 8 {
             return -30 - i;
@@ -972,18 +977,24 @@ async fn async_echo_client(port: i64, id: i64) -> i64 {
     if !tcp_stream_is_ok(&s) {
         return -100 - id;
     }
-    let buf = mem_alloc(16, 8);
-    mem_write_i64(buf, 0, id);
+    // SAFETY: Test allocates an owned buffer.
+    let buf = unsafe { mem_alloc(16, 8) };
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(buf, 0, id); }
     let nw = await tcp_write_async(&s, buf, 8);
     if nw != 8 {
-        mem_dealloc(buf, 16, 8);
+        // SAFETY: Test frees an allocated buffer with matching layout.
+        unsafe { mem_dealloc(buf, 16, 8); }
         tcp_stream_close(&mut s);
         return -200 - id;
     }
-    mem_write_i64(buf, 0, 0);
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(buf, 0, 0); }
     let nr = await tcp_read_async(&s, buf, 8);
-    let echoed = mem_read_i64(buf, 0);
-    mem_dealloc(buf, 16, 8);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let echoed = unsafe { mem_read_i64(buf, 0) };
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(buf, 16, 8); }
     tcp_stream_close(&mut s);
     if nr != 8 || echoed != (id + 1000) {
         return -300 - id;
@@ -995,12 +1006,16 @@ async fn async_file_roundtrip() -> i64 {
     let p_ptr = cstr_ptr_u64("/tmp/ichor_async_file_io_test.bin");
     let p_len = cstr_len("/tmp/ichor_async_file_io_test.bin");
 
-    let wbuf = mem_alloc(32, 8);
-    mem_write_i64(wbuf, 0, 123456789);
-    mem_write_i64(wbuf, 1, 987654321);
+    // SAFETY: Test allocates an owned buffer.
+    let wbuf = unsafe { mem_alloc(32, 8) };
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(wbuf, 0, 123456789); }
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(wbuf, 1, 987654321); }
 
     let wrc = await fs_write_file_async(p_ptr, p_len, wbuf, 16);
-    mem_dealloc(wbuf, 32, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(wbuf, 32, 8); }
     if wrc != 0 {
         return -1;
     }
@@ -1011,8 +1026,10 @@ async fn async_file_roundtrip() -> i64 {
         fs_remove(p_ptr, p_len);
         return -2;
     }
-    let v0 = mem_read_i64(fb.ptr, 0);
-    let v1 = mem_read_i64(fb.ptr, 1);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let v0 = unsafe { mem_read_i64(fb.ptr, 0) };
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let v1 = unsafe { mem_read_i64(fb.ptr, 1) };
     fs_free_file_bytes(fb);
     fs_remove(p_ptr, p_len);
     if v0 != 123456789 || v1 != 987654321 {
@@ -1022,19 +1039,26 @@ async fn async_file_roundtrip() -> i64 {
 }
 
 fn server_task_entry(arg: u64) -> i64 {
-    let lfd = mem_read_i64(arg, 0);
-    let port = mem_read_i64(arg, 1);
-    let n_conns = mem_read_i64(arg, 2);
-    let out_atom = mem_read_u64(arg, 3);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let lfd = unsafe { mem_read_i64(arg, 0) };
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe { mem_read_i64(arg, 1) };
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let n_conns = unsafe { mem_read_i64(arg, 2) };
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let out_atom = unsafe { mem_read_u64(arg, 3) };
     let h = block_on(async_echo_server(lfd, port, n_conns));
     sync_atomic_store(out_atom, h, ordering_release());
     return h;
 }
 
 fn client_task_entry(arg: u64) -> i64 {
-    let port = mem_read_i64(arg, 0);
-    let cid = mem_read_i64(arg, 1);
-    let ok_atom = mem_read_u64(arg, 2);
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let port = unsafe { mem_read_i64(arg, 0) };
+    // SAFETY: Test reads an initialized `i64` slot within bounds.
+    let cid = unsafe { mem_read_i64(arg, 1) };
+    // SAFETY: Test reads an initialized `u64` slot within bounds.
+    let ok_atom = unsafe { mem_read_u64(arg, 2) };
     let ok = block_on(async_echo_client(port, cid));
     if ok == 1 {
         sync_atomic_fetch_add(ok_atom, 1, ordering_acq_rel());
@@ -1065,27 +1089,38 @@ fn main() {
     let exec = executor_new(4);
     let mut sc = scope_new(&exec);
 
-    let srv_arg = mem_alloc(4 * 8, 8);
-    mem_write_i64(srv_arg, 0, listener.fd);
-    mem_write_i64(srv_arg, 1, port);
-    mem_write_i64(srv_arg, 2, n_clients);
-    mem_write_u64(srv_arg, 3, server_out);
+    // SAFETY: Test allocates an owned buffer.
+    let srv_arg = unsafe { mem_alloc(4 * 8, 8) };
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(srv_arg, 0, listener.fd); }
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(srv_arg, 1, port); }
+    // SAFETY: Test writes an `i64` slot within bounds.
+    unsafe { mem_write_i64(srv_arg, 2, n_clients); }
+    // SAFETY: Test writes a `u64` slot within bounds.
+    unsafe { mem_write_u64(srv_arg, 3, server_out); }
     scope_spawn(&mut sc, fn_addr(server_task_entry), srv_arg);
 
-    let cli_args = mem_alloc(n_clients * 3 * 8, 8);
+    // SAFETY: Test allocates an owned buffer.
+    let cli_args = unsafe { mem_alloc(n_clients * 3 * 8, 8) };
     let mut i = 0;
     while i < n_clients {
         let a = cli_args + ((i * 3 * 8) as u64);
-        mem_write_i64(a, 0, port);
-        mem_write_i64(a, 1, i);
-        mem_write_u64(a, 2, client_ok);
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe { mem_write_i64(a, 0, port); }
+        // SAFETY: Test writes an `i64` slot within bounds.
+        unsafe { mem_write_i64(a, 1, i); }
+        // SAFETY: Test writes a `u64` slot within bounds.
+        unsafe { mem_write_u64(a, 2, client_ok); }
         scope_spawn(&mut sc, fn_addr(client_task_entry), a);
         i += 1;
     }
 
     let _ = scope_join_all(sc);
-    mem_dealloc(cli_args, n_clients * 3 * 8, 8);
-    mem_dealloc(srv_arg, 4 * 8, 8);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(cli_args, n_clients * 3 * 8, 8); }
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(srv_arg, 4 * 8, 8); }
     let backend = executor_reactor_backend(&exec);
     executor_destroy(exec);
     tcp_listener_close(&mut listener);

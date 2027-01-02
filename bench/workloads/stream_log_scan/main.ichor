@@ -9,12 +9,15 @@ import std::fs::mmap;
 fn parse_u64_range(ptr: u64, start: i64, end: i64) -> i64 {
     let mut v: i64 = 0;
     let mut i = start;
-    while i < end {
-        let b = buf_read_u8(ptr, i);
-        if b >= 48 && b <= 57 {
-            v = v * 10 + (b - 48);
+    // SAFETY: Caller passes `ptr` from a live mmap slice with `0 <= start <= end <= total_len`.
+    unsafe {
+        while i < end {
+            let b = buf_read_u8(ptr, i);
+            if b >= 48 && b <= 57 {
+                v = v * 10 + (b - 48);
+            }
+            i += 1;
         }
-        i += 1;
     }
     return v;
 }
@@ -45,74 +48,77 @@ fn main() -> i64 {
     let ptr = slice_ptr(&data);
     let total_len = slice_len(&data);
     let mut pos: i64 = 0;
-    while pos < total_len {
-        let line_start = pos;
-        while pos < total_len && buf_read_u8(ptr, pos) != 10 {
-            pos += 1;
-        }
-        let line_end = pos;
-        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
-            pos += 1;
-        }
-        if line_end - line_start < 16 {
-            continue;
-        }
+    // SAFETY: `ptr` and `total_len` come from live `mmap_as_slice(&view)` and every read is bounds-checked against `total_len` or `line_end <= total_len`.
+    unsafe {
+        while pos < total_len {
+            let line_start = pos;
+            while pos < total_len && buf_read_u8(ptr, pos) != 10 {
+                pos += 1;
+            }
+            let line_end = pos;
+            if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+                pos += 1;
+            }
+            if line_end - line_start < 16 {
+                continue;
+            }
 
-        let b0 = buf_read_u8(ptr, line_start);
-        let b1 = buf_read_u8(ptr, line_start + 1);
-        let b2 = buf_read_u8(ptr, line_start + 2);
-        let b3 = buf_read_u8(ptr, line_start + 3);
-        let mut lvl: i64 = 3;
-        if b0 == 73 && b1 == 78 && b2 == 70 && b3 == 79 {
-            info_cnt += 1;
-            lvl = 0;
-        } else {
-            if b0 == 87 && b1 == 65 && b2 == 82 && b3 == 78 {
-                warn_cnt += 1;
-                lvl = 1;
+            let b0 = buf_read_u8(ptr, line_start);
+            let b1 = buf_read_u8(ptr, line_start + 1);
+            let b2 = buf_read_u8(ptr, line_start + 2);
+            let b3 = buf_read_u8(ptr, line_start + 3);
+            let mut lvl: i64 = 3;
+            if b0 == 73 && b1 == 78 && b2 == 70 && b3 == 79 {
+                info_cnt += 1;
+                lvl = 0;
             } else {
-                if b0 == 69 && b1 == 82 && b2 == 82 && b3 == 32 {
-                    err_cnt += 1;
-                    lvl = 2;
+                if b0 == 87 && b1 == 65 && b2 == 82 && b3 == 78 {
+                    warn_cnt += 1;
+                    lvl = 1;
                 } else {
-                    dbg_cnt += 1;
-                    lvl = 3;
+                    if b0 == 69 && b1 == 82 && b2 == 82 && b3 == 32 {
+                        err_cnt += 1;
+                        lvl = 2;
+                    } else {
+                        dbg_cnt += 1;
+                        lvl = 3;
+                    }
                 }
             }
-        }
 
-        // Zero-copy field scan: "... st=<status> sz=<bytes>"
-        let mut st: i64 = 0;
-        let mut sz: i64 = 0;
-        let mut tpos = line_start + 5;
-        while tpos < line_end {
-            let tok_start = tpos;
-            while tpos < line_end && buf_read_u8(ptr, tpos) != 32 {
-                tpos += 1;
-            }
-            let tok_end = tpos;
-            if tpos < line_end && buf_read_u8(ptr, tpos) == 32 {
-                tpos += 1;
-            }
-            if tok_end - tok_start >= 3 {
-                if buf_read_u8(ptr, tok_start) == 115 && buf_read_u8(ptr, tok_start + 2) == 61 {
-                    let mid = buf_read_u8(ptr, tok_start + 1);
-                    if mid == 116 {
-                        st = parse_u64_range(ptr, tok_start + 3, tok_end);
-                    } else {
-                        if mid == 122 {
-                            sz = parse_u64_range(ptr, tok_start + 3, tok_end);
+            // Zero-copy field scan: "... st=<status> sz=<bytes>"
+            let mut st: i64 = 0;
+            let mut sz: i64 = 0;
+            let mut tpos = line_start + 5;
+            while tpos < line_end {
+                let tok_start = tpos;
+                while tpos < line_end && buf_read_u8(ptr, tpos) != 32 {
+                    tpos += 1;
+                }
+                let tok_end = tpos;
+                if tpos < line_end && buf_read_u8(ptr, tpos) == 32 {
+                    tpos += 1;
+                }
+                if tok_end - tok_start >= 3 {
+                    if buf_read_u8(ptr, tok_start) == 115 && buf_read_u8(ptr, tok_start + 2) == 61 {
+                        let mid = buf_read_u8(ptr, tok_start + 1);
+                        if mid == 116 {
+                            st = parse_u64_range(ptr, tok_start + 3, tok_end);
+                        } else {
+                            if mid == 122 {
+                                sz = parse_u64_range(ptr, tok_start + 3, tok_end);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if st >= 500 {
-            status_5xx += 1;
+            if st >= 500 {
+                status_5xx += 1;
+            }
+            total_bytes += sz;
+            rolling = ((rolling ^ (lvl * 1009 + st * 31 + sz)) * 16777619) & 2147483647;
         }
-        total_bytes += sz;
-        rolling = ((rolling ^ (lvl * 1009 + st * 31 + sz)) * 16777619) & 2147483647;
     }
 
     mmap_close(view);

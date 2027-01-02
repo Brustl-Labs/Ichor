@@ -1368,22 +1368,30 @@ fn main() {
     }
     let mut i = 0;
     while i < 24 {
-        buf_write_u8(res.ptr, i, i + 1);
+        // SAFETY: `res.ptr` is a 24-byte allocation and `0 <= i < 24`.
+        unsafe { buf_write_u8(res.ptr, i, i + 1); }
         i = i + 1;
     }
     // Unaligned offset 3 into a 24-byte heap-backed dynamic slice
-    let s = buf_as_slice_u8(res.ptr, 24);
+    // SAFETY: `res.ptr` points to 24 initialized bytes.
+    let s = unsafe { buf_as_slice_u8(res.ptr, 24) };
     let v = Simd<u8, 16>::load(s, 3);
     let doubled = v + v;
-    let sm = buf_as_slice_u8_mut(res.ptr, 24);
+    // SAFETY: `s` is no longer used; creates exclusive mutable slice over `res.ptr[0..24]`.
+    let sm = unsafe { buf_as_slice_u8_mut(res.ptr, 24) };
     simd_store(sm, 3, doubled);
 
     // Byte 3 was 4 -> now 8; byte 18 was 19 -> now 38; byte 2 unchanged (3)
-    println_i64(buf_read_u8(res.ptr, 2));
-    println_i64(buf_read_u8(res.ptr, 3));
-    println_i64(buf_read_u8(res.ptr, 18));
-    println_i64(buf_read_u8(res.ptr, 19));
-    alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(24));
+    // SAFETY: Reads bytes within the initialized 24-byte allocation `res.ptr`.
+    println_i64(unsafe { buf_read_u8(res.ptr, 2) });
+    // SAFETY: Index 3 is within the 24-byte allocation `res.ptr`.
+    println_i64(unsafe { buf_read_u8(res.ptr, 3) });
+    // SAFETY: Index 18 is within the 24-byte allocation `res.ptr`.
+    println_i64(unsafe { buf_read_u8(res.ptr, 18) });
+    // SAFETY: Index 19 is within the 24-byte allocation `res.ptr`.
+    println_i64(unsafe { buf_read_u8(res.ptr, 19) });
+    // SAFETY: `res.ptr` was allocated with `layout_array_u8(24)` and is not used afterwards.
+    unsafe { alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(24)); }
 }
 "#;
     let src_file = temp_path("simd_dyn_slice", "ichor");
@@ -1428,7 +1436,8 @@ fn test_simd_dynamic_slice_oob_traps_both_backends() {
 import std::alloc::allocator;
 
 fn trigger_oob(ptr: u64, len: i64, off: i64) -> i64 {
-    let s = buf_as_slice_u8(ptr, len);
+    // SAFETY: Caller passes a valid `len`-byte buffer; `Simd::load` checks `off + 16 <= len`.
+    let s = unsafe { buf_as_slice_u8(ptr, len) };
     let v = Simd<u8, 16>::load(s, off);
     return simd_reduce_add(v) as i64;
 }
@@ -1440,7 +1449,8 @@ fn main() {
     // off=5 + 16 = 21 > 20 => must trap!
     let x = trigger_oob(res.ptr, 20, 5);
     println_i64(x);
-    alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(20));
+    // SAFETY: `res.ptr` was allocated with `layout_array_u8(20)` above.
+    unsafe { alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(20)); }
 }
 "#;
     let src_file = temp_path("simd_dyn_oob", "ichor");

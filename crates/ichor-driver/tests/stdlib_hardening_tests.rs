@@ -112,23 +112,33 @@ fn main() {
     }
 
     // Invalid UTF-8 raw sequences: overlong, surrogate, > U+10FFFF, lone continuation
-    let buf = mem_alloc(8, 1);
+    // SAFETY: Test allocates an owned buffer.
+    let buf = unsafe { mem_alloc(8, 1) };
     // 1) Overlong 2-byte: 0xC0 0xAF
-    mem_write_u8(buf, 0, 192);
-    mem_write_u8(buf, 1, 175);
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 0, 192); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 1, 175); }
     println_i64(if !utf8_is_valid_raw(buf, 2) { 1 } else { 0 });
 
     // 2) UTF-16 surrogate U+D800: 0xED 0xA0 0x80
-    mem_write_u8(buf, 0, 237);
-    mem_write_u8(buf, 1, 160);
-    mem_write_u8(buf, 2, 128);
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 0, 237); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 1, 160); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 2, 128); }
     println_i64(if !utf8_is_valid_raw(buf, 3) { 1 } else { 0 });
 
     // 3) Above U+10FFFF: 0xF4 0x90 0x80 0x80
-    mem_write_u8(buf, 0, 244);
-    mem_write_u8(buf, 1, 144);
-    mem_write_u8(buf, 2, 128);
-    mem_write_u8(buf, 3, 128);
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 0, 244); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 1, 144); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 2, 128); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 3, 128); }
     println_i64(if !utf8_is_valid_raw(buf, 4) { 1 } else { 0 });
 
     // 4) Checked push byte rejects non-ASCII
@@ -145,7 +155,8 @@ fn main() {
     println_i64(string_len(&mb));
     string_free(mb);
 
-    mem_dealloc(buf, 8, 1);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(buf, 8, 1); }
 }
 "#;
     let out = run_ichor(src, "string_utf8", Backend::C);
@@ -417,8 +428,10 @@ fn main() -> i64 {
     let got_slice = slice_from_raw(recv.ptr, payload_len);
     let got_hash = slice_fnv1a(&got_slice);
 
-    alloc_deallocate(&mut a, fill.ptr, layout_array_u8(4096));
-    alloc_deallocate(&mut a, recv.ptr, layout_array_u8(payload_len));
+    // SAFETY: Test deallocates a live allocator buffer.
+    unsafe { alloc_deallocate(&mut a, fill.ptr, layout_array_u8(4096)); }
+    // SAFETY: Test deallocates a live allocator buffer.
+    unsafe { alloc_deallocate(&mut a, recv.ptr, layout_array_u8(payload_len)); }
     buf_writer_free(bw);
     os_close(sp.fd0);
     os_close(sp.fd1);
@@ -440,10 +453,14 @@ import std::prelude;
 import std::ffi;
 
 fn main() {
-    let buf = mem_alloc(4, 1);
-    mem_write_u8(buf, 0, 255);
-    mem_write_u8(buf, 1, 254);
-    mem_write_u8(buf, 2, 0);
+    // SAFETY: Test allocates an owned buffer.
+    let buf = unsafe { mem_alloc(4, 1) };
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 0, 255); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 1, 254); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 2, 0); }
 
     // SAFETY: `buf` is a valid NUL-terminated 3-byte allocation.
     let bad_cstr = unsafe { cstr_from_addr(buf) };
@@ -453,7 +470,8 @@ fn main() {
     let bad_str = unsafe { ffi_str_from_raw_checked(buf, 2) };
     println_i64(result_unwrap_err_or::<str, i64>(bad_str, 0));
 
-    mem_dealloc(buf, 4, 1);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(buf, 4, 1); }
 }
 "#;
     let out = run_ichor(src, "ffi_utf8_reject", Backend::C);
@@ -675,7 +693,8 @@ import std::ffi;
 
 fn main() {
     let base = "abc";
-    let huge = str_from_raw(str_ptr(base), 9223372036854775807);
+    // SAFETY: Test constructs a `str` from a raw pointer and length.
+    let huge = unsafe { str_from_raw(str_ptr(base), 9223372036854775807) };
     let res = cstring_from_str(huge);
     println_i64(result_unwrap_err_or::<CString, i64>(res, 0));
 }
@@ -802,14 +821,19 @@ fn main() {
     }
 
     // Invalid UTF-8 NUL-terminated buffer returns None
-    let buf = mem_alloc(4, 1);
-    mem_write_u8(buf, 0, 255);
-    mem_write_u8(buf, 1, 254);
-    mem_write_u8(buf, 2, 0);
+    // SAFETY: Test allocates an owned buffer.
+    let buf = unsafe { mem_alloc(4, 1) };
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 0, 255); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 1, 254); }
+    // SAFETY: Test writes a byte within bounds.
+    unsafe { mem_write_u8(buf, 2, 0); }
     // SAFETY: `buf` is a valid NUL-terminated 3-byte allocation.
     let bad = unsafe { cstr_from_ptr(buf as *const u8) };
     println_i64(if option_is_none::<CStr>(bad) { 1 } else { 0 });
-    mem_dealloc(buf, 4, 1);
+    // SAFETY: Test frees an allocated buffer with matching layout.
+    unsafe { mem_dealloc(buf, 4, 1); }
 }
 "#;
     let out = run_ichor(src, "ffi_cstr_from_ptr_utf8", Backend::C);

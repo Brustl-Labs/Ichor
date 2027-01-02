@@ -396,7 +396,8 @@ fn sqlite_is_valid_ident(name: &Slice) -> bool {
     }
     let mut i = 0;
     while i < name.len {
-        let ch = buf_read_u8(name.ptr, i);
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        let ch = unsafe { buf_read_u8(name.ptr, i) };
         let is_upper = ch >= 65 && ch <= 90;
         let is_lower = ch >= 97 && ch <= 122;
         let is_digit = ch >= 48 && ch <= 57;

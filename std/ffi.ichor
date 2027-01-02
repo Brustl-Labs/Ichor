@@ -62,14 +62,17 @@ pub fn cstring_from_str(s: str) -> Result<CString, i64> {
         i = i + 1;
     }
     let cap = n + 1;
-    let p = mem_alloc(cap, 1);
+    // SAFETY: `cap = n + 1` was checked against `i64` overflow and `n >= 0`.
+    let p = unsafe { mem_alloc(cap, 1) };
     if p == (0 as u64) {
         return Result::Err(ffi_err_out_of_memory());
     }
     if n > 0 {
-        mem_copy_bytes(p, str_ptr(s), n);
+        // SAFETY: `p` has `n + 1` writable bytes and `str_ptr(s)` has `n` readable bytes.
+        unsafe { mem_copy_bytes(p, str_ptr(s), n); }
     }
-    mem_write_u8(p, n, 0);
+    // SAFETY: Index `n` is the trailing NUL slot within the `n + 1` byte buffer `p`.
+    unsafe { mem_write_u8(p, n, 0); }
     Result::Ok(CString {
             ptr: p,
             len: n,
@@ -100,7 +103,8 @@ pub fn cstring_is_empty(s: &CString) -> bool {
 
 /// Borrows the non-NUL bytes of `s` as an Ichor `str` slice (zero-copy).
 pub fn cstring_as_str(s: &CString) -> str {
-    str_from_raw(s.ptr, s.len)
+    // SAFETY: `CString` owns valid UTF-8 bytes at `[s.ptr, s.ptr + s.len)` for the lifetime of `&CString`.
+    unsafe { str_from_raw(s.ptr, s.len) }
 }
 
 /// Borrows `s` as a `CStr` view.
@@ -114,7 +118,8 @@ pub fn cstring_as_cstr(s: &CString) -> CStr {
 /// Frees the heap allocation owned by `s`.
 pub fn cstring_free(s: CString) {
     if s.ptr != (0 as u64) {
-        mem_dealloc(s.ptr, s.cap, 1);
+        // SAFETY: `s.ptr` was allocated with layout `(s.cap, 1)` by `cstring_from_str` and `s` is consumed.
+        unsafe { mem_dealloc(s.ptr, s.cap, 1); }
     }
 }
 
@@ -162,7 +167,8 @@ pub fn cstr_view_is_empty(s: &CStr) -> bool {
 
 /// Converts a borrowed `CStr` into a zero-copy Ichor `str` slice.
 pub fn cstr_to_str(s: &CStr) -> str {
-    str_from_raw(s.ptr, s.len)
+    // SAFETY: `CStr` invariants guarantee `[s.ptr, s.ptr + s.len)` is valid UTF-8.
+    unsafe { str_from_raw(s.ptr, s.len) }
 }
 
 /// Copies a `CStr` into an owned Ichor `String`.

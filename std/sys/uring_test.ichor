@@ -132,19 +132,28 @@ fn test_uring_vectored_and_registered_buffers() -> i64 {
     let lens = alloc_allocate(&mut a, layout_array_i64(4));
 
     let mut i = 0;
-    while i < 128 { buf_write_u8(b0.ptr, i, (i + 1) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 128 { unsafe { buf_write_u8(b0.ptr, i, (i + 1) & 255) }; i += 1; }
     i = 0;
-    while i < 256 { buf_write_u8(b1.ptr, i, (i + 50) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 256 { unsafe { buf_write_u8(b1.ptr, i, (i + 50) & 255) }; i += 1; }
     i = 0;
-    while i < 128 { buf_write_u8(b2.ptr, i, (i + 100) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 128 { unsafe { buf_write_u8(b2.ptr, i, (i + 100) & 255) }; i += 1; }
 
     // 1. Vectored WRITEV of 3 buffers (total 512 bytes)
-    buf_write_u64(ptrs.ptr, 0, b0.ptr);
-    buf_write_u64(ptrs.ptr, 1, b1.ptr);
-    buf_write_u64(ptrs.ptr, 2, b2.ptr);
-    buf_write_i64(lens.ptr, 0, 128);
-    buf_write_i64(lens.ptr, 1, 256);
-    buf_write_i64(lens.ptr, 2, 128);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 0, b0.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 1, b1.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 2, b2.ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 0, 128); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 1, 256); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 2, 128); }
 
     if uring_prep_writev(&mut ring, fd, ptrs.ptr, lens.ptr, 3, 0, 201 as u64) != 0 {
         return 32;
@@ -156,9 +165,12 @@ fn test_uring_vectored_and_registered_buffers() -> i64 {
     }
 
     // 2. Vectored READV into 3 disjoint buffers
-    buf_write_u64(ptrs.ptr, 0, r0.ptr);
-    buf_write_u64(ptrs.ptr, 1, r1.ptr);
-    buf_write_u64(ptrs.ptr, 2, r2.ptr);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 0, r0.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 1, r1.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 2, r2.ptr); }
     if uring_prep_readv(&mut ring, fd, ptrs.ptr, lens.ptr, 3, 0, 202 as u64) != 0 {
         return 34;
     }
@@ -174,14 +186,19 @@ fn test_uring_vectored_and_registered_buffers() -> i64 {
     }
 
     // 3. Registered fixed buffers (write_fixed + read_fixed)
-    buf_write_u64(ptrs.ptr, 0, b1.ptr);
-    buf_write_u64(ptrs.ptr, 1, r1.ptr);
-    buf_write_i64(lens.ptr, 0, 256);
-    buf_write_i64(lens.ptr, 1, 256);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 0, b1.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs.ptr, 1, r1.ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 0, 256); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 1, 256); }
     if uring_register_buffers(&ring, ptrs.ptr, lens.ptr, 2) != 0 {
         return 37;
     }
-    buf_zero_bytes(r1.ptr, 256);
+    // SAFETY: Zero-initializes a validated writable container buffer range.
+    unsafe { buf_zero_bytes(r1.ptr, 256); }
     if uring_prep_write_fixed(&mut ring, fd, b1.ptr, 256, 512, 0, 301 as u64) != 0 {
         return 38;
     }
@@ -205,14 +222,22 @@ fn test_uring_vectored_and_registered_buffers() -> i64 {
         return 43;
     }
 
-    alloc_deallocate(&mut a, b0.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, b1.ptr, layout_array_u8(256));
-    alloc_deallocate(&mut a, b2.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, r0.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, r1.ptr, layout_array_u8(256));
-    alloc_deallocate(&mut a, r2.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(4));
-    alloc_deallocate(&mut a, lens.ptr, layout_array_i64(4));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, b0.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, b1.ptr, layout_array_u8(256)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, b2.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, r0.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, r1.ptr, layout_array_u8(256)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, r2.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(4)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, lens.ptr, layout_array_i64(4)); }
     uring_destroy(ring);
     os_close(fd);
     if allocator_has_leaks(&a) { return 44; }
@@ -288,10 +313,13 @@ fn test_uring_fixed_files_and_batch_cqe() -> i64 {
     let batch_mem = alloc_allocate(&mut a, layout_array_i64(8 * 3));
 
     let mut i = 0;
-    while i < 256 { buf_write_u8(wbuf.ptr, i, (i * 11 + 5) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 256 { unsafe { buf_write_u8(wbuf.ptr, i, (i * 11 + 5) & 255) }; i += 1; }
 
-    buf_write_i64(fds_mem.ptr, 0, fd0);
-    buf_write_i64(fds_mem.ptr, 1, -1);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(fds_mem.ptr, 0, fd0); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(fds_mem.ptr, 1, -1); }
     if uring_register_files(&ring, fds_mem.ptr, 2) != 0 { return 62; }
 
     // Write 8 blocks to fixed file index 0
@@ -319,7 +347,8 @@ fn test_uring_fixed_files_and_batch_cqe() -> i64 {
     }
 
     // Update fixed file slot 1 with fd1
-    buf_write_i64(upd_mem.ptr, 0, fd1);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(upd_mem.ptr, 0, fd1); }
     if uring_register_files_update(&ring, 1, upd_mem.ptr, 1) < 0 { return 67; }
 
     uring_set_next_sqe_flags(&mut ring, uring_sqe_flag_fixed_file());
@@ -335,11 +364,16 @@ fn test_uring_fixed_files_and_batch_cqe() -> i64 {
 
     if uring_unregister_files(&ring) != 0 { return 72; }
 
-    alloc_deallocate(&mut a, fds_mem.ptr, layout_array_i64(2));
-    alloc_deallocate(&mut a, upd_mem.ptr, layout_array_i64(1));
-    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(256));
-    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(256));
-    alloc_deallocate(&mut a, batch_mem.ptr, layout_array_i64(8 * 3));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, fds_mem.ptr, layout_array_i64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, upd_mem.ptr, layout_array_i64(1)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(256)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(256)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, batch_mem.ptr, layout_array_i64(8 * 3)); }
     uring_destroy(ring);
     os_close(fd0);
     os_close(fd1);
@@ -390,7 +424,8 @@ fn test_uring_network_opcodes_and_send_zc() -> i64 {
     let sbuf = alloc_allocate(&mut a, layout_array_u8(128));
     let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(128));
     let mut i = 0;
-    while i < 128 { buf_write_u8(sbuf.ptr, i, (i * 3 + 7) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 128 { unsafe { buf_write_u8(sbuf.ptr, i, (i * 3 + 7) & 255) }; i += 1; }
 
     if uring_prep_poll_add(&mut ring, sfd, uring_poll_in(), 0, 1003 as u64) != 0 { return 91; }
     if uring_prep_send(&mut ring, cfd, sbuf.ptr, 128, 0, 0, 1004 as u64) != 0 { return 92; }
@@ -480,10 +515,14 @@ fn test_uring_network_opcodes_and_send_zc() -> i64 {
     if allocator_has_leaks(&za2) { return 108; }
     if uring_buf_slots_in_use(&ring) != 0 { return 109; }
 
-    alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32));
-    alloc_deallocate(&mut a, sbuf.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(128));
-    alloc_deallocate(&mut a, zc_rx.ptr, layout_array_u8(1024));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, sbuf.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(128)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, zc_rx.ptr, layout_array_u8(1024)); }
     uring_destroy(ring);
     os_close(sfd);
     os_close(cfd);
@@ -565,9 +604,11 @@ fn test_uring_multishot_and_pbuf_ring() -> i64 {
     let msg1 = alloc_allocate(&mut a, layout_array_u8(64));
     let msg2 = alloc_allocate(&mut a, layout_array_u8(48));
     let mut i = 0;
-    while i < 64 { buf_write_u8(msg1.ptr, i, (i + 33) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 64 { unsafe { buf_write_u8(msg1.ptr, i, (i + 33) & 255) }; i += 1; }
     i = 0;
-    while i < 48 { buf_write_u8(msg2.ptr, i, (i + 99) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 48 { unsafe { buf_write_u8(msg2.ptr, i, (i + 99) & 255) }; i += 1; }
 
     if uring_prep_send(&mut ring, c1, msg1.ptr, 64, 0, 0, 2011 as u64) != 0 { return 135; }
     uring_submit_and_wait(&ring, 2);
@@ -622,10 +663,14 @@ fn test_uring_multishot_and_pbuf_ring() -> i64 {
     uring_wait_cqe(&mut ring);
 
     if uring_pbuf_ring_destroy(&ring, pbr) != 0 { return 145; }
-    alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32));
-    alloc_deallocate(&mut a, pool.ptr, layout_array_u8(4 * 256));
-    alloc_deallocate(&mut a, msg1.ptr, layout_array_u8(64));
-    alloc_deallocate(&mut a, msg2.ptr, layout_array_u8(48));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, pool.ptr, layout_array_u8(4 * 256)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, msg1.ptr, layout_array_u8(64)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, msg2.ptr, layout_array_u8(48)); }
     uring_destroy(ring);
     os_close(s1);
     os_close(s2);
@@ -676,7 +721,8 @@ fn test_uring_timeout_splice_and_cancel() -> i64 {
     let wbuf = alloc_allocate(&mut a, layout_array_u8(1024));
     let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(1024));
     let mut i = 0;
-    while i < 1024 { buf_write_u8(wbuf.ptr, i, (i * 23 + 9) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 1024 { unsafe { buf_write_u8(wbuf.ptr, i, (i * 23 + 9) & 255) }; i += 1; }
     if os_pwrite(src_fd, wbuf.ptr, 1024, 0) != 1024 { return 158; }
 
     if uring_prep_splice(&mut ring, src_fd, 0, pp.fd1, -1, 1024, 0, 0, 3010 as u64) != 0 { return 159; }
@@ -694,8 +740,10 @@ fn test_uring_timeout_splice_and_cancel() -> i64 {
     let s_r = slice_from_raw(rbuf.ptr, 1024);
     if !slice_eq(&s_w, &s_r) { return 164; }
 
-    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(1024));
-    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(1024));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(1024)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(1024)); }
     os_close(src_fd);
     os_close(dst_fd);
     os_close(pp.fd0);
@@ -726,20 +774,25 @@ fn test_uring_stress_over_64_ops_and_prep_error_cleanup() -> i64 {
     while k < nops {
         let mut j = 0;
         while j < blk {
-            buf_write_u8(wpool.ptr, k * blk + j, (k * 7 + j * 3 + 1) & 255);
+            // SAFETY: Writes a byte within validated writable container bounds.
+            unsafe { buf_write_u8(wpool.ptr, k * blk + j, (k * 7 + j * 3 + 1) & 255); }
             j += 1;
         }
         k += 1;
     }
 
     // 1. Submit 96 concurrent WRITEV ops (> 64!) without submitting in between
-    buf_write_i64(lens.ptr, 0, 32);
-    buf_write_i64(lens.ptr, 1, 32);
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 0, 32); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens.ptr, 1, 32); }
     k = 0;
     while k < nops {
         let base = wpool.ptr + ((k * blk) as u64);
-        buf_write_u64(ptrs.ptr, 0, base);
-        buf_write_u64(ptrs.ptr, 1, base + (32 as u64));
+        // SAFETY: Writes a `u64` element within validated writable container bounds.
+        unsafe { buf_write_u64(ptrs.ptr, 0, base); }
+        // SAFETY: Writes a `u64` element within validated writable container bounds.
+        unsafe { buf_write_u64(ptrs.ptr, 1, base + (32 as u64)); }
         if uring_prep_writev(&mut ring, fd, ptrs.ptr, lens.ptr, 2, k * blk, (4000 + k) as u64) != 0 {
             return 172;
         }
@@ -762,8 +815,10 @@ fn test_uring_stress_over_64_ops_and_prep_error_cleanup() -> i64 {
     k = 0;
     while k < nops {
         let base = rpool.ptr + ((k * blk) as u64);
-        buf_write_u64(ptrs.ptr, 0, base);
-        buf_write_u64(ptrs.ptr, 1, base + (32 as u64));
+        // SAFETY: Writes a `u64` element within validated writable container bounds.
+        unsafe { buf_write_u64(ptrs.ptr, 0, base); }
+        // SAFETY: Writes a `u64` element within validated writable container bounds.
+        unsafe { buf_write_u64(ptrs.ptr, 1, base + (32 as u64)); }
         if uring_prep_readv(&mut ring, fd, ptrs.ptr, lens.ptr, 2, k * blk, (4200 + k) as u64) != 0 {
             return 176;
         }
@@ -813,11 +868,16 @@ fn test_uring_stress_over_64_ops_and_prep_error_cleanup() -> i64 {
     }
     if uring_buf_slots_in_use(&ring) != 0 { return 187; }
 
-    alloc_deallocate(&mut a, wpool.ptr, layout_array_u8(nops * blk));
-    alloc_deallocate(&mut a, rpool.ptr, layout_array_u8(nops * blk));
-    alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(2));
-    alloc_deallocate(&mut a, lens.ptr, layout_array_i64(2));
-    alloc_deallocate(&mut a, batch.ptr, layout_array_i64(nops * 3));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wpool.ptr, layout_array_u8(nops * blk)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rpool.ptr, layout_array_u8(nops * blk)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, lens.ptr, layout_array_i64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, batch.ptr, layout_array_i64(nops * 3)); }
     uring_destroy(ring);
     if allocator_has_leaks(&a) { return 188; }
 
@@ -878,7 +938,8 @@ fn test_uring_defer_taskrun_submit_peek_pipe() -> i64 {
     let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(64));
     let batch = alloc_allocate(&mut a, layout_array_i64(4 * 3));
     let mut i = 0;
-    while i < 64 { buf_write_u8(wbuf.ptr, i, (i * 7 + 13) & 255); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 64 { unsafe { buf_write_u8(wbuf.ptr, i, (i * 7 + 13) & 255) }; i += 1; }
 
     // 1. Non-blocking uring_submit + uring_peek_cqe on a ready pipe must not stall.
     if os_write(pp.fd1, wbuf.ptr, 64) != 64 { return 203; }
@@ -902,7 +963,8 @@ fn test_uring_defer_taskrun_submit_peek_pipe() -> i64 {
 
     // 2. Non-blocking uring_submit + uring_peek_batch_cqe on a ready pipe must not stall.
     i = 0;
-    while i < 64 { buf_write_u8(rbuf.ptr, i, 0); i += 1; }
+    // SAFETY: Writes a byte within validated writable container bounds.
+    while i < 64 { unsafe { buf_write_u8(rbuf.ptr, i, 0) }; i += 1; }
     if os_write(pp.fd1, wbuf.ptr, 64) != 64 { return 209; }
     if uring_prep_read(&mut ring, pp.fd0, rbuf.ptr, 64, -1, 6002 as u64) != 0 { return 210; }
     if uring_submit(&ring) < 0 { return 211; }
@@ -922,9 +984,12 @@ fn test_uring_defer_taskrun_submit_peek_pipe() -> i64 {
     if !got_batch { return 214; }
     if !slice_eq(&s_w, &s_r) { return 215; }
 
-    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(64));
-    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(64));
-    alloc_deallocate(&mut a, batch.ptr, layout_array_i64(4 * 3));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(64)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(64)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, batch.ptr, layout_array_i64(4 * 3)); }
     os_close(pp.fd0);
     os_close(pp.fd1);
     uring_destroy(ring);
@@ -957,18 +1022,28 @@ fn test_uring_pool_slot_wrap_and_exhaustion() -> i64 {
 
     let mut i = 0;
     while i < 32 {
-        buf_write_u8(wa.ptr, i, (0x10 + i) & 255);
-        buf_write_u8(wb.ptr, i, (0x80 + i) & 255);
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(wa.ptr, i, (0x10 + i) & 255); }
+        // SAFETY: Writes a byte within validated writable container bounds.
+        unsafe { buf_write_u8(wb.ptr, i, (0x80 + i) & 255); }
         i += 1;
     }
-    buf_write_u64(ptrs_a.ptr, 0, ra0.ptr);
-    buf_write_u64(ptrs_a.ptr, 1, ra1.ptr);
-    buf_write_i64(lens_a.ptr, 0, 16);
-    buf_write_i64(lens_a.ptr, 1, 16);
-    buf_write_u64(ptrs_b.ptr, 0, rb0.ptr);
-    buf_write_u64(ptrs_b.ptr, 1, rb1.ptr);
-    buf_write_i64(lens_b.ptr, 0, 16);
-    buf_write_i64(lens_b.ptr, 1, 16);
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs_a.ptr, 0, ra0.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs_a.ptr, 1, ra1.ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens_a.ptr, 0, 16); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens_a.ptr, 1, 16); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs_b.ptr, 0, rb0.ptr); }
+    // SAFETY: Writes a `u64` element within validated writable container bounds.
+    unsafe { buf_write_u64(ptrs_b.ptr, 1, rb1.ptr); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens_b.ptr, 0, 16); }
+    // SAFETY: Writes an `i64` element within validated writable container bounds.
+    unsafe { buf_write_i64(lens_b.ptr, 1, 16); }
 
     // 1. iov_pool wrap protection:
     // Queue blocking readv on pipe A (occupies a slot), then wrap sq_tail by submitting `cap` NOPs
@@ -1010,10 +1085,14 @@ fn test_uring_pool_slot_wrap_and_exhaustion() -> i64 {
     if !seen_a || !seen_b { return 234; }
     let mut j = 0;
     while j < 16 {
-        if buf_read_u8(ra0.ptr, j) != ((0x10 + j) & 255) { return 235; }
-        if buf_read_u8(ra1.ptr, j) != ((0x20 + j) & 255) { return 236; }
-        if buf_read_u8(rb0.ptr, j) != ((0x80 + j) & 255) { return 237; }
-        if buf_read_u8(rb1.ptr, j) != ((0x90 + j) & 255) { return 238; }
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(ra0.ptr, j) }) != ((0x10 + j) & 255) { return 235; }
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(ra1.ptr, j) }) != ((0x20 + j) & 255) { return 236; }
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(rb0.ptr, j) }) != ((0x80 + j) & 255) { return 237; }
+        // SAFETY: Reads an initialized byte within validated container bounds.
+        if (unsafe { buf_read_u8(rb1.ptr, j) }) != ((0x90 + j) & 255) { return 238; }
         j += 1;
     }
 
@@ -1113,16 +1192,26 @@ fn test_uring_pool_slot_wrap_and_exhaustion() -> i64 {
     let final_tc = uring_wait_cqe(&mut ring);
     if !final_tc.valid || final_tc.user_data != (6700 as u64) { return 272; }
 
-    alloc_deallocate(&mut a, wa.ptr, layout_array_u8(32));
-    alloc_deallocate(&mut a, wb.ptr, layout_array_u8(32));
-    alloc_deallocate(&mut a, ra0.ptr, layout_array_u8(16));
-    alloc_deallocate(&mut a, ra1.ptr, layout_array_u8(16));
-    alloc_deallocate(&mut a, rb0.ptr, layout_array_u8(16));
-    alloc_deallocate(&mut a, rb1.ptr, layout_array_u8(16));
-    alloc_deallocate(&mut a, ptrs_a.ptr, layout_array_u64(2));
-    alloc_deallocate(&mut a, lens_a.ptr, layout_array_i64(2));
-    alloc_deallocate(&mut a, ptrs_b.ptr, layout_array_u64(2));
-    alloc_deallocate(&mut a, lens_b.ptr, layout_array_i64(2));
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wa.ptr, layout_array_u8(32)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, wb.ptr, layout_array_u8(32)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ra0.ptr, layout_array_u8(16)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ra1.ptr, layout_array_u8(16)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rb0.ptr, layout_array_u8(16)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, rb1.ptr, layout_array_u8(16)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ptrs_a.ptr, layout_array_u64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, lens_a.ptr, layout_array_i64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, ptrs_b.ptr, layout_array_u64(2)); }
+    // SAFETY: Deallocates a live buffer owned by this container with its matching layout.
+    unsafe { alloc_deallocate(&mut a, lens_b.ptr, layout_array_i64(2)); }
     os_close(pp_a.fd0);
     os_close(pp_a.fd1);
     os_close(pp_b.fd0);
