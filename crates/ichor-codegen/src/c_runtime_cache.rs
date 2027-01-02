@@ -17,26 +17,26 @@ pub struct RuntimeSlices {
 impl RuntimeSlices {
     /// Selects required C11 runtime slices for the C backend.
     pub fn from_mir_for_c(mir: &MirProgram) -> Self {
-        let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
-        let needs_rt = crate::c_backend::program_uses_rt_bridge(mir)
-            || crate::c_backend::program_uses_mem_intrinsics(mir)
+        let needs_sys = crate::program_uses_sys_intrinsics(mir);
+        let needs_rt = crate::program_uses_rt_bridge(mir)
+            || crate::program_uses_mem_intrinsics(mir)
             || needs_sys;
         Self {
             needs_sys,
-            needs_sync: crate::c_backend::program_uses_sync_intrinsics(mir),
-            needs_eco: crate::c_backend::program_uses_eco_intrinsics(mir),
+            needs_sync: crate::program_uses_sync_intrinsics(mir),
+            needs_eco: crate::program_uses_eco_intrinsics(mir),
             needs_rt,
         }
     }
 
     /// Selects required C11 runtime slices for the LLVM backend.
     pub fn from_mir_for_llvm(mir: &MirProgram) -> Self {
-        let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
-        let needs_rt = crate::c_backend::program_uses_rt_bridge(mir) || needs_sys;
+        let needs_sys = crate::program_uses_sys_intrinsics(mir);
+        let needs_rt = crate::program_uses_rt_bridge(mir) || needs_sys;
         Self {
             needs_sys,
-            needs_sync: crate::c_backend::program_uses_sync_intrinsics(mir),
-            needs_eco: crate::c_backend::program_uses_eco_intrinsics(mir),
+            needs_sync: crate::program_uses_sync_intrinsics(mir),
+            needs_eco: crate::program_uses_eco_intrinsics(mir),
             needs_rt,
         }
     }

@@ -38,6 +38,109 @@ pub use toolchain::{
 pub const MANIFEST_FILENAME: &str = "ichor.toml";
 /// Canonical lockfile filename.
 pub const LOCKFILE_FILENAME: &str = "ichor.lock";
+/// Canonical file extension for Ichor source files (`.ichor`).
+pub const SOURCE_EXTENSION: &str = "ichor";
+
+/// Returns `true` if `path` has the required `.ichor` source file extension.
+pub fn is_ichor_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext == SOURCE_EXTENSION)
+        .unwrap_or(false)
+}
+
+/// Validates that `path` uses the required `.ichor` extension.
+pub fn validate_source_path(path: &Path) -> Result<(), String> {
+    if is_ichor_source_path(path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid source file `{}`: Ichor source files must use the `.{}` extension",
+            path.display(),
+            SOURCE_EXTENSION
+        ))
+    }
+}
+
+/// Validates the `.ichor` extension and reads the source file from disk.
+pub fn load_source_file(path: &Path) -> Result<String, String> {
+    validate_source_path(path)?;
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
+}
+
+/// Recursively discovers all `.ichor` source files under `root` in deterministic sorted order.
+pub fn discover_source_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    if root.is_file() {
+        validate_source_path(root)?;
+        files.push(root.to_path_buf());
+        return Ok(files);
+    }
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory `{}`: {}", dir.display(), e))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("failed to read entry in `{}`: {}", dir.display(), e))?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if is_ichor_source_path(&path) {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    walk(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// Locates the canonical trusted Ichor `std/` root strictly from `ICHOR_STD_PATH`,
+/// executable-relative toolchain directories, or the compile-time `std/` root.
+///
+/// Unlike `locate_std_dir`, this NEVER searches local parent directories or `current_dir`,
+/// preventing untrusted packages from spoofing `std::` modules.
+pub fn locate_trusted_std_dir() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ICHOR_STD_PATH") {
+        if !env_path.is_empty() {
+            let p = PathBuf::from(env_path);
+            let candidate = if p.join("std").is_dir() {
+                p.join("std")
+            } else {
+                p
+            };
+            if candidate.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(d) = cur {
+            let cand = d.join("std");
+            if cand.is_dir() && cand.join("simd.ichor").is_file() {
+                if let Ok(canon) = std::fs::canonicalize(&cand) {
+                    return Some(canon);
+                }
+            }
+            cur = d.parent();
+        }
+    }
+    let compile_time_std = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std");
+    if compile_time_std.is_dir() {
+        if let Ok(canon) = std::fs::canonicalize(&compile_time_std) {
+            return Some(canon);
+        }
+    }
+    None
+}
 
 /// Host capability categories gated by the default-deny manifest model.
 /// Covers all 10 Blood-parity host capabilities (`.Fs`, `.Net`, `.Process`, `.Env`,

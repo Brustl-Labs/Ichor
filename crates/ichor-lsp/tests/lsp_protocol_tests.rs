@@ -214,9 +214,29 @@ fn diagnostics_match_cli_compiler_error_codes_and_spans() {
     std::fs::write(&file_path, source).unwrap();
     let uri = path_to_uri(&file_path);
 
-    // CLI compiler check
-    let cli_errs = ichor_driver::check_file(&file_path).expect_err("expected E0302 from CLI");
-    assert!(!cli_errs.is_empty());
+    // Frontend compiler check (same lex -> parse -> typeck -> borrowck pipeline used by CLI)
+    let cli_errs = {
+        let mut collector = ichor_span::DiagnosticCollector::new();
+        let (tokens, lex_errs) = ichor_lexer::lex_lossy(source);
+        for d in lex_errs {
+            collector.push(d);
+        }
+        let (ast, parse_errs) = ichor_parser::parse_lossy(&tokens);
+        for d in parse_errs {
+            collector.push(d);
+        }
+        let (typed, type_errs) = ichor_typeck::check_program_lossy(&ast);
+        for d in type_errs {
+            collector.push(d);
+        }
+        if let Err(borrow_errs) = ichor_borrowck::check_borrows(&ast, &typed) {
+            for d in borrow_errs {
+                collector.push(d);
+            }
+        }
+        collector.finalize()
+    };
+    assert!(!cli_errs.is_empty(), "expected E0302 from frontend check");
 
     // LSP check
     let mut server = LspServer::new();

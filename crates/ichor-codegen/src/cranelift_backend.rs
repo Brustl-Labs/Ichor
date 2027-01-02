@@ -9,12 +9,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_ir_types::{BinaryOp, StructInfo, Type, UnaryOp};
 use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::{StructInfo, Type};
 
-use crate::llvm_backend::is_aggregate;
+use crate::is_aggregate;
+pub use crate::ExternalFnSig;
 
 const RUNTIME_SHIM_C: &str = r#"#include <stdint.h>
 #include <stdio.h>
@@ -197,15 +197,6 @@ fn check_cranelift_supported(mir: &MirProgram) -> Result<(), Diagnostic> {
         }
     }
     Ok(())
-}
-
-/// Signature of a user function defined in another compilation unit (module)
-/// that may be called via `Linkage::Import` from the current Cranelift `ObjectModule`.
-#[derive(Debug, Clone)]
-pub struct ExternalFnSig {
-    pub name: String,
-    pub params: Vec<Type>,
-    pub return_type: Type,
 }
 
 /// Returns `true` if `mir` contains only constructs supported by the Cranelift backend.
@@ -1662,7 +1653,7 @@ pub fn compile_via_cranelift_with_link_options(
     })?;
 
     let _rt_obj = ensure_runtime_shim_object()?;
-    let eco_lib = if crate::c_backend::program_uses_eco_intrinsics(mir) {
+    let eco_lib = if crate::program_uses_eco_intrinsics(mir) {
         Some(crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
             None,
             opt_level,

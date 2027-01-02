@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ichor-span",
+    "crates/ichor-ir-types",
     "crates/ichor-lexer",
     "crates/ichor-ast",
     "crates/ichor-parser",

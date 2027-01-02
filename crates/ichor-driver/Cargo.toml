@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["backend-cranelift", "backend-llvm", "backend-native", "backend-c"]
+backend-cranelift = ["ichor-codegen/backend-cranelift"]
+backend-llvm = ["ichor-codegen/backend-llvm"]
+backend-native = ["ichor-codegen/backend-native"]
+backend-c = ["ichor-codegen/backend-c"]
+
 [dependencies]
 ichor-span = { path = "../ichor-span" }
 ichor-lexer = { path = "../ichor-lexer" }
@@ -12,7 +19,7 @@ ichor-parser = { path = "../ichor-parser" }
 ichor-typeck = { path = "../ichor-typeck" }
 ichor-borrowck = { path = "../ichor-borrowck" }
 ichor-mir = { path = "../ichor-mir" }
-ichor-codegen = { path = "../ichor-codegen" }
+ichor-codegen = { path = "../ichor-codegen", default-features = false }
 ichor-manifest = { path = "../ichor-manifest" }
 ichor-query = { path = "../ichor-query" }
 ichor-fmt = { path = "../ichor-fmt" }

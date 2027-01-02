@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ichor_ast::{ImportDecl, ImportKind, Item, Program};
-use ichor_driver::{discover_source_files, locate_trusted_std_dir, SOURCE_EXTENSION};
 use ichor_lexer::Token;
-use ichor_manifest::{discover_manifest, PackageGraph, ResolveOptions};
+use ichor_manifest::{
+    discover_manifest, discover_source_files, locate_trusted_std_dir, PackageGraph,
+    ResolveOptions, SOURCE_EXTENSION,
+};
 use ichor_query::IncrementalFrontend;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::TypedProgram;

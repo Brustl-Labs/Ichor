@@ -215,24 +215,7 @@ pub enum TypeArg {
     ConstInt(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReprKind {
-    /// Default ABI-free layout: compiler reorders fields by descending alignment.
-    #[default]
-    Ichor,
-    /// `@repr(C)`: preserves field declaration order and C ABI alignment rules.
-    C,
-    /// `@repr(packed)`: preserves field declaration order with alignment = 1 (unaligned storage).
-    Packed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct StructAttrs {
-    pub repr: ReprKind,
-    pub align: Option<usize>,
-    pub layout_soa: bool,
-    pub derives: Vec<String>,
-}
+pub use ichor_ir_types::{BinaryOp, ReprKind, StructAttrs, UnaryOp};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum StructKind {
@@ -705,33 +688,4 @@ pub enum ExprKind {
     Await(Box<Expr>),
     /// Poisoned expression node emitted during parser error recovery.
     Error,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp {
-    Neg,
-    Not,
-    BitNot,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    And,
-    Or,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
 }

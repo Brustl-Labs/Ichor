@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ELF_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_ir_types::{BinaryOp, StructInfo, Type, UnaryOp};
 use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::{StructInfo, Type};
 
 const ELF_BASE_VADDR: u64 = 0x0040_0000;
 const ELF_HEADER_SIZE: usize = 64;
@@ -5104,8 +5103,8 @@ mod tests {
             ],
             field_spans: HashMap::new(),
             span: Span::dummy(),
-            attrs: ichor_ast::StructAttrs {
-                repr: ichor_ast::ReprKind::Packed,
+            attrs: ichor_ir_types::StructAttrs {
+                repr: ichor_ir_types::ReprKind::Packed,
                 align: None,
                 layout_soa: false,
                 derives: Vec::new(),
@@ -5120,8 +5119,8 @@ mod tests {
             ],
             field_spans: HashMap::new(),
             span: Span::dummy(),
-            attrs: ichor_ast::StructAttrs {
-                repr: ichor_ast::ReprKind::C,
+            attrs: ichor_ir_types::StructAttrs {
+                repr: ichor_ir_types::ReprKind::C,
                 align: None,
                 layout_soa: false,
                 derives: Vec::new(),
@@ -5497,7 +5496,7 @@ mod tests {
             fields: vec![("x".into(), Type::F64)],
             field_spans: HashMap::new(),
             span: Span::dummy(),
-            attrs: ichor_ast::StructAttrs::default(),
+            attrs: ichor_ir_types::StructAttrs::default(),
         };
         let with_bad_struct = make_program(
             vec![bad_struct],
@@ -6036,8 +6035,8 @@ mod tests {
             fields: vec![("hi".into(), Type::U32), ("si".into(), Type::I32)],
             field_spans: HashMap::new(),
             span: Span::dummy(),
-            attrs: ichor_ast::StructAttrs {
-                repr: ichor_ast::ReprKind::C,
+            attrs: ichor_ir_types::StructAttrs {
+                repr: ichor_ir_types::ReprKind::C,
                 align: None,
                 layout_soa: false,
                 derives: Vec::new(),
@@ -6405,8 +6404,8 @@ mod tests {
                 fields: vec![("a".into(), Type::U32), ("b".into(), Type::U32)],
                 field_spans: HashMap::new(),
                 span: Span::dummy(),
-                attrs: ichor_ast::StructAttrs {
-                    repr: ichor_ast::ReprKind::C,
+                attrs: ichor_ir_types::StructAttrs {
+                    repr: ichor_ir_types::ReprKind::C,
                     align: None,
                     layout_soa: false,
                     derives: Vec::new(),

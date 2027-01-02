@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use ichor_ast::*;
-use ichor_typeck::{StructInfo, Type, TypedProgram};
+pub use ichor_ir_types::{BinaryOp, ReprKind, StructAttrs, StructInfo, Type, UnaryOp};
+use ichor_typeck::TypedProgram;
 
 pub type LocalId = usize;
 pub type BlockId = usize;
