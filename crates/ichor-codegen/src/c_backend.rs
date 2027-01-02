@@ -707,6 +707,20 @@ pub fn generate_c_cgus(
     codegen_units: Option<usize>,
     header_name: &str,
 ) -> CCguOutput {
+    generate_c_cgus_with_opt(mir, overflow_checks, codegen_units, header_name, false)
+}
+
+/// Generates a shared C11 header and `M` parallel CGU `.c` translation units.
+/// When `inline_small_in_header` is true (release builds with multiple CGUs), small non-recursive,
+/// non-address-taken helper functions are emitted as `static inline` in `common_header` so the
+/// C compiler can inline hot leaf/helper calls across CGU boundaries.
+pub fn generate_c_cgus_with_opt(
+    mir: &MirProgram,
+    overflow_checks: bool,
+    codegen_units: Option<usize>,
+    header_name: &str,
+    inline_small_in_header: bool,
+) -> CCguOutput {
     let slices = RuntimeSlices::from_mir_for_c(mir);
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
@@ -758,12 +772,140 @@ pub fn generate_c_cgus(
     // Emit extern FFI declarations (including `ichor_rt_*` since RT_BRIDGE_C is in the cached runtime)
     emit_extern_fn_decls(&mut hdr, &mir.extern_fns, false);
 
+    let partitions = crate::cgu::partition_functions(&mir.functions, codegen_units);
+
+    // Collect functions whose address is taken or used by trampolines so they keep external linkage.
+    let mut non_inline_fns: HashSet<String> = HashSet::new();
+    if inline_small_in_header && partitions.len() > 1 {
+        for func in &mir.functions {
+            for bb in &func.blocks {
+                for stmt in &bb.stmts {
+                    match stmt {
+                        MirStmt::Assign(_, rval) => match rval {
+                            Rvalue::Use(Operand::FnAddr(n))
+                            | Rvalue::Unary(_, Operand::FnAddr(n))
+                            | Rvalue::Cast(Operand::FnAddr(n), _) => {
+                                non_inline_fns.insert(n.clone());
+                            }
+                            Rvalue::Binary(_, l, r) => {
+                                if let Operand::FnAddr(n) = l {
+                                    non_inline_fns.insert(n.clone());
+                                }
+                                if let Operand::FnAddr(n) = r {
+                                    non_inline_fns.insert(n.clone());
+                                }
+                            }
+                            Rvalue::StructInit { fields, .. } => {
+                                for (_, f) in fields {
+                                    if let Operand::FnAddr(n) = f {
+                                        non_inline_fns.insert(n.clone());
+                                    }
+                                }
+                            }
+                            Rvalue::ArrayInit { elems, .. } => {
+                                for e in elems {
+                                    if let Operand::FnAddr(n) = e {
+                                        non_inline_fns.insert(n.clone());
+                                    }
+                                }
+                            }
+                            Rvalue::ArrayRepeat { value: Operand::FnAddr(n), .. }
+                            | Rvalue::BoxNew { value: Operand::FnAddr(n), .. } => {
+                                non_inline_fns.insert(n.clone());
+                            }
+                            _ => {}
+                        },
+                        MirStmt::Call { callee, args, .. } => {
+                            if let Some(w) = callee
+                                .strip_prefix("sync_scope_spawn_typed::")
+                                .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"))
+                            {
+                                non_inline_fns.insert(w.to_string());
+                            }
+                            if let Some(w) = callee
+                                .strip_prefix("__ichor_fn_addr___poll_")
+                                .or_else(|| callee.strip_prefix("sync_scope_spawn_async::"))
+                                .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"))
+                            {
+                                non_inline_fns.insert(format!("__poll_{}", w));
+                            }
+                            for arg in args {
+                                if let Operand::FnAddr(n) = arg {
+                                    non_inline_fns.insert(n.clone());
+                                }
+                            }
+                        }
+                        MirStmt::CallIndirect { callee, args, .. } => {
+                            if let Operand::FnAddr(n) = callee {
+                                non_inline_fns.insert(n.clone());
+                            }
+                            for arg in args {
+                                if let Operand::FnAddr(n) = arg {
+                                    non_inline_fns.insert(n.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut header_inline_indices: HashSet<usize> = HashSet::new();
+    if inline_small_in_header && partitions.len() > 1 {
+        for (idx, func) in mir.functions.iter().enumerate() {
+            if func.name == "main"
+                || func.multiversion.is_some()
+                || func.name.starts_with("__poll_")
+                || extern_names.contains(&func.name)
+                || non_inline_fns.contains(&func.name)
+                || func.blocks.is_empty()
+                || func.blocks.len() > 8
+            {
+                continue;
+            }
+            let total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
+            if total_stmts > 40 {
+                continue;
+            }
+            let self_recursive = func.blocks.iter().any(|bb| {
+                bb.stmts.iter().any(|s| {
+                    matches!(s, MirStmt::Call { callee, .. } if callee == &func.name)
+                })
+            });
+            if !self_recursive {
+                header_inline_indices.insert(idx);
+            }
+        }
+    }
+
     // Forward declare all user functions
-    for func in &mir.functions {
+    for (idx, func) in mir.functions.iter().enumerate() {
+        if header_inline_indices.contains(&idx) {
+            hdr.push_str("static inline ");
+        }
         emit_fn_sig(&mut hdr, func);
         hdr.push_str(";\n");
     }
     hdr.push('\n');
+
+    // Emit definitions of small cross-CGU `static inline` helpers in the shared header
+    if !header_inline_indices.is_empty() {
+        for (idx, func) in mir.functions.iter().enumerate() {
+            if header_inline_indices.contains(&idx) {
+                hdr.push_str("static inline ");
+                emit_fn_body(
+                    &mut hdr,
+                    func,
+                    &struct_map,
+                    &extern_names,
+                    &fn_param_tys,
+                    overflow_checks,
+                );
+            }
+        }
+    }
 
     // Emit typed pthread trampolines in the shared header
     let mut emitted_tramps: HashSet<String> = HashSet::new();
@@ -847,8 +989,7 @@ pub fn generate_c_cgus(
     }
     hdr.push_str("#endif /* ICHOR_COMMON_H */\n");
 
-    let partitions = crate::cgu::partition_functions(&mir.functions, codegen_units);
-
+    let header_inline_ref = &header_inline_indices;
     let emit_cgu = |cgu_idx: usize, fn_indices: &[usize]| -> String {
         let mut out = String::with_capacity(4096);
         let _ = writeln!(out, "#include \"{}\"\n", header_name);
@@ -881,8 +1022,11 @@ pub fn generate_c_cgus(
             out.push('\n');
         }
 
-        // Emit function bodies for this CGU
+        // Emit function bodies for this CGU (skipping small helpers already emitted `static inline` in common.h)
         for &idx in fn_indices {
+            if header_inline_ref.contains(&idx) {
+                continue;
+            }
             emit_fn_body(
                 &mut out,
                 &mir.functions[idx],
@@ -2909,7 +3053,13 @@ pub fn compile_via_c_with_link_options(
         .unwrap_or("ichor_common.h")
         .to_string();
 
-    let c_cgus = generate_c_cgus(mir, overflow_checks, codegen_units, &header_name);
+    let c_cgus = generate_c_cgus_with_opt(
+        mir,
+        overflow_checks,
+        codegen_units,
+        &header_name,
+        opt_level >= 2,
+    );
 
     std::fs::write(&header_path, &c_cgus.common_header).map_err(|e| {
         Diagnostic::error(
@@ -3507,5 +3657,51 @@ mod tests {
             .expect("run multi-CGU C executable");
         assert_eq!(status.code(), Some(10));
         let _ = std::fs::remove_file(&out_bin);
+    }
+
+    #[test]
+    fn multi_cgu_release_emits_small_helpers_static_inline_and_keeps_addr_taken_external() {
+        let mut mir = make_multi_fn_c_mir();
+        // Take the address of `step_0` inside `main` so `step_0` must remain external while `step_1..step_5` inline.
+        if let Some(main_fn) = mir.functions.iter_mut().find(|f| f.name == "main") {
+            let fn_ptr_local = main_fn.locals.len();
+            main_fn.locals.push(LocalDecl {
+                id: fn_ptr_local,
+                name: "_fp".to_string(),
+                ty: Type::U64,
+                alias: Default::default(),
+            });
+            main_fn.blocks[0].stmts.insert(
+                0,
+                MirStmt::Assign(
+                    Place::Local(fn_ptr_local),
+                    Rvalue::Use(Operand::FnAddr("step_0".to_string())),
+                ),
+            );
+        }
+
+        let out = generate_c_cgus_with_opt(&mir, false, Some(3), "shared_opt.h", true);
+        assert_eq!(out.cgu_sources.len(), 3);
+        assert!(
+            out.common_header
+                .contains("static inline int64_t ichor_fn_step_1(int64_t _l1) {"),
+            "small non-address-taken helper `step_1` must be emitted static inline in common.h"
+        );
+        assert!(
+            !out.common_header
+                .contains("static inline int64_t ichor_fn_step_0("),
+            "address-taken function `step_0` must NOT be emitted static inline"
+        );
+        assert!(
+            !out.common_header
+                .contains("static inline int64_t ichor_fn_main("),
+            "`main` must NOT be emitted static inline"
+        );
+        for src in &out.cgu_sources {
+            assert!(
+                !src.contains("int64_t ichor_fn_step_1(int64_t _l1) {"),
+                "static inline helper `step_1` must not be duplicated in CGU .c files"
+            );
+        }
     }
 }

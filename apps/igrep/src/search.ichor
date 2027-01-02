@@ -38,7 +38,7 @@ pub struct WorkerScratch {
 pub fn worker_scratch_new() -> WorkerScratch {
     WorkerScratch {
         file_buf: buf_with_cap(262_144),
-        out_buf: buf_with_cap(65_536),
+        out_buf: buf_with_cap(131_072),
         re_sc: re_scratch_new(),
         ctx_starts: i64vec_new(),
         ctx_ends: i64vec_new(),
@@ -392,6 +392,12 @@ fn search_buffer_fast(
     let needle_ptr = if re.case_insensitive { re.prefilter_ci.ptr } else { re.prefilter.ptr };
     let needle_len = re.prefilter.len;
     let pure_simple = re.is_pure_literal && !word_re && !line_re;
+    let fast_suffix = !re.is_pure_literal
+        && re.prefix_inst_end >= 0
+        && !re.anchored_start
+        && !word_re
+        && !line_re;
+    let need_line_text = !quiet && !files_without && !files_with && !count_mode;
 
     let mut pos = 0;
     let mut match_lines = 0;
@@ -410,7 +416,98 @@ fn search_buffer_fast(
             break;
         }
         let hit = pos + rel_hit;
-        // Find containing line [line_start, line_end)
+
+        if pure_simple && !need_line_text {
+            // Fast path for `-q`, `-l`, `--files-without-match`, `-c` on pure literals:
+            // no `memrchr` needed, and for `-q`/`-l`/`--files-without-match` not even `memchr`!
+            if quiet || files_without {
+                return 1;
+            }
+            if files_with {
+                buf_push_raw(&mut ws.out_buf, path, plen);
+                buf_push_byte(&mut ws.out_buf, 10);
+                return 1;
+            }
+            // count_mode: advance past end of this line
+            match_lines += 1;
+            if max_count >= 0 && match_lines >= max_count {
+                break;
+            }
+            // SAFETY: `data + hit` has `len - hit` readable bytes.
+            let rel_nl = unsafe { ichor_rt_memchr(data + (hit as u64), len - hit, 10) };
+            pos = if rel_nl < 0 { len } else { hit + rel_nl + 1 };
+            continue;
+        }
+
+        // Find end of containing line [..., line_end)
+        // SAFETY: `data + hit` has `len - hit` readable bytes.
+        let rel_nl = unsafe { ichor_rt_memchr(data + (hit as u64), len - hit, 10) };
+        let line_end = if rel_nl < 0 { len } else { hit + rel_nl };
+        let next_pos = if rel_nl < 0 { len } else { line_end + 1 };
+
+        let mut line_clean_end = line_end;
+        if line_clean_end > 0 && read_byte_raw(data, line_clean_end - 1) == 13 {
+            line_clean_end -= 1;
+        }
+
+        if fast_suffix {
+            let ok = if hit + needle_len <= line_clean_end {
+                re_match_anchored_suffix(
+                    re,
+                    &mut ws.re_sc,
+                    data,
+                    line_clean_end,
+                    hit + needle_len,
+                )
+            } else {
+                false
+            };
+            if !ok {
+                pos = hit + 1;
+                continue;
+            }
+            match_lines += 1;
+            if quiet || files_without {
+                return 1;
+            }
+            if files_with {
+                buf_push_raw(&mut ws.out_buf, path, plen);
+                buf_push_byte(&mut ws.out_buf, 10);
+                return 1;
+            }
+            if !count_mode {
+                let mut line_start = 0;
+                if hit > 0 {
+                    // SAFETY: `data` has at least `hit` readable bytes.
+                    let prev_nl = unsafe { ichor_rt_memrchr(data, hit, 10) };
+                    if prev_nl >= 0 {
+                        line_start = prev_nl + 1;
+                    }
+                }
+                if line_clean_end < line_start {
+                    line_clean_end = line_start;
+                }
+                let line_ptr = data + (line_start as u64);
+                let line_len = line_clean_end - line_start;
+                if show_ln {
+                    if line_start > counted_to {
+                        // SAFETY: `data + counted_to` has `line_start - counted_to` readable bytes.
+                        line_num += unsafe { ichor_rt_count_byte(data + (counted_to as u64), line_start - counted_to, 10) };
+                        counted_to = line_start;
+                    }
+                }
+                emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                buf_push_byte(&mut ws.out_buf, 10);
+            }
+            if max_count >= 0 && match_lines >= max_count {
+                break;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        // Find start of containing line [line_start, line_end)
         let mut line_start = 0;
         if hit > 0 {
             // SAFETY: `data` has at least `hit` readable bytes.
@@ -419,15 +516,8 @@ fn search_buffer_fast(
                 line_start = prev_nl + 1;
             }
         }
-        // SAFETY: `data + hit` has `len - hit` readable bytes.
-        let rel_nl = unsafe { ichor_rt_memchr(data + (hit as u64), len - hit, 10) };
-        let line_end = if rel_nl < 0 { len } else { hit + rel_nl };
-        let next_pos = if rel_nl < 0 { len } else { line_end + 1 };
-
-        // Trim trailing \r for regex/matching if needed
-        let mut line_clean_end = line_end;
-        if line_clean_end > line_start && read_byte_raw(data, line_clean_end - 1) == 13 {
-            line_clean_end -= 1;
+        if line_clean_end < line_start {
+            line_clean_end = line_start;
         }
         let line_ptr = data + (line_start as u64);
         let line_len = line_clean_end - line_start;
@@ -445,8 +535,6 @@ fn search_buffer_fast(
                 line_re
             );
             if !is_hit && !re.anchored_start && !line_re {
-                // Retry from 0 only if there was another match earlier (not possible since `hit` is first prefilter hit in line)
-                // If prefilter matched here but regex failed (e.g. `fn 123`), continue scanning rest of this line!
                 pos = hit + 1;
                 continue;
             }
@@ -867,35 +955,51 @@ pub fn search_file(
     if fd < 0 {
         return 0;
     }
-    // SAFETY: `fd` is a valid open file descriptor.
-    let sz = unsafe { ichor_rt_file_size(fd) };
-    if sz <= 0 {
+    // Fast path: read directly into pre-allocated `ws.file_buf` (256 KiB) without an upfront `fstat`
+    // syscall. For files smaller than `cap` (99%+ of source files), a single `read()` finishes the file.
+    buf_clear(&mut ws.file_buf);
+    if ws.file_buf.cap < 262_144 {
+        buf_reserve(&mut ws.file_buf, 262_144);
+    }
+    let init_cap = ws.file_buf.cap;
+    // SAFETY: `ws.file_buf.ptr` has at least `init_cap` writable bytes.
+    let first_n = unsafe { ichor_rt_read(fd, ws.file_buf.ptr, init_cap) };
+    if first_n <= 0 {
         // SAFETY: Closing open descriptor `fd`.
         unsafe { ichor_rt_close(fd); }
-        if sz == 0 && cfg.files_without_match {
+        if first_n == 0 && cfg.files_without_match {
             buf_push_raw(&mut ws.out_buf, path, plen);
             buf_push_byte(&mut ws.out_buf, 10);
             return 1;
         }
         return 0;
     }
-    buf_clear(&mut ws.file_buf);
-    buf_reserve(&mut ws.file_buf, sz);
-    let mut got = 0;
-    while got < sz {
-        // SAFETY: `ws.file_buf.ptr + got` has at least `sz - got` writable bytes.
-        let n = unsafe { ichor_rt_read(fd, ws.file_buf.ptr + (got as u64), sz - got) };
-        if n <= 0 {
-            break;
+    let mut got = first_n;
+    if first_n == init_cap {
+        // Larger file: query exact size to resize once, then drain remaining bytes.
+        // SAFETY: `fd` is a valid open file descriptor.
+        let sz = unsafe { ichor_rt_file_size(fd) };
+        if sz > got {
+            ws.file_buf.len = got;
+            buf_reserve(&mut ws.file_buf, sz - got);
         }
-        got += n;
+        while true {
+            ws.file_buf.len = got;
+            if ws.file_buf.cap - got < 65_536 {
+                buf_reserve(&mut ws.file_buf, 65_536);
+            }
+            let avail = ws.file_buf.cap - got;
+            // SAFETY: `ws.file_buf.ptr + got` has `avail` writable bytes.
+            let n = unsafe { ichor_rt_read(fd, ws.file_buf.ptr + (got as u64), avail) };
+            if n <= 0 {
+                break;
+            }
+            got += n;
+        }
     }
     // SAFETY: Closing open descriptor `fd`.
     unsafe { ichor_rt_close(fd); }
     ws.file_buf.len = got;
-    if got <= 0 {
-        return 0;
-    }
     search_buffer(ws.file_buf.ptr, got, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
 }
 

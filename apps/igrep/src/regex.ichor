@@ -29,6 +29,8 @@ pub struct Regex {
     pub prefilter_ci: Buf,
     pub valid: bool,
     pub anchored_start: bool,
+    pub prefix_inst_end: i64,
+    pub fast_suffix_ok: bool,
 }
 
 pub struct RegexScratch {
@@ -53,6 +55,28 @@ pub fn re_scratch_new() -> RegexScratch {
         match_start: -1,
         match_end: -1,
     }
+}
+
+fn re_scratch_swap(sc: &mut RegexScratch) {
+    let tp = sc.cur_pc.ptr;
+    let tl = sc.cur_pc.len;
+    let tc = sc.cur_pc.cap;
+    sc.cur_pc.ptr = sc.nxt_pc.ptr;
+    sc.cur_pc.len = sc.nxt_pc.len;
+    sc.cur_pc.cap = sc.nxt_pc.cap;
+    sc.nxt_pc.ptr = tp;
+    sc.nxt_pc.len = tl;
+    sc.nxt_pc.cap = tc;
+
+    let sp = sc.cur_start.ptr;
+    let sl = sc.cur_start.len;
+    let sc_cap = sc.cur_start.cap;
+    sc.cur_start.ptr = sc.nxt_start.ptr;
+    sc.cur_start.len = sc.nxt_start.len;
+    sc.cur_start.cap = sc.nxt_start.cap;
+    sc.nxt_start.ptr = sp;
+    sc.nxt_start.len = sl;
+    sc.nxt_start.cap = sc_cap;
 }
 
 pub fn re_scratch_free(s: RegexScratch) {
@@ -775,6 +799,140 @@ fn extract_prefilter(pat: u64, len: i64, ci: bool, r: &mut Regex) {
     let _ = ci;
 }
 
+fn inst_matches_byte(r: &Regex, pc: i64, ch: i64) -> bool {
+    let op = i64vec_get(&r.ops, pc * 3);
+    if op == 1 {
+        return ch == i64vec_get(&r.ops, pc * 3 + 1);
+    }
+    if op == 2 {
+        return ascii_lower_byte(ch) == i64vec_get(&r.ops, pc * 3 + 1);
+    }
+    if op == 3 {
+        return ch != 10;
+    }
+    if op == 4 {
+        let cls_id = i64vec_get(&r.ops, pc * 3 + 1);
+        let neg = i64vec_get(&r.ops, pc * 3 + 2);
+        let in_cls = re_class_has(r, cls_id, ch);
+        return if neg != 0 { !in_cls } else { in_cls };
+    }
+    false
+}
+
+fn ops_disjoint_for_plus(r: &Regex, pc_loop: i64, pc_next: i64) -> bool {
+    let op2 = i64vec_get(&r.ops, pc_next * 3);
+    if op2 == 0 {
+        return true;
+    }
+    if op2 == 1 {
+        let c2 = i64vec_get(&r.ops, pc_next * 3 + 1);
+        return !inst_matches_byte(r, pc_loop, c2);
+    }
+    if op2 == 2 {
+        let c2 = i64vec_get(&r.ops, pc_next * 3 + 1);
+        if inst_matches_byte(r, pc_loop, c2) {
+            return false;
+        }
+        if c2 >= 97 && c2 <= 122 {
+            if inst_matches_byte(r, pc_loop, c2 - 32) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn analyze_suffix_fast_path(r: &mut Regex) {
+    if r.is_pure_literal || r.prefilter.len <= 0 {
+        return;
+    }
+    let start_pc = if r.anchored_start {
+        if r.num_insts > 0 && i64vec_get(&r.ops, 0) == 5 { 1 } else { return; }
+    } else {
+        0
+    };
+    let plen = r.prefilter.len;
+    if start_pc + plen >= r.num_insts {
+        return;
+    }
+    // Verify instructions [start_pc .. start_pc + plen) literally match `r.prefilter`
+    let mut k = 0;
+    while k < plen {
+        let pc = start_pc + k;
+        let op = i64vec_get(&r.ops, pc * 3);
+        let a = i64vec_get(&r.ops, pc * 3 + 1);
+        if r.case_insensitive {
+            let expected = read_byte_raw(r.prefilter_ci.ptr, k);
+            if op == 2 {
+                if a != expected {
+                    return;
+                }
+            } else if op == 1 {
+                if ascii_lower_byte(a) != expected {
+                    return;
+                }
+            } else {
+                return;
+            }
+        } else {
+            let expected = read_byte_raw(r.prefilter.ptr, k);
+            if op != 1 || a != expected {
+                return;
+            }
+        }
+        k += 1;
+    }
+    let prefix_end = start_pc + plen;
+    // Ensure no SPLIT/JMP jumps back into [0 .. prefix_end)
+    let mut j = 0;
+    while j < r.num_insts {
+        let op = i64vec_get(&r.ops, j * 3);
+        if op == 9 {
+            let a = i64vec_get(&r.ops, j * 3 + 1);
+            let b = i64vec_get(&r.ops, j * 3 + 2);
+            if a < prefix_end || b < prefix_end {
+                return;
+            }
+        } else if op == 10 {
+            let a = i64vec_get(&r.ops, j * 3 + 1);
+            if a < prefix_end {
+                return;
+            }
+        }
+        j += 1;
+    }
+    r.prefix_inst_end = prefix_end;
+
+    // Check whether [prefix_end .. num_insts) is a deterministic linear/greedy-+ suffix
+    let mut pc = prefix_end;
+    let mut ok = true;
+    while pc < r.num_insts {
+        let op = i64vec_get(&r.ops, pc * 3);
+        if op == 0 {
+            break;
+        }
+        if op != 1 && op != 2 && op != 3 && op != 4 {
+            ok = false;
+            break;
+        }
+        if pc + 1 < r.num_insts && i64vec_get(&r.ops, (pc + 1) * 3) == 9 {
+            let sa = i64vec_get(&r.ops, (pc + 1) * 3 + 1);
+            let sb = i64vec_get(&r.ops, (pc + 1) * 3 + 2);
+            if sa == pc && sb == pc + 2 && pc + 2 < r.num_insts {
+                if ops_disjoint_for_plus(&*r, pc, pc + 2) {
+                    pc += 2;
+                    continue;
+                }
+            }
+            ok = false;
+            break;
+        }
+        pc += 1;
+    }
+    r.fast_suffix_ok = ok;
+}
+
 pub fn re_compile(pat: u64, len: i64, case_insensitive: bool, fixed_strings: bool) -> Regex {
     let mut r = Regex {
         ops: i64vec_new(),
@@ -787,6 +945,8 @@ pub fn re_compile(pat: u64, len: i64, case_insensitive: bool, fixed_strings: boo
         prefilter_ci: buf_new(),
         valid: true,
         anchored_start: false,
+        prefix_inst_end: -1,
+        fast_suffix_ok: false,
     };
     if fixed_strings {
         let mut k = 0;
@@ -812,6 +972,7 @@ pub fn re_compile(pat: u64, len: i64, case_insensitive: bool, fixed_strings: boo
         return r;
     }
     re_emit(&mut r, 0, 0, 0);
+    analyze_suffix_fast_path(&mut r);
     r
 }
 
@@ -974,18 +1135,8 @@ pub fn re_find_in_line(
             }
             i += 1;
         }
-        // Swap nxt -> cur
-        i64vec_clear(&mut sc.cur_pc);
-        i64vec_clear(&mut sc.cur_start);
-        let n_nxt = sc.nxt_pc.len;
-        let mut j = 0;
-        while j < n_nxt {
-            let p_val = i64vec_get(&sc.nxt_pc, j);
-            let s_val = i64vec_get(&sc.nxt_start, j);
-            i64vec_push(&mut sc.cur_pc, p_val);
-            i64vec_push(&mut sc.cur_start, s_val);
-            j += 1;
-        }
+        // Swap nxt -> cur in O(1)
+        re_scratch_swap(&mut *sc);
         if found && sc.cur_pc.len == 0 {
             break;
         }
@@ -996,4 +1147,110 @@ pub fn re_find_in_line(
         sc.match_end = best_end;
     }
     found
+}
+
+/// Anchored suffix matcher starting right after a prefilter hit at `start_pos` in `buf[0..line_end)`.
+/// Uses a zero-overhead direct byte loop when `r.fast_suffix_ok` is true, and otherwise runs an
+/// anchored Thompson NFA that terminates as soon as no active states remain.
+pub fn re_match_anchored_suffix(
+    r: &Regex,
+    sc: &mut RegexScratch,
+    buf: u64,
+    line_end: i64,
+    start_pos: i64,
+) -> bool {
+    if r.fast_suffix_ok {
+        let mut pc = r.prefix_inst_end;
+        let mut p = start_pos;
+        while pc < r.num_insts {
+            let op = i64vec_get(&r.ops, pc * 3);
+            if op == 0 {
+                return true;
+            }
+            if pc + 1 < r.num_insts && i64vec_get(&r.ops, (pc + 1) * 3) == 9 {
+                // Greedy `+` on a single matcher op with disjoint follower
+                if p >= line_end {
+                    return false;
+                }
+                if !inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
+                    return false;
+                }
+                p += 1;
+                while p < line_end && inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
+                    p += 1;
+                }
+                pc += 2;
+                continue;
+            }
+            if p >= line_end {
+                return false;
+            }
+            if !inst_matches_byte(r, pc, read_byte_raw(buf, p)) {
+                return false;
+            }
+            p += 1;
+            pc += 1;
+        }
+        return false;
+    }
+
+    // General anchored NFA from `r.prefix_inst_end` at `start_pos`
+    while sc.vis.len < r.num_insts {
+        i64vec_push(&mut sc.vis, 0);
+    }
+    i64vec_clear(&mut sc.cur_pc);
+    i64vec_clear(&mut sc.cur_start);
+    i64vec_clear(&mut sc.nxt_pc);
+    i64vec_clear(&mut sc.nxt_start);
+
+    sc.gen += 1;
+    add_state(r, &mut *sc, r.prefix_inst_end, start_pos, buf, line_end, start_pos, false);
+
+    let mut pos = start_pos;
+    while pos <= line_end {
+        let n_cur = sc.cur_pc.len;
+        if n_cur == 0 {
+            return false;
+        }
+        let has_ch = pos < line_end;
+        let ch = if has_ch { read_byte_raw(buf, pos) } else { -1 };
+        let ch_lo = if has_ch { ascii_lower_byte(ch) } else { -1 };
+
+        sc.gen += 1;
+        i64vec_clear(&mut sc.nxt_pc);
+        i64vec_clear(&mut sc.nxt_start);
+
+        let mut i = 0;
+        while i < n_cur {
+            let pc = i64vec_get(&sc.cur_pc, i);
+            let op = i64vec_get(&r.ops, pc * 3);
+            if op == 0 {
+                return true;
+            }
+            if !has_ch {
+                i += 1;
+                continue;
+            }
+            let mut step = false;
+            if op == 1 {
+                step = ch == i64vec_get(&r.ops, pc * 3 + 1);
+            } else if op == 2 {
+                step = ch_lo == i64vec_get(&r.ops, pc * 3 + 1);
+            } else if op == 3 {
+                step = ch != 10;
+            } else if op == 4 {
+                let cls_id = i64vec_get(&r.ops, pc * 3 + 1);
+                let neg = i64vec_get(&r.ops, pc * 3 + 2);
+                let in_cls = re_class_has(r, cls_id, ch);
+                step = if neg != 0 { !in_cls } else { in_cls };
+            }
+            if step {
+                add_state(r, &mut *sc, pc + 1, start_pos, buf, line_end, pos + 1, true);
+            }
+            i += 1;
+        }
+        re_scratch_swap(&mut *sc);
+        pos += 1;
+    }
+    false
 }

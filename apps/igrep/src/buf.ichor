@@ -114,22 +114,17 @@ pub fn buf_push_i64(b: &mut Buf, val: i64) {
     let start = b.len;
     while v > 0 {
         let d = v % 10;
-        // SAFETY: `b.len < b.cap` guaranteed by `buf_reserve(&mut *b, 24)`.
-        unsafe { ichor_rt_write_u8(b.ptr, b.len, 48 + d); }
+        write_byte_raw(b.ptr, b.len, 48 + d);
         b.len += 1;
         v = v / 10;
     }
     let mut lo = start;
     let mut hi = b.len - 1;
     while lo < hi {
-        // SAFETY: `lo` and `hi` are within `[start, b.len) <= b.cap`.
-        let a = unsafe { ichor_rt_read_u8(b.ptr, lo) };
-        // SAFETY: `hi` is within `[start, b.len) <= b.cap`.
-        let c = unsafe { ichor_rt_read_u8(b.ptr, hi) };
-        // SAFETY: `lo` is within `[start, b.len) <= b.cap`.
-        unsafe { ichor_rt_write_u8(b.ptr, lo, c); }
-        // SAFETY: `hi` is within `[start, b.len) <= b.cap`.
-        unsafe { ichor_rt_write_u8(b.ptr, hi, a); }
+        let a = read_byte_raw(b.ptr, lo);
+        let c = read_byte_raw(b.ptr, hi);
+        write_byte_raw(b.ptr, lo, c);
+        write_byte_raw(b.ptr, hi, a);
         lo += 1;
         hi -= 1;
     }
@@ -139,8 +134,7 @@ pub fn buf_push_json_escaped(b: &mut Buf, src: u64, n: i64) {
     let mut i = 0;
     let mut chunk_start = 0;
     while i < n {
-        // SAFETY: `i < n` within valid `[src, src + n)`.
-        let c = unsafe { ichor_rt_read_u8(src, i) };
+        let c = read_byte_raw(src, i);
         let need_esc = if c == 34 || c == 92 || c < 32 { true } else { false };
         if need_esc {
             if i > chunk_start {
