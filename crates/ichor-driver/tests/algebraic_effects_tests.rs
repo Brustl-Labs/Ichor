@@ -1430,4 +1430,130 @@ fn main() {
     );
 }
 
+#[test]
+fn effect_specialized_async_block_on_nested_await_let_and_two_handlers() {
+    let source = r#"
+effect Counter {
+    fn bump(n: i64) -> i64
+}
+
+struct AddHandler {
+    total: i64,
+}
+
+impl Counter for AddHandler {
+    fn bump(&mut self, n: i64) -> i64 {
+        self.total = self.total + n
+        self.total
+    }
+}
+
+struct ScaleHandler {
+    factor: i64,
+}
+
+impl Counter for ScaleHandler {
+    fn bump(&self, n: i64) -> i64 {
+        n * self.factor
+    }
+}
+
+async fn leaf(x: i64) -> i64 needs Counter {
+    await yield_now()
+    Counter::bump(x)
+}
+
+async fn nested(a: i64, b: i64) -> i64 needs Counter {
+    let first = await leaf(a)
+    let second_fut = leaf(b)
+    let second = await second_fut
+    first + second
+}
+
+fn main() {
+    let mut adder = AddHandler { total: 10 }
+    let r1 = provide Counter = &mut adder {
+        let direct = block_on(leaf(5))
+        let f = nested(2, 3)
+        let chained = block_on(f)
+        direct + chained
+    }
+
+    let scaler = ScaleHandler { factor: 4 }
+    let r2 = provide Counter = scaler {
+        block_on(nested(3, 5))
+    }
+
+    print_i64(r1)
+    print_str(" ")
+    print_i64(adder.total)
+    print_str(" ")
+    print_i64(r2)
+}
+"#;
+
+    // adder:
+    //   leaf(5): total = 15, returns 15
+    //   nested(2, 3): leaf(2) -> total = 17 (17), leaf(3) -> total = 20 (20), returns 37
+    //   r1 = 15 + 37 = 52, adder.total = 20
+    // scaler (factor 4):
+    //   nested(3, 5): leaf(3) -> 12, leaf(5) -> 20, r2 = 32
+    let expected = "52 20 32";
+
+    for backend in [Backend::C, Backend::Llvm] {
+        for opt_level in [0, 2] {
+            let (code, stdout) = common::compile_and_run(source, backend, opt_level);
+            assert_eq!(
+                code, 0,
+                "backend {:?} opt={} exited with {}",
+                backend, opt_level, code
+            );
+            assert_eq!(
+                stdout, expected,
+                "backend {:?} opt={} stdout mismatch",
+                backend, opt_level
+            );
+        }
+    }
+}
+
+#[test]
+fn effect_specialized_async_spawn_scoped() {
+    let source = r#"
+effect Multiplier {
+    fn mul(x: i64) -> i64
+}
+
+struct TimesThree {}
+
+impl Multiplier for TimesThree {
+    fn mul(&self, x: i64) -> i64 {
+        x * 3
+    }
+}
+
+async fn async_worker(x: i64) needs Multiplier {
+    await yield_now()
+    let v = Multiplier::mul(x)
+    print_i64(v)
+}
+
+fn main() {
+    let h = TimesThree {}
+    provide Multiplier = h {
+        scope {
+            spawn_scoped(async_worker, 14)
+        }
+    }
+}
+"#;
+
+    for backend in [Backend::C, Backend::Llvm] {
+        let (code, stdout) = compile_and_run(source, backend);
+        assert_eq!(code, 0, "backend {:?} exited with {}", backend, code);
+        assert_eq!(stdout, "42", "backend {:?} stdout mismatch", backend);
+    }
+}
+
+
 

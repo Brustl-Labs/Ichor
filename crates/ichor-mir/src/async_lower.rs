@@ -29,6 +29,7 @@ pub fn lower_async_functions(
     layouts: &mut HashMap<String, StructLayout>,
     functions: &mut Vec<MirFunction>,
     typed: &TypedProgram,
+    specialized_origins: &HashMap<String, String>,
 ) {
     let async_names: HashSet<String> = typed
         .functions
@@ -53,8 +54,13 @@ pub fn lower_async_functions(
     let mut new_functions: Vec<MirFunction> = Vec::with_capacity(functions.len() + async_names.len());
 
     for func in functions.drain(..) {
-        if async_names.contains(&func.name) {
-            let (frame_struct, ctor_fn, poll_fn) = transform_async_fn(func, typed);
+        let orig_name = specialized_origins
+            .get(&func.name)
+            .map(String::as_str)
+            .unwrap_or(&func.name);
+        if async_names.contains(orig_name) {
+            let (frame_struct, ctor_fn, poll_fn) =
+                transform_async_fn(func, typed, specialized_origins);
             structs.push(frame_struct);
             new_functions.push(ctor_fn);
             new_functions.push(poll_fn);
@@ -95,6 +101,7 @@ pub fn lower_async_functions(
 fn transform_async_fn(
     orig: MirFunction,
     typed: &TypedProgram,
+    specialized_origins: &HashMap<String, String>,
 ) -> (StructInfo, MirFunction, MirFunction) {
     let fn_name = orig.name.clone();
     let frame_name = format!("__AsyncFrame_{}", fn_name);
@@ -570,9 +577,13 @@ fn transform_async_fn(
                 {
                     let (sub_fn, sub_frame_name, sub_out_ty) =
                         if let Some(sf) = callee.strip_prefix(AWAIT_FRAME_PREFIX) {
+                            let orig_sf = specialized_origins
+                                .get(sf)
+                                .map(String::as_str)
+                                .unwrap_or(sf);
                             let out_ty = typed
                                 .functions
-                                .get(sf)
+                                .get(orig_sf)
                                 .map(|s| s.return_type.clone())
                                 .unwrap_or(Type::Unit);
                             (sf.to_string(), format!("__AsyncFrame_{}", sf), out_ty)
@@ -1184,7 +1195,11 @@ fn transform_async_fn(
         dispatch_bb = next_dispatch_bb;
     }
 
-    let frame_span = typed.functions[&fn_name].span;
+    let orig_fn_name = specialized_origins
+        .get(&fn_name)
+        .map(String::as_str)
+        .unwrap_or(&fn_name);
+    let frame_span = typed.functions[orig_fn_name].span;
     let frame_struct = StructInfo {
         name: frame_name,
         attrs: StructAttrs::default(),
