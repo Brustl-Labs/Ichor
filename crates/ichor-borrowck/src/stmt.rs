@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ichor_ast::{Block, ExprKind, FnDef, ParamMode, PatternKind, Stmt, StmtKind};
-use ichor_span::Diagnostic;
+use ichor_span::{Diagnostic, Span};
 use ichor_typeck::Type;
 
 use crate::cfg::{
@@ -305,29 +305,13 @@ impl<'a> BorrowChecker<'a> {
                             .cloned()
                             .unwrap_or(Type::Unit);
                         let val_origins = self.check_expr(value, false);
-                        if self.type_contains_ref(&val_ty) || !val_origins.is_empty() {
-                            let mut diag = Diagnostic::error(
-                                "E0604",
-                                format!(
-                                    "borrowed reference cannot escape into global static `{}`",
-                                    target_name
-                                ),
-                                value.span,
-                            )
-                            .with_primary_label("reference escapes into global static here")
-                            .with_note(
-                                "references borrowed on the stack or inside a `scope` block cannot be stored in global `static` variables",
-                                None,
-                            );
-                            if let Some(origin) = val_origins.iter().next() {
-                                if let Some(dspan) = origin.decl_span() {
-                                    diag = diag.with_secondary_span(
-                                        dspan,
-                                        format!("borrowed from `{}` declared here", origin.name()),
-                                    );
-                                }
-                            }
-                            self.errors.push(diag);
+                        let has_non_static_origin = val_origins
+                            .iter()
+                            .any(|o| !matches!(o, Origin::Static { .. }));
+                        if has_non_static_origin
+                            || (self.type_contains_ref(&val_ty) && val_origins.is_empty())
+                        {
+                            self.emit_static_escape_error(target_name, &val_origins, value.span);
                         }
                         self.check_assign_target(target, stmt.span);
                         return;
@@ -335,7 +319,7 @@ impl<'a> BorrowChecker<'a> {
                 }
 
                 // Indirect assignments (`*out = ...`, `s.r = ...`, `arr[i] = ...`):
-                // enforce scope escape checks and propagate origins to the destination place.
+                // enforce global static escape checks, scope escape checks, and propagate origins.
                 if matches!(
                     target.kind,
                     ExprKind::Deref(_)
@@ -353,18 +337,33 @@ impl<'a> BorrowChecker<'a> {
                         .get(&value.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
+                    let resolved = self.resolve_indirect_assign_target(target);
+                    if let Some(static_name) = resolved.static_target {
+                        let new_origins = self.check_expr(value, false);
+                        self.check_assign_target(target, stmt.span);
+                        let has_non_static_origin = new_origins
+                            .iter()
+                            .any(|o| !matches!(o, Origin::Static { .. }));
+                        if has_non_static_origin
+                            || ((self.type_contains_ref(&target_ty)
+                                || self.type_contains_ref(&val_ty))
+                                && new_origins.is_empty())
+                        {
+                            self.emit_static_escape_error(&static_name, &new_origins, value.span);
+                        }
+                        return;
+                    }
                     if self.type_contains_ref(&target_ty) || self.type_contains_ref(&val_ty) {
-                        let (target_label, target_depth, local_targets, holder) =
-                            self.resolve_indirect_assign_target(target);
-                        let new_origins = self.check_expr_for_binding(value, holder.as_deref());
+                        let new_origins =
+                            self.check_expr_for_binding(value, resolved.holder.as_deref());
                         self.check_assign_target(target, stmt.span);
                         self.check_scope_escape(
-                            &target_label,
-                            target_depth,
+                            &resolved.label,
+                            resolved.target_depth,
                             &new_origins,
                             value.span,
                         );
-                        for lname in local_targets {
+                        for lname in resolved.local_targets {
                             if let Some(info) = self.find_var_mut(&lname) {
                                 info.origins.extend(new_origins.iter().cloned());
                             }
@@ -518,5 +517,38 @@ impl<'a> BorrowChecker<'a> {
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
         }
+    }
+
+    fn emit_static_escape_error(
+        &mut self,
+        static_name: &str,
+        val_origins: &BTreeSet<Origin>,
+        value_span: Span,
+    ) {
+        let mut diag = Diagnostic::error(
+            "E0604",
+            format!(
+                "borrowed reference cannot escape into global static `{}`",
+                static_name
+            ),
+            value_span,
+        )
+        .with_primary_label("reference escapes into global static here")
+        .with_note(
+            "references borrowed on the stack or inside a `scope` block cannot be stored in global `static` variables",
+            None,
+        );
+        if let Some(origin) = val_origins
+            .iter()
+            .find(|o| !matches!(o, Origin::Static { .. }))
+        {
+            if let Some(dspan) = origin.decl_span() {
+                diag = diag.with_secondary_span(
+                    dspan,
+                    format!("borrowed from `{}` declared here", origin.name()),
+                );
+            }
+        }
+        self.errors.push(diag);
     }
 }

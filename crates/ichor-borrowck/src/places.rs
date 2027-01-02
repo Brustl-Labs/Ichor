@@ -8,11 +8,128 @@ use crate::types::{
     PlaceProj, VarState,
 };
 
+#[derive(Debug, Clone)]
+pub(crate) struct IndirectAssignTarget {
+    pub(crate) label: String,
+    pub(crate) target_depth: usize,
+    pub(crate) local_targets: Vec<String>,
+    pub(crate) holder: Option<String>,
+    /// Global `static` / `static mut` name if the assignment target writes into or aliases a static.
+    pub(crate) static_target: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlaceChainAnalysis {
+    /// Root identifier name if the place chain terminates at `ExprKind::Ident`.
+    pub(crate) root_name: Option<String>,
+    /// First immutable reference type encountered while traversing projections.
+    pub(crate) through_immutable_ref: Option<Type>,
+    /// True if any projection step passes through an immutable raw pointer (`*const T`).
+    pub(crate) through_immutable_raw_ptr: bool,
+    /// True if any projection step passes through a mutable reference (`&mut T`).
+    pub(crate) through_mut_ref: bool,
+    /// True if any projection step passes through a mutable raw pointer (`*mut T`).
+    pub(crate) through_mut_raw_ptr: bool,
+    /// Number of projection steps traversed (`0` for a bare identifier).
+    pub(crate) depth: usize,
+}
+
 impl<'a> BorrowChecker<'a> {
-    pub(crate) fn resolve_indirect_assign_target(
-        &self,
-        target: &Expr,
-    ) -> (String, usize, Vec<String>, Option<String>) {
+    /// Walks a place expression from leaf to root across `Deref`, `FieldAccess`,
+    /// `TupleIndex`, and `Index` projections, recording any immutable references
+    /// (`&T` / `view T`), immutable raw pointers (`*const T`), mutable references,
+    /// mutable raw pointers, and the root identifier.
+    ///
+    /// When `include_leaf` is `false` (assignments and `&mut` borrows), the leaf
+    /// expression's own type is excluded so rebinding or mutably borrowing a
+    /// mutable field/binding of type `&T` remains valid.
+    /// When `include_leaf` is `true` (mutable method receivers), the leaf type is
+    /// also inspected via `receiver_has_immutable_ref` because method auto-deref
+    /// dereferences the receiver itself.
+    pub(crate) fn analyze_place_chain(&self, expr: &Expr, include_leaf: bool) -> PlaceChainAnalysis {
+        let mut analysis = PlaceChainAnalysis {
+            root_name: None,
+            through_immutable_ref: None,
+            through_immutable_raw_ptr: false,
+            through_mut_ref: false,
+            through_mut_raw_ptr: false,
+            depth: 0,
+        };
+
+        if include_leaf {
+            if let Some(ty) = self.expr_types.get(&expr.key()) {
+                if receiver_has_immutable_ref(ty) {
+                    analysis.through_immutable_ref = Some(ty.clone());
+                } else if matches!(ty, Type::RawPtr { mutable: false, .. }) {
+                    analysis.through_immutable_raw_ptr = true;
+                } else if matches!(ty, Type::RawPtr { mutable: true, .. }) {
+                    analysis.through_mut_raw_ptr = true;
+                    return analysis;
+                } else if matches!(ty, Type::Ref { mutable: true, .. }) {
+                    analysis.through_mut_ref = true;
+                }
+            }
+        }
+
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::Deref(inner) => {
+                    analysis.depth += 1;
+                    if let Some(inner_ty) = self.expr_types.get(&inner.key()) {
+                        match inner_ty {
+                            Type::Ref { mutable: false, .. } => {
+                                if analysis.through_immutable_ref.is_none() {
+                                    analysis.through_immutable_ref = Some(inner_ty.clone());
+                                }
+                            }
+                            Type::RawPtr { mutable: false, .. } => {
+                                analysis.through_immutable_raw_ptr = true;
+                            }
+                            Type::RawPtr { mutable: true, .. } => {
+                                analysis.through_mut_raw_ptr = true;
+                                break;
+                            }
+                            Type::Ref { mutable: true, .. } => {
+                                analysis.through_mut_ref = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    cur = inner;
+                }
+                ExprKind::FieldAccess { base, .. }
+                | ExprKind::TupleIndex { base, .. }
+                | ExprKind::Index { base, .. } => {
+                    analysis.depth += 1;
+                    if let Some(base_ty) = self.expr_types.get(&base.key()) {
+                        if receiver_has_immutable_ref(base_ty) {
+                            if analysis.through_immutable_ref.is_none() {
+                                analysis.through_immutable_ref = Some(base_ty.clone());
+                            }
+                        } else if matches!(base_ty, Type::RawPtr { mutable: false, .. }) {
+                            analysis.through_immutable_raw_ptr = true;
+                        } else if matches!(base_ty, Type::RawPtr { mutable: true, .. }) {
+                            analysis.through_mut_raw_ptr = true;
+                            break;
+                        } else if matches!(base_ty, Type::Ref { mutable: true, .. }) {
+                            analysis.through_mut_ref = true;
+                        }
+                    }
+                    cur = base;
+                }
+                ExprKind::Ident(name) => {
+                    analysis.root_name = Some(name.clone());
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        analysis
+    }
+
+    pub(crate) fn resolve_indirect_assign_target(&self, target: &Expr) -> IndirectAssignTarget {
         match &target.kind {
             ExprKind::Deref(inner) => {
                 let inner_ty = self
@@ -27,6 +144,10 @@ impl<'a> BorrowChecker<'a> {
                             "*{}",
                             root_place_name(inner).unwrap_or_else(|| "ref".to_string())
                         );
+                        let static_target = ptr_origins.iter().find_map(|o| match o {
+                            Origin::Static { name } => Some(name.clone()),
+                            _ => None,
+                        });
                         if !ptr_origins.is_empty() {
                             let target_depth = ptr_origins
                                 .iter()
@@ -39,25 +160,48 @@ impl<'a> BorrowChecker<'a> {
                                     Origin::Local { name, .. } | Origin::Arena { name, .. } => {
                                         Some(name.clone())
                                     }
-                                    Origin::Param { .. } => None,
+                                    Origin::Param { .. } | Origin::Static { .. } => None,
                                 })
                                 .collect();
                             let holder = local_targets
                                 .first()
                                 .cloned()
                                 .or_else(|| root_place_name(inner));
-                            (label, target_depth, local_targets, holder)
+                            IndirectAssignTarget {
+                                label,
+                                target_depth,
+                                local_targets,
+                                holder,
+                                static_target,
+                            }
                         } else {
                             let holder = root_place_name(inner);
-                            (label, 0, Vec::new(), holder)
+                            IndirectAssignTarget {
+                                label,
+                                target_depth: 0,
+                                local_targets: Vec::new(),
+                                holder,
+                                static_target: None,
+                            }
                         }
                     }
                     Type::RawPtr { .. } => {
+                        let ptr_origins = self.place_origins(inner);
+                        let static_target = ptr_origins.iter().find_map(|o| match o {
+                            Origin::Static { name } => Some(name.clone()),
+                            _ => None,
+                        });
                         let label = format!(
                             "*{}",
                             root_place_name(inner).unwrap_or_else(|| "ptr".to_string())
                         );
-                        (label, 0, Vec::new(), root_place_name(inner))
+                        IndirectAssignTarget {
+                            label,
+                            target_depth: 0,
+                            local_targets: Vec::new(),
+                            holder: root_place_name(inner),
+                            static_target,
+                        }
                     }
                     _ => self.resolve_indirect_assign_target(inner),
                 }
@@ -73,6 +217,10 @@ impl<'a> BorrowChecker<'a> {
                 if matches!(base_ty, Type::Ref { .. }) {
                     let ptr_origins = self.place_origins(base);
                     let label = root_place_name(base).unwrap_or_else(|| "ref".to_string());
+                    let static_target = ptr_origins.iter().find_map(|o| match o {
+                        Origin::Static { name } => Some(name.clone()),
+                        _ => None,
+                    });
                     if !ptr_origins.is_empty() {
                         let target_depth = ptr_origins
                             .iter()
@@ -85,16 +233,28 @@ impl<'a> BorrowChecker<'a> {
                                 Origin::Local { name, .. } | Origin::Arena { name, .. } => {
                                     Some(name.clone())
                                 }
-                                Origin::Param { .. } => None,
+                                Origin::Param { .. } | Origin::Static { .. } => None,
                             })
                             .collect();
                         let holder = local_targets
                             .first()
                             .cloned()
                             .or_else(|| root_place_name(base));
-                        (label, target_depth, local_targets, holder)
+                        IndirectAssignTarget {
+                            label,
+                            target_depth,
+                            local_targets,
+                            holder,
+                            static_target,
+                        }
                     } else {
-                        (label, 0, Vec::new(), root_place_name(base))
+                        IndirectAssignTarget {
+                            label,
+                            target_depth: 0,
+                            local_targets: Vec::new(),
+                            holder: root_place_name(base),
+                            static_target: None,
+                        }
                     }
                 } else {
                     self.resolve_indirect_assign_target(base)
@@ -108,12 +268,38 @@ impl<'a> BorrowChecker<'a> {
                     } else {
                         Vec::new()
                     };
-                    (name.clone(), depth, local_targets, Some(name.clone()))
+                    IndirectAssignTarget {
+                        label: name.clone(),
+                        target_depth: depth,
+                        local_targets,
+                        holder: Some(name.clone()),
+                        static_target: None,
+                    }
+                } else if self.typed.statics.contains_key(name) {
+                    IndirectAssignTarget {
+                        label: name.clone(),
+                        target_depth: 0,
+                        local_targets: Vec::new(),
+                        holder: None,
+                        static_target: Some(name.clone()),
+                    }
                 } else {
-                    (name.clone(), 0, Vec::new(), Some(name.clone()))
+                    IndirectAssignTarget {
+                        label: name.clone(),
+                        target_depth: 0,
+                        local_targets: Vec::new(),
+                        holder: Some(name.clone()),
+                        static_target: None,
+                    }
                 }
             }
-            _ => ("<target>".to_string(), 0, Vec::new(), None),
+            _ => IndirectAssignTarget {
+                label: "<target>".to_string(),
+                target_depth: 0,
+                local_targets: Vec::new(),
+                holder: None,
+                static_target: None,
+            },
         }
     }
 
@@ -167,60 +353,47 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             ExprKind::Deref(inner) => {
-                let inner_ty = self.expr_types
-                    .get(&inner.key())
-                    .cloned()
-                    .unwrap_or(Type::Unit);
-                match inner_ty {
-                    Type::Ref { mutable: false, .. } => {
-                        self.errors.push(Diagnostic::error(
-                            "E0304",
-                            "cannot assign through immutable reference `view T` (`&T`)",
-                            target.span,
-                        ));
-                    }
-                    Type::RawPtr { mutable: false, .. } => {
-                        self.errors.push(Diagnostic::error(
-                            "E0304",
-                            "cannot assign through immutable raw pointer `*const T`",
-                            target.span,
-                        ));
-                    }
-                    Type::Box(_) => {
-                        if let Some(root) = root_place_name(inner) {
-                            let target_path = self.owned_place_path(target);
-                            let can_mut = self.find_var(&root).map(|(_, info)| {
-                                info.mutable
-                                    || matches!(info.ty, Type::Ref { mutable: true, .. })
-                            });
-                            match can_mut {
-                                Some(false) => {
-                                    self.errors.push(Diagnostic::error(
-                                        "E0302",
-                                        format!(
-                                            "cannot mutate contents of immutable variable `{}`",
-                                            root
-                                        ),
-                                        target.span,
-                                    ));
-                                }
-                                Some(true) => {
-                                    self.check_write_borrow_conflict(&root, &target_path, span);
-                                }
-                                None => {}
+                let analysis = self.analyze_place_chain(target, false);
+                if analysis.through_immutable_ref.is_some() {
+                    self.errors.push(Diagnostic::error(
+                        "E0304",
+                        "cannot assign through immutable reference `view T` (`&T`)",
+                        target.span,
+                    ));
+                } else if analysis.through_immutable_raw_ptr {
+                    self.errors.push(Diagnostic::error(
+                        "E0304",
+                        "cannot assign through immutable raw pointer `*const T`",
+                        target.span,
+                    ));
+                } else if !analysis.through_mut_raw_ptr {
+                    if let Some(root) = &analysis.root_name {
+                        let target_path = self.owned_place_path(target);
+                        let can_mut = self.find_var(root).map(|(_, info)| {
+                            info.mutable
+                                || analysis.through_mut_ref
+                                || matches!(info.ty, Type::Ref { mutable: true, .. })
+                        });
+                        match can_mut {
+                            Some(false) => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0302",
+                                    format!(
+                                        "cannot mutate contents of immutable variable `{}`",
+                                        root
+                                    ),
+                                    target.span,
+                                ));
                             }
-                        }
-                        if let PlaceOrigin::Owned { root, path } = self.classify_place(target) {
-                            self.restore_assigned_place(&root, &path, target.span);
-                        }
-                    }
-                    Type::Ref { mutable: true, .. } => {
-                        if let Some(root) = root_place_name(inner) {
-                            let target_path = self.owned_place_path(target);
-                            self.check_write_borrow_conflict(&root, &target_path, span);
+                            Some(true) => {
+                                self.check_write_borrow_conflict(root, &target_path, span);
+                            }
+                            None => {}
                         }
                     }
-                    _ => {}
+                    if let PlaceOrigin::Owned { root, path } = self.classify_place(target) {
+                        self.restore_assigned_place(&root, &path, target.span);
+                    }
                 }
                 self.check_expr(inner, true);
             }
@@ -230,36 +403,40 @@ impl<'a> BorrowChecker<'a> {
                 if let ExprKind::Index { index, .. } = &target.kind {
                     self.check_expr(index, false);
                 }
-                let base_ty = self.expr_types
-                    .get(&base.key())
-                    .cloned()
-                    .unwrap_or(Type::Unit);
-                if matches!(base_ty, Type::Ref { mutable: false, .. }) {
+                let analysis = self.analyze_place_chain(target, false);
+                if analysis.through_immutable_ref.is_some() {
                     self.errors.push(Diagnostic::error(
                         "E0304",
                         "cannot mutate through immutable reference `view T` (`&T`)",
                         target.span,
                     ));
-                } else if let Some(root) = root_place_name(base) {
-                    let target_path = self.owned_place_path(target);
-                    let is_mut_ref_base = matches!(base_ty, Type::Ref { mutable: true, .. });
-                    let can_mut = self.find_var(&root).map(|(_, info)| {
-                        is_mut_ref_base
-                            || info.mutable
-                            || matches!(info.ty, Type::Ref { mutable: true, .. })
-                    });
-                    match can_mut {
-                        Some(false) => {
-                            self.errors.push(Diagnostic::error(
-                                "E0302",
-                                format!("cannot mutate immutable variable `{}`", root),
-                                target.span,
-                            ));
+                } else if analysis.through_immutable_raw_ptr {
+                    self.errors.push(Diagnostic::error(
+                        "E0304",
+                        "cannot mutate through immutable raw pointer `*const T`",
+                        target.span,
+                    ));
+                } else if !analysis.through_mut_raw_ptr {
+                    if let Some(root) = &analysis.root_name {
+                        let target_path = self.owned_place_path(target);
+                        let can_mut = self.find_var(root).map(|(_, info)| {
+                            info.mutable
+                                || analysis.through_mut_ref
+                                || matches!(info.ty, Type::Ref { mutable: true, .. })
+                        });
+                        match can_mut {
+                            Some(false) => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0302",
+                                    format!("cannot mutate immutable variable `{}`", root),
+                                    target.span,
+                                ));
+                            }
+                            Some(true) => {
+                                self.check_write_borrow_conflict(root, &target_path, span);
+                            }
+                            None => {}
                         }
-                        Some(true) => {
-                            self.check_write_borrow_conflict(&root, &target_path, span);
-                        }
-                        None => {}
                     }
                 }
                 if matches!(
@@ -541,120 +718,75 @@ impl<'a> BorrowChecker<'a> {
     }
 
     pub(crate) fn check_mut_borrow_pointee(&self, place: &Expr) -> Result<(), (&'static str, String)> {
-        match &place.kind {
-            ExprKind::Deref(inner) => match self.expr_types.get(&inner.key()) {
-                Some(Type::Ref { mutable: false, .. }) => Err((
-                    "E0304",
-                    "cannot borrow as mutable through immutable reference `view T` (`&T`)"
-                        .to_string(),
-                )),
-                Some(Type::RawPtr { mutable: false, .. }) => Err((
-                    "E0304",
-                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
-                )),
-                Some(Type::Ref { mutable: true, .. }) => {
-                    if matches!(inner.kind, ExprKind::Ident(_)) {
-                        Ok(())
-                    } else {
-                        self.check_mut_borrow_pointee(inner)
-                    }
-                }
-                Some(Type::RawPtr { mutable: true, .. }) => Ok(()),
-                Some(Type::Box(_)) => self.check_mut_borrow_pointee(inner),
-                _ => Ok(()),
-            },
-            ExprKind::FieldAccess { base, .. }
-            | ExprKind::TupleIndex { base, .. }
-            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.key()) {
-                Some(Type::Ref { mutable: false, .. }) => Err((
-                    "E0304",
-                    "cannot borrow as mutable through immutable reference `view T` (`&T`)"
-                        .to_string(),
-                )),
-                Some(Type::RawPtr { mutable: false, .. }) => Err((
-                    "E0304",
-                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
-                )),
-                Some(Type::Ref { mutable: true, .. }) => {
-                    if matches!(base.kind, ExprKind::Ident(_)) {
-                        Ok(())
-                    } else {
-                        self.check_mut_borrow_pointee(base)
-                    }
-                }
-                _ => self.check_mut_borrow_pointee(base),
-            },
-            ExprKind::Ident(name) => {
-                if let Some((_, info)) = self.find_var(name) {
-                    if !info.mutable {
-                        return Err((
-                            "E0303",
-                            format!(
-                                "cannot borrow `{}` as mutable, as it is not declared as mutable",
-                                name
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        let analysis = self.analyze_place_chain(place, false);
+        if analysis.through_immutable_ref.is_some() {
+            return Err((
+                "E0304",
+                "cannot borrow as mutable through immutable reference `view T` (`&T`)".to_string(),
+            ));
         }
-    }
-
-    pub(crate) fn check_no_immutable_ref_in_chain(&self, expr: &Expr) -> Result<(), (&'static str, String)> {
-        if let Some(ty) = self.expr_types.get(&expr.key()) {
-            if receiver_has_immutable_ref(ty) {
-                return Err((
-                    "E0304",
-                    format!(
-                        "cannot borrow as mutable through immutable reference `{}`",
-                        ty
-                    ),
-                ));
-            }
-            if matches!(ty, Type::RawPtr { mutable: false, .. }) {
-                return Err((
-                    "E0304",
-                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
-                ));
+        if analysis.through_immutable_raw_ptr {
+            return Err((
+                "E0304",
+                "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
+            ));
+        }
+        if analysis.through_mut_raw_ptr {
+            return Ok(());
+        }
+        if let Some(root) = &analysis.root_name {
+            if let Some((_, info)) = self.find_var(root) {
+                let can_mut = info.mutable
+                    || analysis.through_mut_ref
+                    || (analysis.depth > 0 && matches!(info.ty, Type::Ref { mutable: true, .. }));
+                if !can_mut {
+                    return Err((
+                        "E0303",
+                        format!(
+                            "cannot borrow `{}` as mutable, as it is not declared as mutable",
+                            root
+                        ),
+                    ));
+                }
             }
         }
-        match &expr.kind {
-            ExprKind::Deref(base)
-            | ExprKind::FieldAccess { base, .. }
-            | ExprKind::TupleIndex { base, .. }
-            | ExprKind::Index { base, .. } => self.check_no_immutable_ref_in_chain(base),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     pub(crate) fn check_mut_receiver_access(&self, receiver: &Expr) -> Result<(), (&'static str, String)> {
-        if let Some(recv_ty) = self.expr_types.get(&receiver.key()) {
-            if receiver_has_immutable_ref(recv_ty) {
-                return Err((
-                    "E0304",
-                    format!("cannot mutate through immutable reference `{}`", recv_ty),
-                ));
-            }
-            if matches!(recv_ty, Type::RawPtr { mutable: false, .. }) {
-                return Err((
-                    "E0304",
-                    "cannot mutate through immutable raw pointer `*const T`".to_string(),
-                ));
-            }
-            if matches!(recv_ty, Type::Ref { mutable: true, .. }) {
-                return match &receiver.kind {
-                    ExprKind::Ident(_) => Ok(()),
-                    ExprKind::FieldAccess { base, .. }
-                    | ExprKind::TupleIndex { base, .. }
-                    | ExprKind::Index { base, .. }
-                    | ExprKind::Deref(base) => self.check_no_immutable_ref_in_chain(base),
-                    _ => Ok(()),
-                };
+        let analysis = self.analyze_place_chain(receiver, true);
+        if let Some(ty) = analysis.through_immutable_ref {
+            return Err((
+                "E0304",
+                format!("cannot mutate through immutable reference `{}`", ty),
+            ));
+        }
+        if analysis.through_immutable_raw_ptr {
+            return Err((
+                "E0304",
+                "cannot mutate through immutable raw pointer `*const T`".to_string(),
+            ));
+        }
+        if analysis.through_mut_raw_ptr {
+            return Ok(());
+        }
+        if let Some(root) = &analysis.root_name {
+            if let Some((_, info)) = self.find_var(root) {
+                let can_mut = info.mutable
+                    || analysis.through_mut_ref
+                    || matches!(info.ty, Type::Ref { mutable: true, .. });
+                if !can_mut {
+                    return Err((
+                        "E0303",
+                        format!(
+                            "cannot borrow `{}` as mutable, as it is not declared as mutable",
+                            root
+                        ),
+                    ));
+                }
             }
         }
-        self.check_mut_borrow_pointee(receiver)
+        Ok(())
     }
 
     pub(crate) fn record_method_receiver_borrow(

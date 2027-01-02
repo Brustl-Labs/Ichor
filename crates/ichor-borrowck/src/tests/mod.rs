@@ -1,6 +1,7 @@
 mod borrows_and_loops;
 mod moves_and_patterns;
 mod origins;
+mod place_projections;
 
 use std::collections::HashMap;
 
