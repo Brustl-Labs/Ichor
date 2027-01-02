@@ -524,3 +524,197 @@ fn diff_top_level_const_items_across_all_backends() {
     }
 }
 
+#[test]
+fn diff_integer_unary_not_across_all_backends() {
+    let src = r#"
+        fn not_i32(x: i32) -> i32 {
+            return !x;
+        }
+
+        fn not_u32(x: u32) -> u32 {
+            return !x;
+        }
+
+        fn not_i64(x: i64) -> i64 {
+            return !x;
+        }
+
+        fn not_u64(x: u64) -> u64 {
+            return !x;
+        }
+
+        fn not_bool(x: bool) -> bool {
+            return !x;
+        }
+
+        fn main() {
+            println_i64(not_i64(4294967296) as i64);
+            println_i64(!(4294967296 as i64));
+            println_i64(not_i32(0) as i64);
+            println_i64(not_i32(42) as i64);
+            println_i64((!(42 as i32)) as i64);
+            println_i64(not_u32(0) as i64);
+            println_i64(not_u32(1) as i64);
+            println_i64((!(0 as u32)) as i64);
+            println_i64(not_u64(0) as i64);
+            println_i64(not_u64(4294967296) as i64);
+            println_i64((!(4294967296 as u64)) as i64);
+            println_bool(not_bool(true));
+            println_bool(not_bool(false));
+            println_bool(!true);
+            println_bool(!false);
+        }
+    "#;
+
+    let expected_stdout = "\
+-4294967297
+-4294967297
+-1
+-43
+-43
+4294967295
+4294967294
+4294967295
+-1
+-4294967297
+-4294967297
+false
+true
+false
+true
+";
+
+    for (backend, opt_level) in [
+        (Backend::Auto, 0),
+        (Backend::Cranelift, 0),
+        (Backend::Llvm, 0),
+        (Backend::Llvm, 3),
+        (Backend::C, 0),
+        (Backend::C, 2),
+    ] {
+        let (code, stdout) = compile_and_run_with(src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?} -O{}", backend, opt_level);
+        assert_eq!(
+            stdout, expected_stdout,
+            "unexpected stdout on {:?} -O{}",
+            backend, opt_level
+        );
+    }
+}
+
+#[test]
+fn diff_narrow_integer_unary_not_across_backends() {
+    let src = r#"
+        fn not_i8(x: i8) -> i8 { return !x; }
+        fn not_u8(x: u8) -> u8 { return !x; }
+        fn not_i16(x: i16) -> i16 { return !x; }
+        fn not_u16(x: u16) -> u16 { return !x; }
+
+        fn main() {
+            println_i64(not_i8(0) as i64);
+            println_i64(not_i8(5) as i64);
+            println_i64((!(5 as i8)) as i64);
+            println_i64(not_u8(0) as i64);
+            println_i64(not_u8(5) as i64);
+            println_i64((!(5 as u8)) as i64);
+            println_i64(not_i16(0) as i64);
+            println_i64(not_i16(258) as i64);
+            println_i64((!(258 as i16)) as i64);
+            println_i64(not_u16(0) as i64);
+            println_i64(not_u16(258) as i64);
+            println_i64((!(258 as u16)) as i64);
+        }
+    "#;
+
+    let expected_stdout = "\
+-1
+-6
+-6
+255
+250
+250
+-1
+-259
+-259
+65535
+65277
+65277
+";
+
+    for (backend, opt_level) in [
+        (Backend::Cranelift, 0),
+        (Backend::Llvm, 0),
+        (Backend::Llvm, 3),
+        (Backend::C, 0),
+        (Backend::C, 2),
+    ] {
+        let (code, stdout) = compile_and_run_with(src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?} -O{}", backend, opt_level);
+        assert_eq!(
+            stdout, expected_stdout,
+            "unexpected stdout on {:?} -O{}",
+            backend, opt_level
+        );
+    }
+}
+
+#[test]
+fn diff_simd_unary_not_across_backends() {
+    let src = r#"
+        fn main() {
+            let v = Simd<i32, 4>::from_array([0, 1, -1, 42]);
+            let nv = !v;
+            let bv = ~v;
+            let na = simd_to_array(nv);
+            let ba = simd_to_array(bv);
+            println_i64(na[0] as i64);
+            println_i64(na[1] as i64);
+            println_i64(na[2] as i64);
+            println_i64(na[3] as i64);
+            println_i64(ba[0] as i64);
+            println_i64(ba[1] as i64);
+            println_i64(ba[2] as i64);
+            println_i64(ba[3] as i64);
+
+            let mask = simd_gt(v, Simd<i32, 4>::splat(0));
+            let inv_mask = !mask;
+            let sel = simd_select(inv_mask, Simd<i32, 4>::splat(10), Simd<i32, 4>::splat(20));
+            let sa = simd_to_array(sel);
+            println_i64(sa[0] as i64);
+            println_i64(sa[1] as i64);
+            println_i64(sa[2] as i64);
+            println_i64(sa[3] as i64);
+        }
+    "#;
+
+    let expected_stdout = "\
+-1
+-2
+0
+-43
+-1
+-2
+0
+-43
+10
+20
+10
+20
+";
+
+    for (backend, opt_level) in [
+        (Backend::Llvm, 0),
+        (Backend::Llvm, 3),
+        (Backend::C, 0),
+        (Backend::C, 2),
+    ] {
+        let (code, stdout) = compile_and_run_with(src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?} -O{}", backend, opt_level);
+        assert_eq!(
+            stdout, expected_stdout,
+            "unexpected stdout on {:?} -O{}",
+            backend, opt_level
+        );
+    }
+}
+

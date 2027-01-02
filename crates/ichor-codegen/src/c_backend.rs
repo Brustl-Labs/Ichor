@@ -2282,12 +2282,19 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = {};", lhs, emit_operand(op));
                 }
                 Rvalue::Unary(op, inner) => {
-                    if let Some(Type::Simd { elem, lanes }) = operand_type(inner, func, structs) {
+                    let op_ty = operand_type(inner, func, structs);
+                    if let Some(Type::Simd { elem, lanes }) = op_ty {
                         let in_s = emit_operand(inner);
                         let elem_c = c_type(&elem);
                         let op_s = match op {
                             UnaryOp::Neg => "-",
-                            UnaryOp::Not => "!",
+                            UnaryOp::Not => {
+                                if *elem == Type::Bool {
+                                    "!"
+                                } else {
+                                    "~"
+                                }
+                            }
                             UnaryOp::BitNot => "~",
                         };
                         let _ = writeln!(
@@ -2298,9 +2305,9 @@ fn emit_stmt(
                         return;
                     }
                     if overflow_checks && matches!(op, UnaryOp::Neg) {
-                        if let Some(ty) = operand_type(inner, func, structs) {
+                        if let Some(ref ty) = op_ty {
                             if ty.is_integer() {
-                                let cty = c_type(&ty);
+                                let cty = c_type(ty);
                                 let _ = writeln!(
                                     out,
                                     "    {{ {} __ov_res; if (__builtin_sub_overflow(({})0, ({})({}), &__ov_res)) {{ __builtin_trap(); }} {} = __ov_res; }}",
@@ -2316,7 +2323,13 @@ fn emit_stmt(
                     }
                     let op_s = match op {
                         UnaryOp::Neg => "-",
-                        UnaryOp::Not => "!",
+                        UnaryOp::Not => {
+                            if matches!(op_ty, Some(ref ty) if ty.is_integer()) {
+                                "~"
+                            } else {
+                                "!"
+                            }
+                        }
                         UnaryOp::BitNot => "~",
                     };
                     let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));

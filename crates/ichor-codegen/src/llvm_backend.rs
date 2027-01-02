@@ -5382,7 +5382,21 @@ impl<'a> FnEmitter<'a> {
                     }
                     UnaryOp::BitNot => {
                         let r = self.fresh();
-                        let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        if let Type::Simd { elem, lanes } = &ty {
+                            let elem_ll = llvm_type(elem);
+                            let items: Vec<String> =
+                                (0..*lanes).map(|_| format!("{} -1", elem_ll)).collect();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = xor {} {}, <{}>",
+                                r,
+                                ll,
+                                v,
+                                items.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        }
                         r
                     }
                 };
@@ -5536,7 +5550,21 @@ impl<'a> FnEmitter<'a> {
                     }
                     UnaryOp::BitNot => {
                         let r = self.fresh();
-                        let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        if let Type::Simd { elem, lanes } = &ty {
+                            let elem_ll = llvm_type(elem);
+                            let items: Vec<String> =
+                                (0..*lanes).map(|_| format!("{} -1", elem_ll)).collect();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = xor {} {}, <{}>",
+                                r,
+                                ll,
+                                v,
+                                items.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        }
                         r
                     }
                 };

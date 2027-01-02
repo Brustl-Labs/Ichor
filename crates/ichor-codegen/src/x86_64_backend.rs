@@ -2868,8 +2868,25 @@ fn emit_rvalue_into(
             }
         }
         Rvalue::Unary(op, inner) => {
-            let is_32bit = is_32bit_operand(inner, func, ctx.layouts);
+            let op_ty = operand_type(inner, func, ctx.layouts);
+            let is_32bit = matches!(op_ty, Some(Type::I32 | Type::U32));
             emit_load_operand_into(asm, inner, dst, func, layout, ctx);
+            let emit_bitnot = |asm: &mut X64Emitter, ty: Option<&Type>| match ty {
+                Some(Type::U8) => {
+                    asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
+                    asm.emit_alu_ri32(4, dst, 0xff); // and dst32, 0xff
+                }
+                Some(Type::U16) => {
+                    asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
+                    asm.emit_alu_ri32(4, dst, 0xffff); // and dst32, 0xffff
+                }
+                Some(Type::I32 | Type::U32) => {
+                    asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
+                }
+                _ => {
+                    asm.emit_alu_ri(6, dst, -1); // xor dst64, -1
+                }
+            };
             match op {
                 UnaryOp::Neg => {
                     if is_32bit {
@@ -2886,14 +2903,14 @@ fn emit_rvalue_into(
                         trap_fixups.push(asm.emit_jcc_placeholder(jcc));
                     }
                 }
-                UnaryOp::Not => asm.emit_alu_ri32(6, dst, 1), // xor dst32, 1
-                UnaryOp::BitNot => {
-                    if is_32bit {
-                        asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
+                UnaryOp::Not => {
+                    if matches!(op_ty, Some(ref ty) if ty.is_integer()) {
+                        emit_bitnot(asm, op_ty.as_ref());
                     } else {
-                        asm.emit_alu_ri(6, dst, -1); // xor dst64, -1
+                        asm.emit_alu_ri32(6, dst, 1); // xor dst32, 1
                     }
                 }
+                UnaryOp::BitNot => emit_bitnot(asm, op_ty.as_ref()),
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {
