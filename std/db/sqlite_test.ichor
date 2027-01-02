@@ -14,6 +14,8 @@ import std::bytes::slice;
 import std::bytes::bytes;
 import std::encoding::json;
 import std::fs;
+import std::process;
+import std::string;
 import std::db::sql;
 import std::db::sqlite;
 
@@ -38,6 +40,13 @@ fn cleanup_db_files(base: str, wal: str, shm: str) {
     let _ = fs_remove_file(base);
     let _ = fs_remove_file(wal);
     let _ = fs_remove_file(shm);
+}
+
+fn make_unique_db_path(prefix: str, suffix: str) -> String {
+    let mut s = string_from(prefix);
+    string_push_i64(&mut s, process_pid());
+    string_push_str(&mut s, suffix);
+    return s;
 }
 
 // ============================================================================
@@ -245,9 +254,12 @@ fn test_sqlite_invalid_paths() -> i64 {
 // 3. File-backed DB, open_v2, WAL, busy_timeout, BEGIN IMMEDIATE, SAVEPOINT
 // ============================================================================
 fn test_sqlite_file_wal_tx_savepoint() -> i64 {
-    let db_str = "/tmp/ichor_sqlite_test_prod.db";
-    let wal_str = "/tmp/ichor_sqlite_test_prod.db-wal";
-    let shm_str = "/tmp/ichor_sqlite_test_prod.db-shm";
+    let db_owned = make_unique_db_path("/tmp/ichor_sqlite_test_prod_", ".db");
+    let wal_owned = make_unique_db_path("/tmp/ichor_sqlite_test_prod_", ".db-wal");
+    let shm_owned = make_unique_db_path("/tmp/ichor_sqlite_test_prod_", ".db-shm");
+    let db_str = string_as_str(&db_owned);
+    let wal_str = string_as_str(&wal_owned);
+    let shm_str = string_as_str(&shm_owned);
     cleanup_db_files(db_str, wal_str, shm_str);
 
     let db_path = slice_of_str(db_str);
@@ -255,6 +267,9 @@ fn test_sqlite_file_wal_tx_savepoint() -> i64 {
     let mut conn = sqlite_open_v2(&db_path, rw_create);
     if !sqlite_conn_is_open(&conn) {
         cleanup_db_files(db_str, wal_str, shm_str);
+        string_free(db_owned);
+        string_free(wal_owned);
+        string_free(shm_owned);
         return 201;
     }
 
@@ -324,6 +339,9 @@ fn test_sqlite_file_wal_tx_savepoint() -> i64 {
     if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 220; }
     if rc != 0 {
         cleanup_db_files(db_str, wal_str, shm_str);
+        string_free(db_owned);
+        string_free(wal_owned);
+        string_free(shm_owned);
         return rc;
     }
 
@@ -331,6 +349,9 @@ fn test_sqlite_file_wal_tx_savepoint() -> i64 {
     let mut ro = sqlite_open_v2(&db_path, sqlite_open_readonly());
     if !sqlite_conn_is_open(&ro) {
         cleanup_db_files(db_str, wal_str, shm_str);
+        string_free(db_owned);
+        string_free(wal_owned);
+        string_free(shm_owned);
         return 221;
     }
     if count_rows_table(&ro, "SELECT COUNT(*) FROM log") != 2 { rc = 222; }
@@ -347,6 +368,9 @@ fn test_sqlite_file_wal_tx_savepoint() -> i64 {
     if sqlite_close(&mut ro) != sql_ok() && rc == 0 { rc = 225; }
 
     cleanup_db_files(db_str, wal_str, shm_str);
+    string_free(db_owned);
+    string_free(wal_owned);
+    string_free(shm_owned);
     return rc;
 }
 
@@ -354,15 +378,22 @@ fn test_sqlite_file_wal_tx_savepoint() -> i64 {
 // 4. >4096-byte valid URI path writes to disk and persists across reopen
 // ============================================================================
 fn test_sqlite_long_path_persistence() -> i64 {
-    let raw_file = "/tmp/ichor_sqlite_long_uri_test.db";
-    let raw_wal = "/tmp/ichor_sqlite_long_uri_test.db-wal";
-    let raw_shm = "/tmp/ichor_sqlite_long_uri_test.db-shm";
+    let raw_file_owned = make_unique_db_path("/tmp/ichor_sqlite_long_uri_test_", ".db");
+    let raw_wal_owned = make_unique_db_path("/tmp/ichor_sqlite_long_uri_test_", ".db-wal");
+    let raw_shm_owned = make_unique_db_path("/tmp/ichor_sqlite_long_uri_test_", ".db-shm");
+    let raw_file = string_as_str(&raw_file_owned);
+    let raw_wal = string_as_str(&raw_wal_owned);
+    let raw_shm = string_as_str(&raw_shm_owned);
     cleanup_db_files(raw_file, raw_wal, raw_shm);
 
-    // Build a >4096-byte valid SQLite URI: file:/tmp/ichor_sqlite_long_uri_test.db?pad=aaaa...
+    // Build a >4096-byte valid SQLite URI: file:/tmp/ichor_sqlite_long_uri_test_<pid>.db?pad=xxxx...
     let mut uri_buf = bytes_mut_with_capacity(4300);
-    let uri_prefix = slice_of_str("file:/tmp/ichor_sqlite_long_uri_test.db?pad=");
-    bytes_mut_put_slice(&mut uri_buf.buf, &uri_prefix);
+    let uri_scheme = slice_of_str("file:");
+    let uri_path = slice_of_str(raw_file);
+    let uri_query = slice_of_str("?pad=");
+    bytes_mut_put_slice(&mut uri_buf.buf, &uri_scheme);
+    bytes_mut_put_slice(&mut uri_buf.buf, &uri_path);
+    bytes_mut_put_slice(&mut uri_buf.buf, &uri_query);
     let mut i = 0;
     while i < 4150 {
         bytes_mut_put_u8(&mut uri_buf.buf, 120); // 'x'
@@ -371,6 +402,9 @@ fn test_sqlite_long_path_persistence() -> i64 {
     let uri_s = bytes_mut_as_slice(&uri_buf.buf);
     if uri_s.len <= 4096 {
         bytes_mut_free(uri_buf.buf);
+        string_free(raw_file_owned);
+        string_free(raw_wal_owned);
+        string_free(raw_shm_owned);
         return 301;
     }
 
@@ -379,6 +413,9 @@ fn test_sqlite_long_path_persistence() -> i64 {
     if !sqlite_conn_is_open(&conn) {
         bytes_mut_free(uri_buf.buf);
         cleanup_db_files(raw_file, raw_wal, raw_shm);
+        string_free(raw_file_owned);
+        string_free(raw_wal_owned);
+        string_free(raw_shm_owned);
         return 302;
     }
 
@@ -418,6 +455,9 @@ fn test_sqlite_long_path_persistence() -> i64 {
 
     bytes_mut_free(uri_buf.buf);
     cleanup_db_files(raw_file, raw_wal, raw_shm);
+    string_free(raw_file_owned);
+    string_free(raw_wal_owned);
+    string_free(raw_shm_owned);
     return rc;
 }
 

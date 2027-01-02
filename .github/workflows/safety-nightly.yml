@@ -85,6 +85,7 @@ jobs:
           cargo build -p ichor-cli --bin ichor
           export CARGO_BIN_EXE_ichor="$PWD/target/debug/ichor"
           RUSTFLAGS="-Zsanitizer=thread" \
+            RUSTDOCFLAGS="-Zsanitizer=thread" \
             cargo test -Zbuild-std \
             -p ichor-driver \
             -p ichor-std \

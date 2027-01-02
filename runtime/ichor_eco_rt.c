@@ -3351,12 +3351,22 @@ int64_t ichor_eco_tls_session_free(uint64_t sess_handle) {
     return 0;
 }
 
+static void ichor_tls_clear_thread_errors(void) {
+    if (ichor_tls_api.err_clear_error) {
+        ichor_tls_api.err_clear_error();
+    }
+}
+
 int64_t ichor_eco_tls_handshake(uint64_t sess_handle) {
     if (!ichor_tls_ensure_loaded() || sess_handle == 0u) return -EINVAL;
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     ichor_tls_sess_op_lock(s);
+    /* OpenSSL requires an empty thread-local error queue before calling
+     * SSL_get_error(); otherwise stale errors from earlier failed TLS calls on
+     * the same async worker thread cause SSL_get_error() to return SSL_ERROR_SSL. */
+    ichor_tls_clear_thread_errors();
     int rc = ichor_tls_api.ssl_do_handshake(s->ssl);
     int64_t out_rc = -3;
     if (rc == 1) {
@@ -3371,6 +3381,7 @@ int64_t ichor_eco_tls_handshake(uint64_t sess_handle) {
             long vr = ichor_tls_api.ssl_get_verify_result(s->ssl);
             if (vr != 0) out_rc = -2; /* X.509 certificate verification failed */
         }
+        ichor_tls_clear_thread_errors();
     }
     ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
@@ -3384,6 +3395,7 @@ int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_c
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     int cap = dst_cap > 2147483647 ? 2147483647 : (int)dst_cap;
     ichor_tls_sess_op_lock(s);
+    ichor_tls_clear_thread_errors();
     int n = ichor_tls_api.ssl_read(s->ssl, (void*)(uintptr_t)dst_ptr, cap);
     int64_t out_rc = -5;
     if (n > 0) {
@@ -3393,6 +3405,7 @@ int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_c
         if (err == ICHOR_SSL_ERROR_ZERO_RETURN) out_rc = 0;
         else if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = -11;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = -12;
+        ichor_tls_clear_thread_errors();
     }
     ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
@@ -3407,6 +3420,7 @@ int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     int len = src_len > 2147483647 ? 2147483647 : (int)src_len;
     ichor_tls_sess_op_lock(s);
+    ichor_tls_clear_thread_errors();
     int n = ichor_tls_api.ssl_write(s->ssl, (const void*)(uintptr_t)src_ptr, len);
     int64_t out_rc = -5;
     if (n > 0) {
@@ -3415,6 +3429,7 @@ int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_
         int err = ichor_tls_api.ssl_get_error(s->ssl, n);
         if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = -11;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = -12;
+        ichor_tls_clear_thread_errors();
     }
     ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
@@ -3427,6 +3442,7 @@ int64_t ichor_eco_tls_shutdown(uint64_t sess_handle) {
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     ichor_tls_sess_op_lock(s);
+    ichor_tls_clear_thread_errors();
     int rc = ichor_tls_api.ssl_shutdown(s->ssl);
     int64_t out_rc = -5;
     if (rc >= 0) {
@@ -3435,6 +3451,7 @@ int64_t ichor_eco_tls_shutdown(uint64_t sess_handle) {
         int err = ichor_tls_api.ssl_get_error(s->ssl, rc);
         if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = 1;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = 2;
+        ichor_tls_clear_thread_errors();
     }
     ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);

@@ -1974,3 +1974,62 @@ int main(void) {
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn test_ecosystem_sqlite_concurrent_processes_isolated() {
+    let path = workspace_root().join("std/db/sqlite_test.ichor");
+    let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_eco_sqlite_concurrent_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    compile_file(&path, &opts).unwrap_or_else(|diags| {
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        panic!(
+            "failed to compile `std/db/sqlite_test.ichor`:\n{}",
+            render_diagnostics("std/db/sqlite_test.ichor", &src, &diags)
+        );
+    });
+
+    let mut children = Vec::new();
+    for _ in 0..8 {
+        let child = Command::new(&bin)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn concurrent sqlite_test binary");
+        children.push(child);
+    }
+
+    for (idx, child) in children.into_iter().enumerate() {
+        let output = child
+            .wait_with_output()
+            .expect("failed to wait for concurrent sqlite_test child");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "concurrent sqlite_test child {} failed: stdout={}, stderr={}",
+            idx,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "0",
+            "concurrent sqlite_test child {} returned non-zero result",
+            idx
+        );
+    }
+
+    let _ = std::fs::remove_file(&bin);
+}
+
