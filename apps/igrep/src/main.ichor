@@ -143,26 +143,138 @@ fn parallel_worker(ctx_raw: u64) -> i64 {
     0
 }
 
-// Fused parallel subtree walk+search worker.
-// Slot layout (20 x i64):
-//   0..12: same as parallel_worker (0..3 = top_dirs data/offs/lens/num_dirs)
+// Helper to load a `StrList` handle from a 12-slot `i64` block (must NOT be freed by borrower).
+fn q_strlist_load(slots: u64) -> StrList {
+    // SAFETY: `slots` points to a valid 12-slot `i64` block under `q_mutex`.
+    unsafe {
+        StrList {
+            data: Buf {
+                ptr: ichor_rt_read_u64(slots, 0),
+                len: ichor_rt_read_i64(slots, 1),
+                cap: ichor_rt_read_i64(slots, 2),
+            },
+            offsets: I64Vec {
+                ptr: ichor_rt_read_u64(slots, 3),
+                len: ichor_rt_read_i64(slots, 4),
+                cap: ichor_rt_read_i64(slots, 5),
+            },
+            lens: I64Vec {
+                ptr: ichor_rt_read_u64(slots, 6),
+                len: ichor_rt_read_i64(slots, 7),
+                cap: ichor_rt_read_i64(slots, 8),
+            },
+            flags: I64Vec {
+                ptr: ichor_rt_read_u64(slots, 9),
+                len: ichor_rt_read_i64(slots, 10),
+                cap: ichor_rt_read_i64(slots, 11),
+            },
+        }
+    }
+}
+
+fn q_strlist_store(slots: u64, list: &StrList) {
+    // SAFETY: `slots` points to a valid 12-slot `i64` block under `q_mutex`.
+    unsafe {
+        ichor_rt_write_u64(slots, 0, list.data.ptr);
+        ichor_rt_write_i64(slots, 1, list.data.len);
+        ichor_rt_write_i64(slots, 2, list.data.cap);
+        ichor_rt_write_u64(slots, 3, list.offsets.ptr);
+        ichor_rt_write_i64(slots, 4, list.offsets.len);
+        ichor_rt_write_i64(slots, 5, list.offsets.cap);
+        ichor_rt_write_u64(slots, 6, list.lens.ptr);
+        ichor_rt_write_i64(slots, 7, list.lens.len);
+        ichor_rt_write_i64(slots, 8, list.lens.cap);
+        ichor_rt_write_u64(slots, 9, list.flags.ptr);
+        ichor_rt_write_i64(slots, 10, list.flags.len);
+        ichor_rt_write_i64(slots, 11, list.flags.cap);
+    }
+}
+
+fn rules_clone_from_slots(dst: &mut IgnoreRules, slots: u64) {
+    // SAFETY: `slots` holds read-only root `IgnoreRules` pointers/lengths alive until threads join.
+    let data_ptr = unsafe { ichor_rt_read_u64(slots, 0) };
+    // SAFETY: Valid slot 1.
+    let data_len = unsafe { ichor_rt_read_i64(slots, 1) };
+    // SAFETY: Valid slot 2.
+    let n = unsafe { ichor_rt_read_i64(slots, 2) };
+    // SAFETY: Valid slot 3.
+    let bo_ptr = unsafe { ichor_rt_read_u64(slots, 3) };
+    // SAFETY: Valid slot 4.
+    let bl_ptr = unsafe { ichor_rt_read_u64(slots, 4) };
+    // SAFETY: Valid slot 5.
+    let po_ptr = unsafe { ichor_rt_read_u64(slots, 5) };
+    // SAFETY: Valid slot 6.
+    let pl_ptr = unsafe { ichor_rt_read_u64(slots, 6) };
+    // SAFETY: Valid slot 7.
+    let fl_ptr = unsafe { ichor_rt_read_u64(slots, 7) };
+
+    buf_clear(&mut dst.data);
+    if data_len > 0 {
+        buf_push_raw(&mut dst.data, data_ptr, data_len);
+    }
+    i64vec_clear(&mut dst.base_offs);
+    i64vec_clear(&mut dst.base_lens);
+    i64vec_clear(&mut dst.pat_offs);
+    i64vec_clear(&mut dst.pat_lens);
+    i64vec_clear(&mut dst.flags);
+    if n > 0 {
+        i64vec_reserve(&mut dst.base_offs, n);
+        i64vec_reserve(&mut dst.base_lens, n);
+        i64vec_reserve(&mut dst.pat_offs, n);
+        i64vec_reserve(&mut dst.pat_lens, n);
+        i64vec_reserve(&mut dst.flags, n);
+        let bytes = n * 8;
+        // SAFETY: Destination vectors have reserved `n` i64 slots and source pointers have `n` elements.
+        unsafe {
+            ichor_rt_memcpy(dst.base_offs.ptr, bo_ptr, bytes);
+            ichor_rt_memcpy(dst.base_lens.ptr, bl_ptr, bytes);
+            ichor_rt_memcpy(dst.pat_offs.ptr, po_ptr, bytes);
+            ichor_rt_memcpy(dst.pat_lens.ptr, pl_ptr, bytes);
+            ichor_rt_memcpy(dst.flags.ptr, fl_ptr, bytes);
+        }
+        dst.base_offs.len = n;
+        dst.base_lens.len = n;
+        dst.pat_offs.len = n;
+        dst.pat_lens.len = n;
+        dst.flags.len = n;
+    }
+}
+
+// Fused dynamic work-stealing parallel walk+search worker.
+// Slot layout (24 x i64):
+//   0: root_files_data_ptr (u64)
+//   1: root_files_offs_ptr (u64)
+//   2: root_files_lens_ptr (u64)
+//   3: num_root_files (i64)
+//   4: rf_next_atomic_raw (u64)
+//   5: out_mutex_raw (u64)
+//   6: found_atomic_raw (u64)
+//   7: pat_ptr (u64)
+//   8: pat_len (i64)
+//   9: flags_bitmask (i64)
+//  10: max_count (i64)
+//  11: after_context (i64)
+//  12: before_context (i64)
 //  13: root_ptr (u64)
 //  14: root_len (i64)
 //  15: strip_dot_slash (i64)
 //  16: files_only (i64)
 //  17: extra_flags (bit 0: hidden, bit 1: no_ignore)
 //  18: max_depth (i64)
+//  19: q_mutex_raw (u64)
+//  20: q_slots_ptr (u64) -> 13 x i64: [0..11]=StrList q_dirs, [12]=active_workers
+//  21: root_rules_slots_ptr (u64) -> 8 x i64 read-only root IgnoreRules
 fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
-    // SAFETY: `ctx_raw` points to a valid 20-element `i64` parameter block alive until threads join.
-    let dirs_data = unsafe { ichor_rt_read_u64(ctx_raw, 0) };
+    // SAFETY: `ctx_raw` points to a valid 24-element `i64` parameter block alive until threads join.
+    let rf_data = unsafe { ichor_rt_read_u64(ctx_raw, 0) };
     // SAFETY: Valid slot 1.
-    let dirs_offs = unsafe { ichor_rt_read_u64(ctx_raw, 1) };
+    let rf_offs = unsafe { ichor_rt_read_u64(ctx_raw, 1) };
     // SAFETY: Valid slot 2.
-    let dirs_lens = unsafe { ichor_rt_read_u64(ctx_raw, 2) };
+    let rf_lens = unsafe { ichor_rt_read_u64(ctx_raw, 2) };
     // SAFETY: Valid slot 3.
-    let num_dirs = unsafe { ichor_rt_read_i64(ctx_raw, 3) };
+    let num_rf = unsafe { ichor_rt_read_i64(ctx_raw, 3) };
     // SAFETY: Valid slot 4.
-    let next_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 4) };
+    let rf_next_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 4) };
     // SAFETY: Valid slot 5.
     let out_mutex = unsafe { ichor_rt_read_u64(ctx_raw, 5) };
     // SAFETY: Valid slot 6.
@@ -194,7 +306,11 @@ fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
     // SAFETY: Valid slot 18.
     let max_depth = unsafe { ichor_rt_read_i64(ctx_raw, 18) };
     // SAFETY: Valid slot 19.
-    let dirs_flags = unsafe { ichor_rt_read_u64(ctx_raw, 19) };
+    let q_mutex = unsafe { ichor_rt_read_u64(ctx_raw, 19) };
+    // SAFETY: Valid slot 20.
+    let q_slots = unsafe { ichor_rt_read_u64(ctx_raw, 20) };
+    // SAFETY: Valid slot 21.
+    let rules_slots = unsafe { ichor_rt_read_u64(ctx_raw, 21) };
 
     let mut cfg = config_new();
     cfg.ignore_case = (flags & 1) != 0;
@@ -222,12 +338,19 @@ fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
     } else {
         re_compile(pat_ptr, pat_len, cfg.ignore_case, cfg.fixed_strings)
     };
-    let mut ws = worker_scratch_new();
+    let mut ws = worker_scratch_new_for(files_only);
+    let mut ds = dir_scan_scratch_new();
     let mut rules = ignore_new();
+    if !cfg.no_ignore {
+        rules_clone_from_slots(&mut rules, rules_slots);
+    }
     let mut dir_buf = buf_with_cap(4096);
     let mut rel_buf = buf_with_cap(4096);
     let mut name_buf = buf_with_cap(1024);
-    // SAFETY: Allocates an 8-byte cell for `d_type`.
+    let mut new_dirs = strlist_with_cap(32, 1024);
+    let mut new_files = strlist_with_cap(32, 1024);
+    let mut stolen_files = strlist_with_cap(16, 1024);
+    // SAFETY: Allocates an 8-byte cell for fallback `d_type`.
     let type_cell = unsafe { ichor_rt_alloc(8) };
 
     buf_push_raw(&mut dir_buf, root_ptr, root_len);
@@ -236,67 +359,242 @@ fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
     }
     let root_clean_len = dir_buf.len;
 
-    if !cfg.no_ignore {
-        buf_push_str(&mut dir_buf, "/.git/info/exclude");
-        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
-        dir_buf.len = root_clean_len;
-
-        buf_push_str(&mut dir_buf, "/.gitignore");
-        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
-        dir_buf.len = root_clean_len;
-
-        buf_push_str(&mut dir_buf, "/.ignore");
-        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
-        dir_buf.len = root_clean_len;
-    }
-
     let mut local_found = 0;
-    while true {
-        if cfg.quiet {
-            if sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+
+    // 1. Drain root-level files in parallel before grabbing directories
+    if num_rf > 0 {
+        while true {
+            if cfg.quiet && sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
                 break;
             }
+            let ridx = sync_atomic_fetch_add(rf_next_atomic, 1, ordering_relaxed());
+            if ridx >= num_rf {
+                break;
+            }
+            // SAFETY: `ridx < num_rf`.
+            let roff = unsafe { ichor_rt_read_i64(rf_offs, ridx) };
+            // SAFETY: `ridx < num_rf`.
+            let rlen = unsafe { ichor_rt_read_i64(rf_lens, ridx) };
+            let rptr = rf_data + (roff as u64);
+            if files_only {
+                buf_push_raw(&mut ws.out_buf, rptr, rlen);
+                buf_push_byte(&mut ws.out_buf, 10);
+                local_found = 1;
+            } else {
+                let hits = search_file(rptr, rlen, &re, &mut ws, &cfg, show_fn, show_ln);
+                if hits > 0 {
+                    local_found = 1;
+                    if cfg.quiet {
+                        sync_atomic_store(found_atomic, 1, ordering_release());
+                        break;
+                    }
+                }
+            }
         }
-        let idx = sync_atomic_fetch_add(next_atomic, 1, ordering_relaxed());
-        if idx >= num_dirs {
+    }
+
+    // 2. Dynamic work-stealing directory + large-dir file loop
+    // `q_slots` layout (25 x i64):
+    //   [0..11]  = StrList q_dirs
+    //   [12]     = active_workers
+    //   [13..24] = StrList q_files (overflow files from large directories)
+    let q_files_slots = q_slots + ((13 * 8) as u64);
+    let mut is_active = false;
+    while true {
+        if cfg.quiet && sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+            if is_active {
+                sync_mutex_lock(q_mutex);
+                // SAFETY: Reading `active` slot 12 under `q_mutex`.
+                let act = unsafe { ichor_rt_read_i64(q_slots, 12) };
+                // SAFETY: Updating `active` slot 12 under `q_mutex`.
+                unsafe { ichor_rt_write_i64(q_slots, 12, act - 1); }
+                sync_mutex_unlock(q_mutex);
+                is_active = false;
+            }
             break;
         }
-        // SAFETY: `idx < num_dirs`.
-        let off = unsafe { ichor_rt_read_i64(dirs_offs, idx) };
-        // SAFETY: `idx < num_dirs`.
-        let dlen = unsafe { ichor_rt_read_i64(dirs_lens, idx) };
-        // SAFETY: `idx < num_dirs`.
-        let start_depth = unsafe { ichor_rt_read_i64(dirs_flags, idx) };
-        let dptr = dirs_data + (off as u64);
 
-        dir_buf.len = root_clean_len;
-        if root_clean_len > 0 && read_byte_raw(dir_buf.ptr, root_clean_len - 1) != 47 {
-            buf_push_byte(&mut dir_buf, 47);
+        sync_mutex_lock(q_mutex);
+        let mut q_dirs = q_strlist_load(q_slots);
+        // Push any newly discovered subdirectories from our previous iteration in the same lock
+        let n_new = strlist_len(&new_dirs);
+        if n_new > 0 {
+            let mut ni = 0;
+            while ni < n_new {
+                strlist_push_raw(
+                    &mut q_dirs,
+                    strlist_ptr(&new_dirs, ni),
+                    strlist_item_len(&new_dirs, ni),
+                    strlist_flag(&new_dirs, ni),
+                );
+                ni += 1;
+            }
+            new_dirs.offsets.len = 0;
+            new_dirs.lens.len = 0;
+            new_dirs.flags.len = 0;
+            new_dirs.data.len = 0;
         }
-        buf_push_raw(&mut dir_buf, dptr, dlen);
 
-        buf_clear(&mut rel_buf);
-        buf_push_raw(&mut rel_buf, dptr, dlen);
+        // Push any offloaded files from a large directory
+        let n_nf = strlist_len(&new_files);
+        if n_nf > 0 {
+            let mut q_files = q_strlist_load(q_files_slots);
+            let mut fi = 0;
+            while fi < n_nf {
+                strlist_push_raw(
+                    &mut q_files,
+                    strlist_ptr(&new_files, fi),
+                    strlist_item_len(&new_files, fi),
+                    0,
+                );
+                fi += 1;
+            }
+            q_strlist_store(q_files_slots, &q_files);
+            new_files.offsets.len = 0;
+            new_files.lens.len = 0;
+            new_files.flags.len = 0;
+            new_files.data.len = 0;
+        }
 
-        let hit = walk_subtree_and_search(
-            &cfg,
-            &mut dir_buf,
-            &mut rel_buf,
-            &mut rules,
-            &re,
-            &mut ws,
-            out_mutex,
-            found_atomic,
-            &mut name_buf,
-            type_cell,
-            start_depth,
-            strip_ds,
-            show_fn,
-            show_ln,
-            files_only,
-        );
-        if hit != 0 {
-            local_found = 1;
+        let qlen = strlist_len(&q_dirs);
+        let mut got_dir = false;
+        let mut got_files = false;
+        let mut start_depth = 1;
+        if qlen > 0 {
+            let top = qlen - 1;
+            let dp = strlist_ptr(&q_dirs, top);
+            let dlen = strlist_item_len(&q_dirs, top);
+            start_depth = strlist_flag(&q_dirs, top);
+            let doff = i64vec_get(&q_dirs.offsets, top);
+
+            dir_buf.len = root_clean_len;
+            if root_clean_len > 0 && read_byte_raw(dir_buf.ptr, root_clean_len - 1) != 47 {
+                buf_push_byte(&mut dir_buf, 47);
+            }
+            buf_push_raw(&mut dir_buf, dp, dlen);
+
+            buf_clear(&mut rel_buf);
+            buf_push_raw(&mut rel_buf, dp, dlen);
+
+            q_dirs.offsets.len = top;
+            q_dirs.lens.len = top;
+            q_dirs.flags.len = top;
+            q_dirs.data.len = doff;
+            q_strlist_store(q_slots, &q_dirs);
+
+            if !is_active {
+                // SAFETY: Reading `active` slot 12 under `q_mutex`.
+                let act = unsafe { ichor_rt_read_i64(q_slots, 12) };
+                // SAFETY: Incrementing `active` slot 12 under `q_mutex`.
+                unsafe { ichor_rt_write_i64(q_slots, 12, act + 1); }
+                is_active = true;
+            }
+            got_dir = true;
+        } else {
+            if n_new > 0 {
+                q_strlist_store(q_slots, &q_dirs);
+            }
+            // Try to steal a batch of up to 8 overflow files before yielding
+            let mut q_files = q_strlist_load(q_files_slots);
+            let qflen = strlist_len(&q_files);
+            if qflen > 0 {
+                let take = if qflen < 8 { qflen } else { 8 };
+                let mut ti = 0;
+                while ti < take {
+                    let ftop = strlist_len(&q_files) - 1;
+                    let fp = strlist_ptr(&q_files, ftop);
+                    let fl = strlist_item_len(&q_files, ftop);
+                    let foff = i64vec_get(&q_files.offsets, ftop);
+                    strlist_push_raw(&mut stolen_files, fp, fl, 0);
+                    q_files.offsets.len = ftop;
+                    q_files.lens.len = ftop;
+                    q_files.flags.len = ftop;
+                    q_files.data.len = foff;
+                    ti += 1;
+                }
+                q_strlist_store(q_files_slots, &q_files);
+                if !is_active {
+                    // SAFETY: Reading `active` slot 12 under `q_mutex`.
+                    let act = unsafe { ichor_rt_read_i64(q_slots, 12) };
+                    // SAFETY: Incrementing `active` slot 12 under `q_mutex`.
+                    unsafe { ichor_rt_write_i64(q_slots, 12, act + 1); }
+                    is_active = true;
+                }
+                got_files = true;
+            } else {
+                if is_active {
+                    // SAFETY: Reading `active` slot 12 under `q_mutex`.
+                    let act = unsafe { ichor_rt_read_i64(q_slots, 12) };
+                    // SAFETY: Decrementing `active` slot 12 under `q_mutex`.
+                    unsafe { ichor_rt_write_i64(q_slots, 12, act - 1); }
+                    is_active = false;
+                }
+                // SAFETY: Reading `active` slot 12 under `q_mutex`.
+                let rem_active = unsafe { ichor_rt_read_i64(q_slots, 12) };
+                sync_mutex_unlock(q_mutex);
+                if rem_active <= 0 {
+                    break;
+                }
+                // SAFETY: Yields CPU briefly while another worker finishes or pushes work.
+                unsafe { ichor_rt_thread_yield(); }
+                continue;
+            }
+        }
+        sync_mutex_unlock(q_mutex);
+
+        if got_dir {
+            let hit = walk_dir_fast_and_search(
+                &cfg,
+                &mut dir_buf,
+                &mut rel_buf,
+                &mut rules,
+                &re,
+                &mut ws,
+                &mut ds,
+                out_mutex,
+                found_atomic,
+                &mut name_buf,
+                type_cell,
+                start_depth,
+                strip_ds,
+                show_fn,
+                show_ln,
+                files_only,
+                true,
+                &mut new_dirs,
+                &mut new_files,
+            );
+            if hit != 0 {
+                local_found = 1;
+            }
+        } else if got_files {
+            let n_st = strlist_len(&stolen_files);
+            let mut si = 0;
+            while si < n_st {
+                if cfg.quiet && sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+                    break;
+                }
+                let fp = strlist_ptr(&stolen_files, si);
+                let fl = strlist_item_len(&stolen_files, si);
+                let hits = search_file(fp, fl, &re, &mut ws, &cfg, show_fn, show_ln);
+                if hits > 0 {
+                    local_found = 1;
+                    if cfg.quiet {
+                        sync_atomic_store(found_atomic, 1, ordering_release());
+                        break;
+                    }
+                }
+                if ws.out_buf.len >= 32_768 {
+                    sync_mutex_lock(out_mutex);
+                    buf_flush_fd(&mut ws.out_buf, 1);
+                    sync_mutex_unlock(out_mutex);
+                }
+                si += 1;
+            }
+            stolen_files.offsets.len = 0;
+            stolen_files.lens.len = 0;
+            stolen_files.flags.len = 0;
+            stolen_files.data.len = 0;
         }
     }
 
@@ -313,10 +611,14 @@ fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
         // SAFETY: `type_cell` was allocated above.
         unsafe { ichor_rt_free(type_cell); }
     }
+    strlist_free(stolen_files);
+    strlist_free(new_files);
+    strlist_free(new_dirs);
     buf_free(name_buf);
     buf_free(rel_buf);
     buf_free(dir_buf);
     ignore_free(rules);
+    dir_scan_scratch_free(ds);
     worker_scratch_free(ws);
     re_free(re);
     config_free(cfg);
@@ -336,120 +638,134 @@ fn run_parallel_single_dir(
     files_only: bool,
     threads: i64,
 ) -> bool {
-    let mut root_files = strlist_new();
-    let mut top_dirs = strlist_new();
-    scan_root_level(cfg, root_ptr, root_len, strip_ds, &mut root_files, &mut top_dirs);
+    let mut root_rules = ignore_new();
+    let mut root_files = strlist_with_cap(32, 1024);
+    let mut q_dirs = strlist_with_cap(64, 2048);
+    scan_root_level_fast(
+        cfg,
+        root_ptr,
+        root_len,
+        strip_ds,
+        &mut root_rules,
+        &mut root_files,
+        &mut q_dirs,
+    );
 
-    let next_atomic = atomic_new(0);
+    let n_rf = strlist_len(&root_files);
+    let n_dirs = strlist_len(&q_dirs);
+    if n_rf == 0 && n_dirs == 0 {
+        strlist_free(q_dirs);
+        strlist_free(root_files);
+        ignore_free(root_rules);
+        return false;
+    }
+
+    let rf_next_atomic = atomic_new(0);
     let found_atomic = atomic_new(0);
     let out_mutex = mutex_new(0);
+    let q_mutex = mutex_new(0);
 
-    // Process root-level files directly on main thread into out_buf before parallel subtrees
-    let n_rf = strlist_len(&root_files);
-    if n_rf > 0 {
-        let mut ws = worker_scratch_new();
-        if files_only {
-            let mut ri = 0;
-            while ri < n_rf {
-                buf_push_raw(
-                    &mut ws.out_buf,
-                    strlist_ptr(&root_files, ri),
-                    strlist_item_len(&root_files, ri)
-                );
-                buf_push_byte(&mut ws.out_buf, 10);
-                ri += 1;
-            }
-            atomic_store(&found_atomic, 1, ordering_release());
-        } else {
-            let re = re_compile(pat_ptr, pat_len, cfg.ignore_case, use_fixed);
-            let mut ri = 0;
-            while ri < n_rf {
-                let hits = search_file(
-                    strlist_ptr(&root_files, ri),
-                    strlist_item_len(&root_files, ri),
-                    &re,
-                    &mut ws,
-                    cfg,
-                    show_fn,
-                    show_ln,
-                );
-                if hits > 0 {
-                    atomic_store(&found_atomic, 1, ordering_release());
-                    if cfg.quiet {
-                        break;
-                    }
-                }
-                ri += 1;
-            }
-            re_free(re);
-        }
-        buf_flush_fd(&mut ws.out_buf, 1);
-        worker_scratch_free(ws);
+    let mut eff_threads = threads;
+    let total_work = n_dirs + (if n_rf > 0 { 1 } else { 0 });
+    if eff_threads > total_work {
+        eff_threads = total_work;
+    }
+    if eff_threads < 1 {
+        eff_threads = 1;
     }
 
-    let n_dirs = strlist_len(&top_dirs);
-    if n_dirs > 0 {
-        let mut eff_threads = threads;
-        if eff_threads > n_dirs {
-            eff_threads = n_dirs;
-        }
-        // SAFETY: Allocates a 20-slot `i64` parameter block for parallel subtree workers.
-        let ctx = unsafe { ichor_rt_alloc(20 * 8) };
-        let mut flags = 0;
-        if cfg.ignore_case { flags = flags | 1; }
-        if use_fixed { flags = flags | 2; }
-        if cfg.word_regexp { flags = flags | 4; }
-        if cfg.line_regexp { flags = flags | 8; }
-        if cfg.invert_match { flags = flags | 16; }
-        if cfg.count_mode { flags = flags | 32; }
-        if cfg.files_with_matches { flags = flags | 64; }
-        if cfg.files_without_match { flags = flags | 128; }
-        if cfg.only_matching { flags = flags | 256; }
-        if cfg.quiet { flags = flags | 512; }
-        if cfg.search_binary { flags = flags | 1024; }
-        if show_fn { flags = flags | 2048; }
-        if show_ln { flags = flags | 4096; }
+    // SAFETY: Allocates shared queue state (25 slots: q_dirs + active + q_files), root rules (8 slots), and worker ctx (24 slots).
+    let q_slots = unsafe { ichor_rt_alloc(25 * 8) };
+    // SAFETY: Allocates 8-slot read-only root rules block.
+    let rules_slots = unsafe { ichor_rt_alloc(8 * 8) };
+    // SAFETY: Allocates 24-slot worker context block.
+    let ctx = unsafe { ichor_rt_alloc(24 * 8) };
 
-        let mut extra_flags = 0;
-        if cfg.hidden { extra_flags = extra_flags | 1; }
-        if cfg.no_ignore { extra_flags = extra_flags | 2; }
+    let q_files_init = strlist_with_cap(64, 2048);
+    q_strlist_store(q_slots, &q_dirs);
+    // SAFETY: Initializes `active_workers` slot 12 to 0.
+    unsafe { ichor_rt_write_i64(q_slots, 12, 0); }
+    q_strlist_store(q_slots + ((13 * 8) as u64), &q_files_init);
 
-        // SAFETY: Writing slots 0..18 into the 20-slot allocated `ctx` buffer.
-        unsafe {
-            ichor_rt_write_u64(ctx, 0, top_dirs.data.ptr);
-            ichor_rt_write_u64(ctx, 1, top_dirs.offsets.ptr);
-            ichor_rt_write_u64(ctx, 2, top_dirs.lens.ptr);
-            ichor_rt_write_i64(ctx, 3, n_dirs);
-            ichor_rt_write_u64(ctx, 4, atomic_raw(&next_atomic));
-            ichor_rt_write_u64(ctx, 5, mutex_raw(&out_mutex));
-            ichor_rt_write_u64(ctx, 6, atomic_raw(&found_atomic));
-            ichor_rt_write_u64(ctx, 7, pat_ptr);
-            ichor_rt_write_i64(ctx, 8, pat_len);
-            ichor_rt_write_i64(ctx, 9, flags);
-            ichor_rt_write_i64(ctx, 10, cfg.max_count);
-            ichor_rt_write_i64(ctx, 11, cfg.after_context);
-            ichor_rt_write_i64(ctx, 12, cfg.before_context);
-            ichor_rt_write_u64(ctx, 13, root_ptr);
-            ichor_rt_write_i64(ctx, 14, root_len);
-            ichor_rt_write_i64(ctx, 15, if strip_ds { 1 } else { 0 });
-            ichor_rt_write_i64(ctx, 16, if files_only { 1 } else { 0 });
-            ichor_rt_write_i64(ctx, 17, extra_flags);
-            ichor_rt_write_i64(ctx, 18, cfg.max_depth);
-            ichor_rt_write_u64(ctx, 19, top_dirs.flags.ptr);
-        }
-
-        // SAFETY: `parallel_subtree_worker` has signature `fn(u64) -> i64` and `ctx` lives until join.
-        unsafe { ichor_rt_parallel_run(eff_threads, fn_addr(parallel_subtree_worker), ctx); }
-        // SAFETY: All threads joined; freeing `ctx`.
-        unsafe { ichor_rt_free(ctx); }
+    // SAFETY: Populates 8-slot read-only root rules descriptors.
+    unsafe {
+        ichor_rt_write_u64(rules_slots, 0, root_rules.data.ptr);
+        ichor_rt_write_i64(rules_slots, 1, root_rules.data.len);
+        ichor_rt_write_i64(rules_slots, 2, root_rules.pat_offs.len);
+        ichor_rt_write_u64(rules_slots, 3, root_rules.base_offs.ptr);
+        ichor_rt_write_u64(rules_slots, 4, root_rules.base_lens.ptr);
+        ichor_rt_write_u64(rules_slots, 5, root_rules.pat_offs.ptr);
+        ichor_rt_write_u64(rules_slots, 6, root_rules.pat_lens.ptr);
+        ichor_rt_write_u64(rules_slots, 7, root_rules.flags.ptr);
     }
 
+    let mut flags = 0;
+    if cfg.ignore_case { flags = flags | 1; }
+    if use_fixed { flags = flags | 2; }
+    if cfg.word_regexp { flags = flags | 4; }
+    if cfg.line_regexp { flags = flags | 8; }
+    if cfg.invert_match { flags = flags | 16; }
+    if cfg.count_mode { flags = flags | 32; }
+    if cfg.files_with_matches { flags = flags | 64; }
+    if cfg.files_without_match { flags = flags | 128; }
+    if cfg.only_matching { flags = flags | 256; }
+    if cfg.quiet { flags = flags | 512; }
+    if cfg.search_binary { flags = flags | 1024; }
+    if show_fn { flags = flags | 2048; }
+    if show_ln { flags = flags | 4096; }
+
+    let mut extra_flags = 0;
+    if cfg.hidden { extra_flags = extra_flags | 1; }
+    if cfg.no_ignore { extra_flags = extra_flags | 2; }
+
+    // SAFETY: Writing slots 0..21 into the 24-slot allocated `ctx` buffer.
+    unsafe {
+        ichor_rt_write_u64(ctx, 0, root_files.data.ptr);
+        ichor_rt_write_u64(ctx, 1, root_files.offsets.ptr);
+        ichor_rt_write_u64(ctx, 2, root_files.lens.ptr);
+        ichor_rt_write_i64(ctx, 3, n_rf);
+        ichor_rt_write_u64(ctx, 4, atomic_raw(&rf_next_atomic));
+        ichor_rt_write_u64(ctx, 5, mutex_raw(&out_mutex));
+        ichor_rt_write_u64(ctx, 6, atomic_raw(&found_atomic));
+        ichor_rt_write_u64(ctx, 7, pat_ptr);
+        ichor_rt_write_i64(ctx, 8, pat_len);
+        ichor_rt_write_i64(ctx, 9, flags);
+        ichor_rt_write_i64(ctx, 10, cfg.max_count);
+        ichor_rt_write_i64(ctx, 11, cfg.after_context);
+        ichor_rt_write_i64(ctx, 12, cfg.before_context);
+        ichor_rt_write_u64(ctx, 13, root_ptr);
+        ichor_rt_write_i64(ctx, 14, root_len);
+        ichor_rt_write_i64(ctx, 15, if strip_ds { 1 } else { 0 });
+        ichor_rt_write_i64(ctx, 16, if files_only { 1 } else { 0 });
+        ichor_rt_write_i64(ctx, 17, extra_flags);
+        ichor_rt_write_i64(ctx, 18, cfg.max_depth);
+        ichor_rt_write_u64(ctx, 19, mutex_raw(&q_mutex));
+        ichor_rt_write_u64(ctx, 20, q_slots);
+        ichor_rt_write_u64(ctx, 21, rules_slots);
+    }
+
+    // SAFETY: `parallel_subtree_worker` has signature `fn(u64) -> i64` and all buffers live until join.
+    unsafe { ichor_rt_parallel_run(eff_threads, fn_addr(parallel_subtree_worker), ctx); }
+
+    // Reload final `q_dirs` and `q_files` pointers (in case workers grew the queues) before freeing.
+    let final_q_dirs = q_strlist_load(q_slots);
+    let final_q_files = q_strlist_load(q_slots + ((13 * 8) as u64));
     let any = atomic_load(&found_atomic, ordering_acquire()) != 0;
+
+    // SAFETY: All threads joined; freeing parameter blocks.
+    unsafe {
+        ichor_rt_free(ctx);
+        ichor_rt_free(rules_slots);
+        ichor_rt_free(q_slots);
+    }
+    mutex_free(q_mutex);
     mutex_free(out_mutex);
     atomic_free(found_atomic);
-    atomic_free(next_atomic);
-    strlist_free(top_dirs);
+    atomic_free(rf_next_atomic);
+    strlist_free(final_q_files);
+    strlist_free(final_q_dirs);
     strlist_free(root_files);
+    ignore_free(root_rules);
     any
 }
 
