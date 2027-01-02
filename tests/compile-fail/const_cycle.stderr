@@ -1,0 +1,10 @@
+error[E0266]: invalid initializer for `const A`: cyclic constant definition involving `A`
+ --> $TESTS/compile-fail/const_cycle.ichor:2:16
+   |
+ 2 | const A: i64 = B; //~ ERROR: cyclic constant definition
+   |                ^
+error[E0266]: invalid initializer for `const B`: cyclic constant definition involving `B`
+ --> $TESTS/compile-fail/const_cycle.ichor:3:16
+   |
+ 3 | const B: i64 = A; //~ ERROR: cyclic constant definition
+   |                ^

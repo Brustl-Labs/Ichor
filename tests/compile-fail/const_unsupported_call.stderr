@@ -1,0 +1,5 @@
+error[E0266]: invalid initializer for `static BAD_STATIC`: unsupported expression in constant or static initializer: function or method call
+ --> $TESTS/compile-fail/const_unsupported_call.ichor:6:26
+   |
+ 6 | static BAD_STATIC: i64 = compute(); //~ ERROR: unsupported expression in constant or static initializer
+   |                          ^^^^^^^^^

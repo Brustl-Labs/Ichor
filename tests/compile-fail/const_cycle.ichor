@@ -1,0 +1,7 @@
+// Compile-fail fixture verifying cyclic const definitions are rejected.
+const A: i64 = B; //~ ERROR: cyclic constant definition
+const B: i64 = A; //~ ERROR: cyclic constant definition
+
+fn main() -> i64 {
+    return A;
+}

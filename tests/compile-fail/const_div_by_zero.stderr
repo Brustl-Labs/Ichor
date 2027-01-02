@@ -1,0 +1,5 @@
+error[E0266]: invalid initializer for `const BAD_DIV`: division or remainder by zero in constant expression
+ --> $TESTS/compile-fail/const_div_by_zero.ichor:2:22
+   |
+ 2 | const BAD_DIV: i64 = 10 / 0; //~ ERROR: division or remainder by zero
+   |                      ^^^^^^
