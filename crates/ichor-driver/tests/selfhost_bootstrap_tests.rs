@@ -2844,4 +2844,268 @@ fn main() -> i64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_selfhost_unsigned_ops_elf_and_wasm_parity() {
+    let dir = fresh_temp_dir("selfhost_unsigned_ops");
+    let stage1 = cached_stage1();
+    let src = dir.join("unsigned_ops.ichor");
+
+    fs::write(
+        &src,
+        r#"
+static mut STATIC_U8: u8 = 200;
+
+fn main() -> i64 {
+    let mut fails: i64 = 0;
+
+    // 1. u64 division, remainder, logical right shift, and ordered comparisons
+    let hi: u64 = (0 - 1) as u64;
+    let msb: u64 = (1 as u64) << 63;
+    let one: u64 = 1 as u64;
+    let two: u64 = 2 as u64;
+    let three: u64 = 3 as u64;
+
+    if (hi / two) as i64 != 9223372036854775807 { fails = fails + 1; }
+    if (msb / two) as i64 != 4611686018427387904 { fails = fails + 2; }
+    if (hi / 2) as i64 != 9223372036854775807 { fails = fails + 4; }
+    if (hi % three) as i64 != 0 { fails = fails + 8; }
+    if (msb % three) as i64 != 2 { fails = fails + 16; }
+
+    let sh1: i64 = 1;
+    let sh63: i64 = 63;
+    if (hi >> sh1) as i64 != 9223372036854775807 { fails = fails + 32; }
+    if (msb >> sh63) as i64 != 1 { fails = fails + 64; }
+
+    if !(hi > one) { fails = fails + 128; }
+    if !(one < hi) { fails = fails + 256; }
+    if !(hi >= msb) { fails = fails + 512; }
+    if !(msb <= hi) { fails = fails + 1024; }
+    if hi < one { fails = fails + 2048; }
+    if one > hi { fails = fails + 4096; }
+    if !(hi > 1) { fails = fails + 8192; }
+    if !(1 < hi) { fails = fails + 16384; }
+
+    // 2. Local u64 and u8 compound >>= and /=
+    let mut loc_u64: u64 = msb;
+    loc_u64 >>= 1;
+    if loc_u64 as i64 != 4611686018427387904 { fails = fails + 32768; }
+    loc_u64 /= 2;
+    if loc_u64 as i64 != 2305843009213693952 { fails = fails + 65536; }
+
+    let mut loc_u8: u8 = 200 as u8;
+    if (loc_u8 / (2 as u8)) as i64 != 100 { fails = fails + 131072; }
+    if (loc_u8 % (7 as u8)) as i64 != 4 { fails = fails + 262144; }
+    if (loc_u8 >> 1) as i64 != 100 { fails = fails + 524288; }
+    if !(loc_u8 > (100 as u8)) { fails = fails + 1048576; }
+    loc_u8 >>= 1;
+    if loc_u8 as i64 != 100 { fails = fails + 2097152; }
+    loc_u8 /= 2;
+    if loc_u8 as i64 != 50 { fails = fails + 4194304; }
+
+    // 3. *mut u8 compound >>= and /= and %=
+    let mut b_shr: u8 = 200 as u8;
+    let mut p_shr: *mut u8 = &mut b_shr as *mut u8;
+    // SAFETY: p_shr points to live local b_shr within this function.
+    unsafe {
+        *p_shr >>= 1;
+        if (*p_shr) as i64 != 100 { fails = fails + 8388608; }
+    }
+
+    let mut b_div: u8 = 200 as u8;
+    let mut p_div: *mut u8 = &mut b_div as *mut u8;
+    // SAFETY: p_div points to live local b_div within this function.
+    unsafe {
+        *p_div /= 2;
+        if (*p_div) as i64 != 100 { fails = fails + 16777216; }
+    }
+
+    let mut b_rem: u8 = 250 as u8;
+    let mut p_rem: *mut u8 = &mut b_rem as *mut u8;
+    // SAFETY: p_rem points to live local b_rem within this function.
+    unsafe {
+        *p_rem %= 7;
+        if (*p_rem) as i64 != 5 { fails = fails + 33554432; }
+    }
+
+    // 4. static mut u8 compound >>= and /=
+    // SAFETY: Single-threaded test accessing module-local static mut.
+    unsafe {
+        STATIC_U8 >>= 1;
+        if STATIC_U8 as i64 != 100 { fails = fails + 67108864; }
+        STATIC_U8 /= 2;
+        if STATIC_U8 as i64 != 50 { fails = fails + 134217728; }
+    }
+
+    // 5. Signed i64 and *mut i8 sanity checks (signed ops stay signed, including i64 >> u64)
+    let neg8: i64 = -8;
+    let neg7: i64 = -7;
+    let neg1: i64 = -1;
+    if neg8 / 2 != -4 { fails = fails + 268435456; }
+    if neg7 % 3 != -1 { fails = fails + 536870912; }
+    if (neg8 >> one) != -4 { fails = fails + 1073741824; }
+    if !(neg1 < 1) { fails = fails + 2147483648; }
+    if neg1 > 1 { fails = fails + 4294967296; }
+
+    let mut s_val: i8 = -40 as i8;
+    let mut ps: *mut i8 = &mut s_val as *mut i8;
+    // SAFETY: ps points to live local s_val within this function.
+    unsafe {
+        *ps >>= 1;
+        if (*ps) as i64 != -20 { fails = fails + 8589934592; }
+        *ps /= 2;
+        if (*ps) as i64 != -10 { fails = fails + 17179869184; }
+    }
+
+    println_i64(fails);
+    return fails;
+}
+"#,
+    )
+    .expect("write unsigned_ops.ichor");
+
+    for opt in ["--opt=0", "--opt=2"] {
+        let tag = if opt == "--opt=0" { "o0" } else { "o2" };
+
+        // 1. C backend
+        let c_bin = dir.join(format!("unsigned_c_{tag}"));
+        let cb = Command::new(stage1)
+            .args(["build", "--backend=c", opt])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&c_bin)
+            .output_retry()
+            .expect("stage1 build C unsigned_ops");
+        assert!(
+            cb.status.success(),
+            "Stage 1 C build ({opt}) failed:\n{}",
+            String::from_utf8_lossy(&cb.stderr)
+        );
+        let crun = Command::new(&c_bin).output_retry().expect("run C unsigned_ops");
+        assert!(
+            crun.status.success(),
+            "C run ({opt}) failed with {:?}, stdout={}, stderr={}",
+            crun.status.code(),
+            String::from_utf8_lossy(&crun.stdout),
+            String::from_utf8_lossy(&crun.stderr)
+        );
+        let expected_stdout = String::from_utf8_lossy(&crun.stdout).to_string();
+        assert_eq!(expected_stdout, "0\n", "C ({opt}) reported failures: {expected_stdout}");
+
+        // 2. Native ELF64 backend
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let elf_bin = dir.join(format!("unsigned_elf_{tag}"));
+            let eb = Command::new(stage1)
+                .args(["build", "--backend=native", opt])
+                .arg(&src)
+                .args(["-o"])
+                .arg(&elf_bin)
+                .output_retry()
+                .expect("stage1 build ELF64 unsigned_ops");
+            assert!(
+                eb.status.success(),
+                "Stage 1 ELF64 build ({opt}) failed:\n{}",
+                String::from_utf8_lossy(&eb.stderr)
+            );
+            let erun = Command::new(&elf_bin).output_retry().expect("run ELF64 unsigned_ops");
+            assert!(
+                erun.status.success(),
+                "ELF64 run ({opt}) failed with {:?}, stdout={}, stderr={}",
+                erun.status.code(),
+                String::from_utf8_lossy(&erun.stdout),
+                String::from_utf8_lossy(&erun.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&erun.stdout),
+                expected_stdout,
+                "ELF64 ({opt}) output must match C reference"
+            );
+        }
+
+        // 3. WebAssembly backend (--emit=wasm)
+        let wasm_bin = dir.join(format!("unsigned_{tag}.wasm"));
+        let wb = Command::new(stage1)
+            .args(["build", "--emit=wasm", opt])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&wasm_bin)
+            .output_retry()
+            .expect("stage1 build Wasm unsigned_ops");
+        assert!(
+            wb.status.success(),
+            "Stage 1 Wasm build ({opt}) failed:\n{}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let wbytes = fs::read(&wasm_bin).expect("read unsigned wasm");
+        assert!(wbytes.starts_with(b"\0asm\x01\0\0\0"), "invalid wasm header");
+
+        if let Ok(node_check) = Command::new("node").arg("--version").output() {
+            if node_check.status.success() {
+                let wasm_path_js = serde_json_escape(&wasm_bin.display().to_string());
+                let wasi_script = format!(
+                    r#"const fs=require('fs');
+const b=fs.readFileSync({wasm_path_js});
+if(!WebAssembly.validate(b))process.exit(2);
+(async()=>{{
+  let WASI=null;
+  try{{({{WASI}}=require('node:wasi'));}}catch{{}}
+  if(WASI){{
+    const wasi=new WASI({{version:'preview1',returnOnExit:true}});
+    const imports=typeof wasi.getImportObject==='function'?wasi.getImportObject():{{wasi_snapshot_preview1:wasi.wasiImport}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    wasi.start(instance);
+  }}else{{
+    let mem=null;
+    const imports={{wasi_snapshot_preview1:{{fd_write:(fd,iovs,iovs_len,nwritten)=>{{
+      const dv=new DataView(mem.buffer);
+      let total=0;
+      for(let i=0;i<iovs_len;i++){{
+        const ptr=dv.getUint32(iovs+i*8,true);
+        const len=dv.getUint32(iovs+i*8+4,true);
+        const bytes=new Uint8Array(mem.buffer,ptr,len);
+        if(fd===1)fs.writeSync(1,bytes);
+        else if(fd===2)fs.writeSync(2,bytes);
+        total+=len;
+      }}
+      dv.setUint32(nwritten,total,true);
+      return 0;
+    }}}}}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    mem=instance.exports.memory;
+    if(!mem||typeof instance.exports._start!=='function')process.exit(3);
+    instance.exports._start();
+  }}
+}})().catch(e=>{{console.error(e);process.exit(4);}});"#
+                );
+                let mut wrun = Command::new("node")
+                    .args(["-e", &wasi_script])
+                    .output()
+                    .expect("run unsigned Wasm under WASI");
+                if !wrun.status.success() {
+                    if let Ok(retry) = Command::new("node")
+                        .args(["--experimental-wasi-unstable-preview1", "-e", &wasi_script])
+                        .output()
+                    {
+                        wrun = retry;
+                    }
+                }
+                assert!(
+                    wrun.status.success(),
+                    "Wasm ({opt}) WASI run failed ({:?}):\nstdout={}\nstderr={}",
+                    wrun.status.code(),
+                    String::from_utf8_lossy(&wrun.stdout),
+                    String::from_utf8_lossy(&wrun.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&wrun.stdout),
+                    expected_stdout,
+                    "Wasm ({opt}) output must match C reference"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 

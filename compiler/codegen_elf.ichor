@@ -345,7 +345,7 @@ fn elf_emit_extern_stub(b: &mut ByteBuf, ir: &IrModule, eidx: i64) -> i64 {
     return off;
 }
 
-fn elf_emit_binop(b: &mut ByteBuf, op: i64) {
+fn elf_emit_binop(b: &mut ByteBuf, op: i64, is_signed: i64) {
     if op == ir_bin_add() {
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 1); bb_push_byte(&mut *b, 200); // add rax, rcx
     } else if op == ir_bin_sub() {
@@ -353,11 +353,21 @@ fn elf_emit_binop(b: &mut ByteBuf, op: i64) {
     } else if op == ir_bin_mul() {
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 175); bb_push_byte(&mut *b, 193); // imul rax, rcx
     } else if op == ir_bin_div() {
-        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
-        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+        if is_signed != 0 {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+        } else {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 49); bb_push_byte(&mut *b, 210); // xor rdx, rdx
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 241); // div rcx
+        }
     } else if op == ir_bin_rem() {
-        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
-        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+        if is_signed != 0 {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+        } else {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 49); bb_push_byte(&mut *b, 210); // xor rdx, rdx
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 241); // div rcx
+        }
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 208); // mov rax, rdx
     } else if op == ir_bin_bitand() {
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 33); bb_push_byte(&mut *b, 200); // and rax, rcx
@@ -368,17 +378,30 @@ fn elf_emit_binop(b: &mut ByteBuf, op: i64) {
     } else if op == ir_bin_shl() {
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 224); // shl rax, cl
     } else if op == ir_bin_shr() {
-        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 248); // sar rax, cl
+        if is_signed != 0 {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 248); // sar rax, cl
+        } else {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 232); // shr rax, cl
+        }
     } else {
         // Comparison: cmp rax, rcx; setCC al; movzx rax, al
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 57); bb_push_byte(&mut *b, 200); // cmp rax, rcx
         bb_push_byte(&mut *b, 15);
         if op == ir_bin_eq() { bb_push_byte(&mut *b, 148); }      // sete
         else if op == ir_bin_ne() { bb_push_byte(&mut *b, 149); } // setne
-        else if op == ir_bin_lt() { bb_push_byte(&mut *b, 156); } // setl
-        else if op == ir_bin_le() { bb_push_byte(&mut *b, 158); } // setle
-        else if op == ir_bin_gt() { bb_push_byte(&mut *b, 159); } // setg
-        else { bb_push_byte(&mut *b, 157); }                      // setge
+        else if op == ir_bin_lt() {
+            if is_signed != 0 { bb_push_byte(&mut *b, 156); }     // setl
+            else { bb_push_byte(&mut *b, 146); }                  // setb
+        } else if op == ir_bin_le() {
+            if is_signed != 0 { bb_push_byte(&mut *b, 158); }     // setle
+            else { bb_push_byte(&mut *b, 150); }                  // setbe
+        } else if op == ir_bin_gt() {
+            if is_signed != 0 { bb_push_byte(&mut *b, 159); }     // setg
+            else { bb_push_byte(&mut *b, 151); }                  // seta
+        } else {
+            if is_signed != 0 { bb_push_byte(&mut *b, 157); }     // setge
+            else { bb_push_byte(&mut *b, 147); }                  // setae
+        }
         bb_push_byte(&mut *b, 192);
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 182); bb_push_byte(&mut *b, 192);
     }
@@ -517,7 +540,8 @@ fn elf_emit_expr(b: &mut ByteBuf, c: &mut ElfCtx, ir: &IrModule, ex_id: i64) {
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax (rhs)
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 4); bb_push_byte(&mut *b, 36);    // mov rax, [rsp] (lhs)
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 196); bb_push_byte(&mut *b, 16);  // add rsp, 16
-        elf_emit_binop(&mut *b, a);
+        let is_signed = ir_binop_is_signed(a, ir_ex_ty(ir, b_arg), ir_ex_ty(ir, c_arg));
+        elf_emit_binop(&mut *b, a, is_signed);
     } else if kind == ir_ex_if() {
         elf_emit_expr(&mut *b, &mut *c, ir, a);
         bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
@@ -599,21 +623,24 @@ fn elf_emit_block(b: &mut ByteBuf, c: &mut ElfCtx, ir: &IrModule, blk_id: i64) {
                 elf_emit_expr(&mut *b, &mut *c, ir, sb);
                 bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax
                 elf_emit_load_local(&mut *b, &*c, ir, sa);
-                elf_emit_binop(&mut *b, sc);
+                let is_signed = ir_ty_is_signed(ir_local_ty(ir, c.cur_fn, sa));
+                elf_emit_binop(&mut *b, sc, is_signed);
             }
             elf_emit_store_local(&mut *b, &*c, ir, sa);
         } else if sk == ir_st_store() {
-            // sa = addr_ex, sb = val_ex, sc = byte_size, sd = compound_op
+            // sa = addr_ex, sb = val_ex, sc = byte_size, sd = packed(compound_op, is_signed)
+            let cop = ir_store_compound_op(sd);
+            let is_signed = ir_store_is_signed(sd);
             elf_emit_expr(&mut *b, &mut *c, ir, sa);
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 236); bb_push_byte(&mut *b, 16); // sub rsp, 16
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 4); bb_push_byte(&mut *b, 36);    // mov [rsp], rax
             elf_emit_expr(&mut *b, &mut *c, ir, sb);
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 20); bb_push_byte(&mut *b, 36);   // mov rdx, [rsp]
-            if sd != 0 {
+            if cop != 0 {
                 bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax (rhs)
-                elf_emit_load_from_reg(&mut *b, 1, sc, 1); // load [rdx] -> rax
-                elf_emit_binop(&mut *b, sd);
-                bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 20); bb_push_byte(&mut *b, 36); // mov rdx, [rsp] (reload after cqo/idiv)
+                elf_emit_load_from_reg(&mut *b, 1, sc, is_signed); // load [rdx] -> rax
+                elf_emit_binop(&mut *b, cop, is_signed);
+                bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 20); bb_push_byte(&mut *b, 36); // mov rdx, [rsp] (reload after div/idiv)
             }
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 196); bb_push_byte(&mut *b, 16);  // add rsp, 16
             elf_emit_store_to_rdx(&mut *b, sc);
