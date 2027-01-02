@@ -131,6 +131,21 @@ Ichor includes an in-house host-language property testing harness (`crates/ichor
 
 ## Benchmarks
 
+### Latest Verified Results (`main`)
+
+- **General Ichor Benchmark Suite (`ichor-bench-runner` vs `rustc` & `anomalyco/blood` `0.0.30`)**:
+  - **`Ichor / Rust`**: **`0.9744x`** (**1.026x faster than Rust**)
+  - **`Ichor / Blood 0.0.30`**: **`0.8975x`** (**1.114x faster than Blood 0.0.30**)
+  - **Parity**: **13/13** apples-to-apples stdout & checksum parity PASS across `benchmarks/workloads/` (CI regression baseline tracked in [`benchmarks/baseline.json`](benchmarks/baseline.json)).
+- **Real-World Application Benchmark ([`apps/igrep`](apps/igrep/README.md) vs `bgrep 0.1.10` & `ripgrep 14.1.0`)**:
+  - **Speedup vs `bgrep 0.1.10`**: **1.12x** geometric mean speedup, winning **7/7** repository search workloads with 100% exact sorted-output & exit-code parity.
+  - **Speedup vs `ripgrep 14.1.0`**: **1.8x–2.8x faster** across all 7 workloads.
+  - **Binary size**: **183.7 KiB** native binary (**19.5x smaller** than `bgrep 0.1.10`'s `3.50 MiB`).
+  - See [`apps/igrep/README.md`](apps/igrep/README.md) for the full 7-workload breakdown, or reproduce locally with:
+    ```bash
+    python3 benchmarks/bench_igrep.py --samples 35 --warmup 5 --include-rg
+    ```
+
 ### Rust Runtime Benchmark Runner (Ichor vs Rust & Blood)
 
 Run the self-contained Rust CLI benchmark runner (`benchmarks/runner`) to compile and time paired `.ichor`, Rust (`-C opt-level=3 -C target-cpu=native`), and `anomalyco/blood` workloads under `benchmarks/workloads/`, verify deterministic stdout checksum parity, print a comparison table, and export a versioned JSON report:

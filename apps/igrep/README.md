@@ -4,9 +4,9 @@
 
 ## Highlights
 
-- **Single tiny native binary**: **175.5 KiB** (`ichor build apps/igrep --release`) — **20.4x smaller** than `bgrep 0.1.10` (3.50 MiB).
+- **Single tiny native binary**: **183.7 KiB** (`ichor build apps/igrep --release`) — **19.5x smaller** than `bgrep 0.1.10` (3.50 MiB).
 - **100% exact output & exit-code parity** with `bgrep 0.1.10` across all benchmarked repository workloads.
-- **Fast multicore search**: Beats `ripgrep 14.1.0` across all 7 workloads on the Ichor repository (1.3x–2.7x faster) and is competitive with / faster than `bgrep 0.1.10` (1.34x faster on `--files`, 1.03x on `-l`, 0.96x on common literals, 0.93x geometric mean across all 7 workloads).
+- **Fast multicore search**: Wins **7/7** workloads against `bgrep 0.1.10` (**1.12x geometric mean speedup**, up to **1.36x** on `--files` and **1.18x** on `-l`) and beats `ripgrep 14.1.0` by **1.8x–2.8x** across all 7 workloads on the Ichor repository.
 
 ## Building & Running
 
@@ -35,11 +35,11 @@ ichor build apps/igrep --release -o /tmp/igrep
 | `walker.ichor` | Recursive directory walker + level-2 balanced fused parallel walk-and-search |
 | `gitignore.ichor` | Hierarchical `.gitignore`, `.ignore`, and `.git/info/exclude` matcher with O(1) literal and `*.ext` fast paths |
 | `glob.ichor` | Glob matcher (`*`, `**`, `?`, `[...]`, `{a,b}`) and built-in file-type registry (`-t`/`-T`) |
-| `regex.ichor` | Pure-Ichor Thompson NFA regex compiler & matcher with literal & prefix-prefilter extraction |
-| `search.ichor` | Zero-per-line-allocation buffer scanner (`memmem`/`memmem_ci` whole-buffer scan, binary NUL check, context lines, `-o`, `--json`) |
-| `buf.ichor` | Growable byte buffers, `I64Vec`, `StrList` (with in-place quicksort), and JSON escaping helpers |
+| `regex.ichor` | Pure-Ichor Thompson NFA regex compiler & matcher with literal-prefix boundary analysis, deterministic anchored suffix fast-path, and O(1) state-vector swapping |
+| `search.ichor` | Zero-per-line-allocation buffer scanner (`memmem`/`memmem_ci` whole-buffer scan, lazy `memrchr` line-start lookup, fstat-free single-`read()` fast path for files `< 256 KiB`, binary NUL check, context lines, `-o`, `--json`) |
+| `buf.ichor` | Growable byte buffers, `I64Vec`, `StrList` (with in-place quicksort), and inline integer/JSON formatting helpers |
 
-Minimal POSIX/C11 helpers were added to `runtime/ichor_rt.c` and exposed via `std/sys/ffi.ichor`: directory iteration (`ichor_rt_dir_open`/`next`/`close`), path metadata (`ichor_rt_is_dir`, `ichor_rt_is_symlink`, `ichor_rt_isatty`), byte/substring scanning (`ichor_rt_memchr`, `ichor_rt_memrchr`, `ichor_rt_memcmp`, `ichor_rt_memmem`, `ichor_rt_memmem_ci`, `ichor_rt_count_byte`), and a lightweight POSIX `pthread` worker runner (`ichor_rt_parallel_run`).
+Minimal POSIX/C11 helpers were added to `runtime/ichor_rt.c` and exposed via `std/sys/ffi.ichor`: directory iteration (`ichor_rt_dir_open`/`next`/`close`), path metadata (`ichor_rt_is_dir`, `ichor_rt_is_symlink`, `ichor_rt_isatty`), portable SIMD (`AVX2`/`SSE2`/`NEON`) + 64-bit SWAR byte/substring scanners (`ichor_rt_memchr`, `ichor_rt_memrchr`, `ichor_rt_memcmp`, `ichor_rt_memmem`, `ichor_rt_memmem_ci`, `ichor_rt_count_byte`), and a lightweight POSIX `pthread` worker runner (`ichor_rt_parallel_run`).
 
 ## Supported CLI Flags
 
@@ -69,20 +69,21 @@ The harness automatically downloads the official `bgrep 0.1.10` binary from `htt
 ### Measured Results
 
 - **Host**: `Linux x86_64` (4 logical CPUs, AVX2)
-- **Corpus**: `/app/Ichor` (862 searchable files, 9.23 MiB)
-- **igrep**: `igrep 0.1.0 (Ichor)` — **175.5 KiB** (`179,664` bytes)
+- **Corpus**: `/app/Ichor` (863 searchable files, 9.27 MiB)
+- **igrep**: `igrep 0.1.0 (Ichor)` — **183.7 KiB** (`188,120` bytes)
 - **bgrep**: `0.1.10` (`linux-x64`, AVX2) — **3.50 MiB** (`3,671,080` bytes, SHA-256 `b477dbabfda82428...`)
 - **rg (reference)**: `ripgrep 14.1.0`
+- **Protocol**: 5 warmups + 35 ABBA-interleaved wall-clock samples; 100% exact sorted-output & exit-code parity verified on every workload.
 
 | Workload | Lines | Parity | `igrep` med (IQR / p95) | `bgrep 0.1.10` med (IQR / p95) | `igrep` vs `bgrep` | `rg` med |
 | --- | ---: | :---: | ---: | ---: | ---: | ---: |
-| File enumeration (`--files .`) | 862 | exact | 4.77 ms (0.23 / 5.19) | 6.38 ms (0.65 / 6.89) | **1.34x** | 12.98 ms |
-| Common literal (`-F 'fn ' .`) | 8516 | exact | 10.23 ms (0.89 / 10.87) | 9.83 ms (0.99 / 11.56) | **0.96x** | 18.37 ms |
-| Rare literal (`-F 'ichor_rt_memmem' .`) | 14 | exact | 10.93 ms (1.37 / 11.99) | 9.84 ms (1.57 / 11.94) | **0.90x** | 16.82 ms |
-| Case-insensitive literal (`-F -i 'capability' .`) | 385 | exact | 12.99 ms (1.00 / 14.20) | 9.24 ms (0.96 / 11.00) | **0.71x** | 16.92 ms |
-| Regex (`'fn [a-z_]+\(' .`) | 7321 | exact | 13.71 ms (0.68 / 16.83) | 10.04 ms (1.21 / 11.27) | **0.73x** | 18.44 ms |
-| Count per file (`-F -c 'unsafe' .`) | 160 | exact | 10.04 ms (0.51 / 10.76) | 9.42 ms (0.69 / 10.29) | **0.94x** | 16.22 ms |
-| Matching files (`-F -l 'unsafe' .`) | 160 | exact | 10.11 ms (1.03 / 11.43) | 10.45 ms (0.87 / 11.45) | **1.03x** | 16.86 ms |
+| File enumeration (`--files .`) | 863 | exact | 4.39 ms (0.53 / 5.09) | 5.97 ms (0.34 / 7.16) | **1.36x** | 12.21 ms |
+| Common literal (`-F 'fn ' .`) | 8526 | exact | 8.73 ms (0.59 / 9.94) | 9.26 ms (0.88 / 10.18) | **1.06x** | 17.75 ms |
+| Rare literal (`-F 'ichor_rt_memmem' .`) | 16 | exact | 7.91 ms (0.36 / 8.46) | 8.34 ms (0.82 / 10.21) | **1.06x** | 14.19 ms |
+| Case-insensitive literal (`-F -i 'capability' .`) | 387 | exact | 8.28 ms (0.94 / 8.93) | 8.81 ms (0.95 / 10.44) | **1.06x** | 16.03 ms |
+| Regex (`'fn [a-z_]+\(' .`) | 7328 | exact | 8.48 ms (0.35 / 9.07) | 9.32 ms (1.26 / 10.86) | **1.10x** | 16.55 ms |
+| Count per file (`-F -c 'unsafe' .`) | 161 | exact | 7.98 ms (0.38 / 8.60) | 8.63 ms (0.82 / 10.02) | **1.08x** | 14.77 ms |
+| Matching files (`-F -l 'unsafe' .`) | 161 | exact | 8.04 ms (0.88 / 10.12) | 9.48 ms (1.00 / 11.11) | **1.18x** | 14.65 ms |
 
-- **Geometric mean speedup (`igrep` vs `bgrep 0.1.10`)**: **0.93x**
-- **Binary size ratio (`bgrep / igrep`)**: **20.4x smaller** (`175.5 KiB` vs `3.50 MiB`)
+- **Geometric mean speedup (`igrep` vs `bgrep 0.1.10`)**: **1.12x** (winning **7/7** workloads; **1.8x–2.8x faster** than `ripgrep 14.1.0`)
+- **Binary size ratio (`bgrep / igrep`)**: **19.5x smaller** (`183.7 KiB` vs `3.50 MiB`)
