@@ -579,7 +579,62 @@ fn test_tls_suite() -> i64 {
         mode += 1;
     }
 
-    // 7. Stale TlsConfig handle reuse after tls_config_free must return error
+    // 7. Regression (Issue #174): failed handshake on the current OS thread must NOT poison
+    // subsequent TLS handshake/read/clean-EOF on the same thread via stale OpenSSL ERR queue.
+    let mut poison_untrusted = tls_config_client();
+    if !tls_config_is_ok(&poison_untrusted) {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 315;
+    }
+    let poison_srv_res = sync_atomic_create(0);
+    let poison_srv_arg = TlsTestArg {
+        fd: listener.fd,
+        port: port,
+        cfg_handle: srv_cfg.handle,
+        flag: 1,
+        out_atom: poison_srv_res,
+    };
+    let mut poison_ok = 0;
+    scope {
+        spawn_scoped(tls_reject_server_task, &rej1_srv);
+        // Step 7a: deliberately fail cert verification on main thread (pushes OpenSSL ERR entry)
+        let bad_tcp = tcp_connect_loopback(port);
+        if tcp_stream_is_ok(&bad_tcp) {
+            let _ = tcp_set_timeout_ms(&bad_tcp, 5000);
+            let bad_sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+            let mut bad_tls = tls_connect(bad_tcp, &poison_untrusted, &bad_sni);
+            if !tls_stream_is_ok(&bad_tls) && bad_tls.err < 0 {
+                poison_ok = 1;
+            }
+            tls_stream_close(&mut bad_tls);
+        }
+    }
+    tls_config_free(&mut poison_untrusted);
+    if poison_ok != 1 {
+        sync_atomic_destroy(poison_srv_res);
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 316;
+    }
+    let mut follow_rc = 0;
+    scope {
+        spawn_scoped(tls_eof_server_task, &poison_srv_arg);
+        // Step 7b: immediately perform a healthy sync TLS handshake + read + clean EOF on the same thread
+        follow_rc = tls_eof_client_sync(port, &cli_cfg, 1);
+    }
+    let poison_sr = sync_atomic_load(poison_srv_res, ordering_acquire());
+    sync_atomic_destroy(poison_srv_res);
+    if poison_sr != 1 || follow_rc != 1 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 317;
+    }
+
+    // 8. Stale TlsConfig handle reuse after tls_config_free must return error
     let stale_handle = srv_cfg.handle;
     if tls_config_free(&mut srv_cfg) != 0 {
         tcp_listener_close(&mut listener);
