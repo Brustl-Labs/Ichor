@@ -890,24 +890,7 @@ pub fn generate_c_cgus_with_opt(
     }
     hdr.push('\n');
 
-    // Emit definitions of small cross-CGU `static inline` helpers in the shared header
-    if !header_inline_indices.is_empty() {
-        for (idx, func) in mir.functions.iter().enumerate() {
-            if header_inline_indices.contains(&idx) {
-                hdr.push_str("static inline ");
-                emit_fn_body(
-                    &mut hdr,
-                    func,
-                    &struct_map,
-                    &extern_names,
-                    &fn_param_tys,
-                    overflow_checks,
-                );
-            }
-        }
-    }
-
-    // Emit typed pthread trampolines in the shared header
+    // Emit typed pthread trampolines in the shared header (before static inline helpers that may reference them)
     let mut emitted_tramps: HashSet<String> = HashSet::new();
     let mut emitted_poll_tramps: HashSet<String> = HashSet::new();
     for func in &mir.functions {
@@ -984,6 +967,23 @@ pub fn generate_c_cgus_with_opt(
                         }
                     }
                 }
+            }
+        }
+    }
+    // Emit definitions of small cross-CGU `static inline` helpers after trampolines so
+    // helpers that reference `__ichor_tramp_*` or `__ichor_poll_tramp_*` compile cleanly.
+    if !header_inline_indices.is_empty() {
+        for (idx, func) in mir.functions.iter().enumerate() {
+            if header_inline_indices.contains(&idx) {
+                hdr.push_str("static inline ");
+                emit_fn_body(
+                    &mut hdr,
+                    func,
+                    &struct_map,
+                    &extern_names,
+                    &fn_param_tys,
+                    overflow_checks,
+                );
             }
         }
     }
@@ -3703,5 +3703,42 @@ mod tests {
                 "static inline helper `step_1` must not be duplicated in CGU .c files"
             );
         }
+    }
+
+    #[test]
+    fn multi_cgu_release_emits_poll_trampolines_before_static_inline_helpers() {
+        let mut mir = make_multi_fn_c_mir();
+        // Have small helper `step_1` reference an async poll trampoline.
+        if let Some(step1) = mir.functions.iter_mut().find(|f| f.name == "step_1") {
+            let tmp = step1.locals.len();
+            step1.locals.push(LocalDecl {
+                id: tmp,
+                name: "_tramp".to_string(),
+                ty: Type::U64,
+                alias: Default::default(),
+            });
+            step1.blocks[0].stmts.insert(
+                0,
+                MirStmt::Call {
+                    dest: Some(tmp),
+                    callee: "__ichor_fn_addr___poll_worker".to_string(),
+                    args: vec![],
+                },
+            );
+        }
+
+        let out = generate_c_cgus_with_opt(&mir, false, Some(3), "shared_opt.h", true);
+        let tramp_pos = out
+            .common_header
+            .find("static __attribute__((unused)) int64_t __ichor_poll_tramp_worker(")
+            .expect("poll trampoline must be emitted in common.h");
+        let helper_pos = out
+            .common_header
+            .find("static inline int64_t ichor_fn_step_1(int64_t _l1) {")
+            .expect("small helper `step_1` must be emitted static inline in common.h");
+        assert!(
+            tramp_pos < helper_pos,
+            "poll trampoline must appear before static inline helper definition in common.h"
+        );
     }
 }
