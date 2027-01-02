@@ -61,6 +61,25 @@ impl DomTree {
             };
         }
 
+        if num_blocks == 1 {
+            let has_self_loop = succs.first().is_some_and(|s| s.contains(&0));
+            let clean_succs = if has_self_loop { vec![vec![0]] } else { vec![Vec::new()] };
+            let preds = clean_succs.clone();
+            return Self {
+                num_blocks: 1,
+                preds,
+                succs: clean_succs,
+                reachable: vec![true],
+                rpo: vec![0],
+                rpo_index: vec![Some(0)],
+                idom: vec![None],
+                dom_children: vec![Vec::new()],
+                dom_in: vec![1],
+                dom_out: vec![2],
+                frontiers: vec![Vec::new()],
+            };
+        }
+
         // Deduplicate successors and build predecessor lists.
         let mut clean_succs = vec![Vec::new(); num_blocks];
         let mut preds = vec![Vec::new(); num_blocks];

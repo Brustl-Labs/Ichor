@@ -876,159 +876,274 @@ pub(crate) fn load_program_with_imports(
     timings: &mut PhaseTimings,
 ) -> Result<LoadedProgram, Vec<Diagnostic>> {
     let trusted_std_root = locate_trusted_std_dir();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut active_stack: HashSet<PathBuf> = HashSet::new();
-    let mut merged_items: Vec<Item> = Vec::new();
-    let mut merged_origins: Vec<ItemOrigin> = Vec::new();
-    let mut next_module_id: u32 = 0;
-    let mut module_fingerprints: Vec<(String, Fingerprint)> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
+    struct ParsedModule {
+        file_str: String,
+        is_std: bool,
+        source_fp: Fingerprint,
+        own_items: Vec<Item>,
+        // (dep_canonical_path, loaded_via_mod, mod_name)
+        deps: Vec<(PathBuf, bool, Option<String>)>,
+    }
+
+    fn parse_single_file(
         file_path: &Path,
-        trusted_std_root: Option<&Path>,
-        loaded_via_mod: bool,
-        mod_name: Option<String>,
-        include_tests: bool,
-        graph: Option<&PackageGraph>,
-        visited: &mut HashSet<PathBuf>,
-        active_stack: &mut HashSet<PathBuf>,
-        merged_items: &mut Vec<Item>,
-        merged_origins: &mut Vec<ItemOrigin>,
-        next_module_id: &mut u32,
-        module_fingerprints: &mut Vec<(String, Fingerprint)>,
-        timings: &mut PhaseTimings,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-        if visited.contains(&canonical) {
-            return Ok(());
-        }
-        let is_std = is_trusted_std_file(file_path, trusted_std_root);
+        mod_id: ichor_ast::ModuleId,
+    ) -> Result<(Fingerprint, Program, u128, u128), Vec<Diagnostic>> {
         let file_str = file_path.display().to_string();
-        if active_stack.contains(&canonical) {
-            return Err(vec![Diagnostic::error(
-                "E0122",
-                format!("circular module import involving `{}`", file_path.display()),
-                Span::dummy(),
-            )
-            .with_file(&file_str)]);
-        }
-        active_stack.insert(canonical.clone());
-
         let source = load_source_file(file_path).map_err(|e| {
             vec![Diagnostic::error("E0123", e, Span::dummy()).with_file(&file_str)]
         })?;
         let source_fp = fingerprint_bytes(source.as_bytes());
 
-        let t = Instant::now();
+        let t_lex = Instant::now();
         let tokens = ichor_lexer::lex(&source).map_err(|diags| {
             diags
                 .into_iter()
                 .map(|d| d.with_file(&file_str))
                 .collect::<Vec<_>>()
         })?;
-        timings.lex_us += t.elapsed().as_micros();
+        let lex_us = t_lex.elapsed().as_micros();
 
-        let t = Instant::now();
-        let mod_id = ichor_ast::ModuleId(*next_module_id);
-        *next_module_id = next_module_id.wrapping_add(1);
+        let t_parse = Instant::now();
         let prog = ichor_parser::parse_with_module_id(&tokens, mod_id).map_err(|diags| {
             diags
                 .into_iter()
                 .map(|d| d.with_file(&file_str))
                 .collect::<Vec<_>>()
         })?;
-        timings.parse_us += t.elapsed().as_micros();
+        let parse_us = t_parse.elapsed().as_micros();
 
-        // First recursively load all imported modules and `mod` declarations
-        let mut own_items = Vec::new();
-        for item in prog.items {
-            match item {
-                Item::Import(imp) => {
-                    if !include_tests && imp.is_test_only() {
-                        continue;
+        Ok((source_fp, prog, lex_us, parse_us))
+    }
+
+    let entry_canonical =
+        std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    seen_canon.insert(entry_canonical.clone());
+    let mut frontier: Vec<(PathBuf, PathBuf)> =
+        vec![(entry_path.to_path_buf(), entry_canonical.clone())];
+    let mut parsed_modules: HashMap<PathBuf, ParsedModule> = HashMap::new();
+    let mut next_module_id: u32 = 0;
+
+    // Phase 1: Wave-based parallel file read, lex, and parse.
+    while !frontier.is_empty() {
+        let wave_with_ids: Vec<(PathBuf, PathBuf, ichor_ast::ModuleId)> = frontier
+            .into_iter()
+            .map(|(fp, canon)| {
+                let mid = ichor_ast::ModuleId(next_module_id);
+                next_module_id = next_module_id.wrapping_add(1);
+                (fp, canon, mid)
+            })
+            .collect();
+
+        let wave_results = if wave_with_ids.len() > 1 {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(wave_with_ids.len());
+            if num_threads <= 1 {
+                wave_with_ids
+                    .into_iter()
+                    .map(|(fp, canon, mid)| {
+                        let r = parse_single_file(&fp, mid);
+                        (fp, canon, r)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let wave_start = Instant::now();
+                let chunk_size = wave_with_ids.len().div_ceil(num_threads);
+                let chunks_out = std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for chunk in wave_with_ids.chunks(chunk_size) {
+                        handles.push(s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (fp, canon, mid) in chunk {
+                                let r = parse_single_file(fp, *mid);
+                                out.push((fp.clone(), canon.clone(), r));
+                            }
+                            out
+                        }));
                     }
-                    let target =
-                        resolve_import_path_flexible(file_path, &imp.path, imp.span, graph)
-                            .map_err(|d| vec![d])?;
-                    visit(
-                        &target,
-                        trusted_std_root,
-                        false,
-                        None,
-                        include_tests,
-                        graph,
-                        visited,
-                        active_stack,
-                        merged_items,
-                        merged_origins,
-                        next_module_id,
-                        module_fingerprints,
-                        timings,
-                    )?;
-                }
-                Item::Mod(m) => {
-                    if let Some(inline_items) = m.items {
-                        own_items.extend(inline_items);
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("module parse thread panicked"))
+                        .collect::<Vec<_>>()
+                });
+                let wall_us = wave_start.elapsed().as_micros();
+                let (sum_lex, sum_parse) = chunks_out.iter().fold((0u128, 0u128), |(l, p), (_, _, r)| {
+                    if let Ok((_, _, lu, pu)) = r {
+                        (l + *lu, p + *pu)
                     } else {
-                        let target =
-                            resolve_mod_path(file_path, &m.name, m.span).map_err(|d| vec![d])?;
-                        visit(
-                            &target,
-                            trusted_std_root,
-                            true,
-                            Some(m.name.clone()),
-                            include_tests,
-                            graph,
-                            visited,
-                            active_stack,
-                            merged_items,
-                            merged_origins,
-                            next_module_id,
-                            module_fingerprints,
-                            timings,
-                        )?;
+                        (l, p)
                     }
-                }
-                Item::Function(f) => {
-                    if !include_tests && f.is_test_only() {
-                        continue;
-                    }
-                    own_items.push(Item::Function(f));
-                }
-                other => own_items.push(other),
+                });
+                let sum_total = sum_lex + sum_parse;
+                timings.lex_us += (wall_us * sum_lex).checked_div(sum_total).unwrap_or(0);
+                timings.parse_us += (wall_us * sum_parse).checked_div(sum_total).unwrap_or(0);
+                // Zero out per-item timings since we already attributed wall time above.
+                chunks_out
+                    .into_iter()
+                    .map(|(fp, canon, r)| (fp, canon, r.map(|(sfp, prog, _, _)| (sfp, prog, 0, 0))))
+                    .collect::<Vec<_>>()
             }
+        } else {
+            wave_with_ids
+                .into_iter()
+                .map(|(fp, canon, mid)| {
+                    let r = parse_single_file(&fp, mid);
+                    (fp, canon, r)
+                })
+                .collect()
+        };
+
+        let mut next_frontier: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (file_path, canonical, res) in wave_results {
+            let (source_fp, prog, lex_us, parse_us) = res?;
+            timings.lex_us += lex_us;
+            timings.parse_us += parse_us;
+
+            let is_std = is_trusted_std_file(&file_path, trusted_std_root.as_deref());
+            let file_str = file_path.display().to_string();
+            let mut own_items = Vec::new();
+            let mut deps = Vec::new();
+
+            for item in prog.items {
+                match item {
+                    Item::Import(imp) => {
+                        if !include_tests && imp.is_test_only() {
+                            continue;
+                        }
+                        let target =
+                            resolve_import_path_flexible(&file_path, &imp.path, imp.span, graph)
+                                .map_err(|d| vec![d])?;
+                        let target_canon =
+                            std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                        deps.push((target_canon.clone(), false, None));
+                        if seen_canon.insert(target_canon.clone()) {
+                            next_frontier.push((target, target_canon));
+                        }
+                    }
+                    Item::Mod(m) => {
+                        if let Some(inline_items) = m.items {
+                            own_items.extend(inline_items);
+                        } else {
+                            let target = resolve_mod_path(&file_path, &m.name, m.span)
+                                .map_err(|d| vec![d])?;
+                            let target_canon =
+                                std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                            deps.push((target_canon.clone(), true, Some(m.name.clone())));
+                            if seen_canon.insert(target_canon.clone()) {
+                                next_frontier.push((target, target_canon));
+                            }
+                        }
+                    }
+                    Item::Function(f) => {
+                        if !include_tests && f.is_test_only() {
+                            continue;
+                        }
+                        own_items.push(Item::Function(f));
+                    }
+                    other => own_items.push(other),
+                }
+            }
+
+            parsed_modules.insert(
+                canonical,
+                ParsedModule {
+                    file_str,
+                    is_std,
+                    source_fp,
+                    own_items,
+                    deps,
+                },
+            );
+        }
+        frontier = next_frontier;
+    }
+
+    // Phase 2: Deterministic DFS post-order merge and circular-import detection.
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut active_stack: HashSet<PathBuf> = HashSet::new();
+    let mut merged_items: Vec<Item> = Vec::new();
+    let mut merged_origins: Vec<ItemOrigin> = Vec::new();
+    let mut module_fingerprints: Vec<(String, Fingerprint)> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_dfs(
+        canonical: &Path,
+        loaded_via_mod: bool,
+        mod_name: Option<String>,
+        parsed_modules: &mut HashMap<PathBuf, ParsedModule>,
+        visited: &mut HashSet<PathBuf>,
+        active_stack: &mut HashSet<PathBuf>,
+        merged_items: &mut Vec<Item>,
+        merged_origins: &mut Vec<ItemOrigin>,
+        module_fingerprints: &mut Vec<(String, Fingerprint)>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        if visited.contains(canonical) {
+            return Ok(());
+        }
+        let file_str = parsed_modules
+            .get(canonical)
+            .map(|m| m.file_str.clone())
+            .unwrap_or_else(|| canonical.display().to_string());
+        if active_stack.contains(canonical) {
+            return Err(vec![Diagnostic::error(
+                "E0122",
+                format!("circular module import involving `{}`", file_str),
+                Span::dummy(),
+            )
+            .with_file(&file_str)]);
+        }
+        active_stack.insert(canonical.to_path_buf());
+
+        let deps = parsed_modules
+            .get(canonical)
+            .map(|m| m.deps.clone())
+            .unwrap_or_default();
+        for (dep_canon, dep_via_mod, dep_mod_name) in deps {
+            merge_dfs(
+                &dep_canon,
+                dep_via_mod,
+                dep_mod_name,
+                parsed_modules,
+                visited,
+                active_stack,
+                merged_items,
+                merged_origins,
+                module_fingerprints,
+            )?;
         }
 
-        for item in own_items {
-            merged_items.push(item);
-            merged_origins.push(ItemOrigin {
-                file_path: file_str.clone(),
-                is_std,
-                loaded_via_mod,
-                mod_name: mod_name.clone(),
-            });
+        if let Some(pm) = parsed_modules.remove(canonical) {
+            for item in pm.own_items {
+                merged_items.push(item);
+                merged_origins.push(ItemOrigin {
+                    file_path: pm.file_str.clone(),
+                    is_std: pm.is_std,
+                    loaded_via_mod,
+                    mod_name: mod_name.clone(),
+                });
+            }
+            module_fingerprints.push((canonical.display().to_string(), pm.source_fp));
         }
-        active_stack.remove(&canonical);
-        module_fingerprints.push((canonical.display().to_string(), source_fp));
-        visited.insert(canonical);
+
+        active_stack.remove(canonical);
+        visited.insert(canonical.to_path_buf());
         Ok(())
     }
 
-    visit(
-        entry_path,
-        trusted_std_root.as_deref(),
+    merge_dfs(
+        &entry_canonical,
         false,
         None,
-        include_tests,
-        graph,
+        &mut parsed_modules,
         &mut visited,
         &mut active_stack,
         &mut merged_items,
         &mut merged_origins,
-        &mut next_module_id,
         &mut module_fingerprints,
-        timings,
     )?;
 
     let mut program = Program { items: merged_items };
@@ -1740,6 +1855,10 @@ fn compile_ast_to_binary(
 
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(ast, &typed);
+    let prune_dead = mir.functions.len() >= 16;
+    if prune_dead {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     ichor_mir::optimize_mir_with_config(
         &mut mir,
         ichor_mir::MirOptConfig {
@@ -1747,6 +1866,9 @@ fn compile_ast_to_binary(
             overflow_checks,
         },
     );
+    if prune_dead && options.opt_level > 0 {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     timings.mir_us = t.elapsed().as_micros();
 
     let out_path = options
@@ -2485,6 +2607,10 @@ pub(crate) fn compile_file_with_graph(
 
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
+    let prune_dead = options.emit == EmitKind::Binary && mir.functions.len() >= 16;
+    if prune_dead {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     ichor_mir::optimize_mir_with_config(
         &mut mir,
         ichor_mir::MirOptConfig {
@@ -2492,6 +2618,9 @@ pub(crate) fn compile_file_with_graph(
             overflow_checks,
         },
     );
+    if prune_dead && options.opt_level > 0 {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     timings.mir_us = t.elapsed().as_micros();
 
     if options.emit == EmitKind::Mir {
@@ -5227,6 +5356,10 @@ pub fn compile_source(
 
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
+    let prune_dead = options.emit == EmitKind::Binary && mir.functions.len() >= 16;
+    if prune_dead {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     ichor_mir::optimize_mir_with_config(
         &mut mir,
         ichor_mir::MirOptConfig {
@@ -5234,6 +5367,9 @@ pub fn compile_source(
             overflow_checks,
         },
     );
+    if prune_dead && options.opt_level > 0 {
+        ichor_mir::prune_unreachable_functions(&mut mir);
+    }
     timings.mir_us = t.elapsed().as_micros();
 
     if options.emit == EmitKind::Mir {

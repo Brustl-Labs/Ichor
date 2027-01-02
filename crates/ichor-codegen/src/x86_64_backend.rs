@@ -588,14 +588,74 @@ pub fn emit_elf64_bytes_with_options(
     let mut call_fixups: Vec<(usize, String)> = Vec::new();
     call_fixups.push((main_call_fixup, "main".into()));
 
-    for func in &mir.functions {
-        // Align function entry to 16 bytes for better I-cache / branch prediction
-        while !asm.pos().is_multiple_of(16) {
-            asm.emit(&[0x90]); // nop
+    const PARALLEL_MIN_FUNCS: usize = 16;
+    let num_threads = if mir.functions.len() >= PARALLEL_MIN_FUNCS {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(mir.functions.len())
+    } else {
+        1
+    };
+
+    if num_threads <= 1 {
+        for func in &mir.functions {
+            // Align function entry to 16 bytes for better I-cache / branch prediction
+            while !asm.pos().is_multiple_of(16) {
+                asm.emit(&[0x90]); // nop
+            }
+            let off = asm.pos();
+            fn_offsets.insert(func.name.clone(), off);
+            emit_function(&mut asm, func, &ctx, &mut call_fixups, overflow_checks)?;
         }
-        let off = asm.pos();
-        fn_offsets.insert(func.name.clone(), off);
-        emit_function(&mut asm, func, &ctx, &mut call_fixups, overflow_checks)?;
+    } else {
+        let chunk_size = mir.functions.len().div_ceil(num_threads);
+        let ctx_ref = &ctx;
+        type ChunkOut = Result<(Vec<u8>, Vec<(String, usize)>, Vec<(usize, String)>), Diagnostic>;
+        let chunk_results: Vec<ChunkOut> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in mir.functions.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut local_asm = X64Emitter::new();
+                    let mut local_offsets: Vec<(String, usize)> = Vec::with_capacity(chunk.len());
+                    let mut local_fixups: Vec<(usize, String)> = Vec::new();
+                    for func in chunk {
+                        while !local_asm.pos().is_multiple_of(16) {
+                            local_asm.emit(&[0x90]); // nop
+                        }
+                        let off = local_asm.pos();
+                        local_offsets.push((func.name.clone(), off));
+                        emit_function(
+                            &mut local_asm,
+                            func,
+                            ctx_ref,
+                            &mut local_fixups,
+                            overflow_checks,
+                        )?;
+                    }
+                    Ok((local_asm.code, local_offsets, local_fixups))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("x86_64 codegen thread panicked"))
+                .collect()
+        });
+
+        for res in chunk_results {
+            let (code, local_offsets, local_fixups) = res?;
+            while !asm.pos().is_multiple_of(16) {
+                asm.emit(&[0x90]); // nop
+            }
+            let base = asm.pos();
+            asm.emit(&code);
+            for (name, off) in local_offsets {
+                fn_offsets.insert(name, base + off);
+            }
+            for (fixup_pos, callee) in local_fixups {
+                call_fixups.push((base + fixup_pos, callee));
+            }
+        }
     }
 
     // 4. Patch all function call fixups
