@@ -33,6 +33,10 @@ impl<'a> BorrowChecker<'a> {
                     decl_span: info.decl_span,
                 });
             }
+        } else if self.typed.statics.contains_key(name) {
+            out.insert(Origin::Static {
+                name: name.to_string(),
+            });
         }
         out
     }
@@ -143,7 +147,7 @@ impl<'a> BorrowChecker<'a> {
                         ),
                     );
                 }
-                Origin::Param { .. } => {}
+                Origin::Static { .. } | Origin::Param { .. } => {}
             }
         }
     }
@@ -165,6 +169,9 @@ impl<'a> BorrowChecker<'a> {
         span: Span,
     ) {
         for origin in origins {
+            if matches!(origin, Origin::Static { .. }) {
+                continue;
+            }
             if let Some(info) = self.find_var_mut(origin.name()) {
                 if !info.borrows.iter().any(|b| b.kind == BorrowKind::Mut)
                     && !info.borrows.iter().any(|b| {
@@ -186,10 +193,17 @@ impl<'a> BorrowChecker<'a> {
     /// Read-only origin lookup for LHS place expressions used by `resolve_indirect_assign_target`.
     pub(crate) fn place_origins(&self, expr: &Expr) -> BTreeSet<Origin> {
         match &expr.kind {
-            ExprKind::Ident(name) => self
-                .find_var(name)
-                .map(|(_, info)| info.origins.clone())
-                .unwrap_or_default(),
+            ExprKind::Ident(name) => {
+                if let Some((_, info)) = self.find_var(name) {
+                    info.origins.clone()
+                } else if self.typed.statics.contains_key(name) {
+                    let mut out = BTreeSet::new();
+                    out.insert(Origin::Static { name: name.clone() });
+                    out
+                } else {
+                    BTreeSet::new()
+                }
+            }
             ExprKind::Borrow {
                 mutable,
                 expr: inner,

@@ -7,6 +7,8 @@ use ichor_typeck::{ReceiverMode, Type, TypedProgram};
 /// Deterministic origin of a borrowed `view T` or `mut view T`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Origin {
+    /// Originates from a global `static` / `static mut` item (lives for `'static`).
+    Static { name: String },
     /// Originates from a function parameter (scope depth 0, safe to return).
     Param { name: String, is_arena: bool },
     /// Originates from a local binding declared at `scope_depth`.
@@ -26,7 +28,8 @@ pub(crate) enum Origin {
 impl Origin {
     pub(crate) fn name(&self) -> &str {
         match self {
-            Origin::Param { name, .. }
+            Origin::Static { name }
+            | Origin::Param { name, .. }
             | Origin::Local { name, .. }
             | Origin::Arena { name, .. } => name,
         }
@@ -34,22 +37,22 @@ impl Origin {
 
     pub(crate) fn scope_depth(&self) -> usize {
         match self {
-            Origin::Param { .. } => 0,
+            Origin::Static { .. } | Origin::Param { .. } => 0,
             Origin::Local { scope_depth, .. } | Origin::Arena { scope_depth, .. } => *scope_depth,
         }
     }
 
     pub(crate) fn is_arena(&self) -> bool {
         match self {
+            Origin::Static { .. } | Origin::Local { .. } => false,
             Origin::Param { is_arena, .. } => *is_arena,
             Origin::Arena { .. } => true,
-            Origin::Local { .. } => false,
         }
     }
 
     pub(crate) fn decl_span(&self) -> Option<Span> {
         match self {
-            Origin::Param { .. } => None,
+            Origin::Static { .. } | Origin::Param { .. } => None,
             Origin::Local { decl_span, .. } | Origin::Arena { decl_span, .. } => Some(*decl_span),
         }
     }
