@@ -2144,10 +2144,12 @@ typedef struct {
     volatile LONG verify_peer;
     volatile LONG refcount;
     SRWLOCK alpn_lock;
+    SRWLOCK ctx_lock;
 #else
     _Atomic int verify_peer;
     _Atomic int64_t refcount;
     pthread_mutex_t alpn_lock;
+    pthread_rwlock_t ctx_lock;
 #endif
     ichor_tls_alpn_buf_t* alpn_buf;
 } ichor_tls_ctx_t;
@@ -2158,6 +2160,11 @@ typedef struct {
     ichor_ossl_bio* wbio;
     ichor_tls_ctx_t* ctx_wrapper;
     int is_server;
+#ifdef _WIN32
+    SRWLOCK op_lock;
+#else
+    pthread_mutex_t op_lock;
+#endif
 } ichor_tls_session_t;
 
 static inline int ichor_tls_ctx_get_verify_peer(ichor_tls_ctx_t* w) {
@@ -2229,6 +2236,54 @@ static void ichor_tls_ctx_alpn_unlock(ichor_tls_ctx_t* w) {
 #endif
 }
 
+static inline void ichor_tls_ctx_rdlock(ichor_tls_ctx_t* w) {
+#ifdef _WIN32
+    AcquireSRWLockShared(&w->ctx_lock);
+#else
+    (void)pthread_rwlock_rdlock(&w->ctx_lock);
+#endif
+}
+
+static inline void ichor_tls_ctx_rdunlock(ichor_tls_ctx_t* w) {
+#ifdef _WIN32
+    ReleaseSRWLockShared(&w->ctx_lock);
+#else
+    (void)pthread_rwlock_unlock(&w->ctx_lock);
+#endif
+}
+
+static inline void ichor_tls_ctx_wrlock(ichor_tls_ctx_t* w) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&w->ctx_lock);
+#else
+    (void)pthread_rwlock_wrlock(&w->ctx_lock);
+#endif
+}
+
+static inline void ichor_tls_ctx_wrunlock(ichor_tls_ctx_t* w) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&w->ctx_lock);
+#else
+    (void)pthread_rwlock_unlock(&w->ctx_lock);
+#endif
+}
+
+static inline void ichor_tls_sess_op_lock(ichor_tls_session_t* s) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s->op_lock);
+#else
+    (void)pthread_mutex_lock(&s->op_lock);
+#endif
+}
+
+static inline void ichor_tls_sess_op_unlock(ichor_tls_session_t* s) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s->op_lock);
+#else
+    (void)pthread_mutex_unlock(&s->op_lock);
+#endif
+}
+
 static void ichor_tls_ctx_retain(ichor_tls_ctx_t* w) {
     if (!w) return;
 #ifdef _WIN32
@@ -2250,6 +2305,7 @@ static void ichor_tls_ctx_release(ichor_tls_ctx_t* w) {
     if (atomic_fetch_sub_explicit(&w->refcount, 1, memory_order_acq_rel) == 1) {
         if (w->ctx) ichor_tls_api.ssl_ctx_free(w->ctx);
         ichor_tls_alpn_buf_release(w->alpn_buf);
+        (void)pthread_rwlock_destroy(&w->ctx_lock);
         (void)pthread_mutex_destroy(&w->alpn_lock);
         free(w);
     }
@@ -2588,6 +2644,9 @@ static void ichor_tls_sess_destroy_obj(ichor_tls_session_t* s) {
         ichor_tls_api.ssl_free(s->ssl);
     }
     ichor_tls_ctx_t* w = s->ctx_wrapper;
+#ifndef _WIN32
+    (void)pthread_mutex_destroy(&s->op_lock);
+#endif
     free(s);
     ichor_tls_ctx_release(w);
 }
@@ -2794,10 +2853,17 @@ uint64_t ichor_eco_tls_ctx_new(int64_t is_server) {
     w->verify_peer = 0;
     w->refcount = 1;
     InitializeSRWLock(&w->alpn_lock);
+    InitializeSRWLock(&w->ctx_lock);
 #else
     atomic_init(&w->verify_peer, 0);
     atomic_init(&w->refcount, 1);
     if (pthread_mutex_init(&w->alpn_lock, NULL) != 0) {
+        free(w);
+        ichor_tls_api.ssl_ctx_free(ctx);
+        return 0;
+    }
+    if (pthread_rwlock_init(&w->ctx_lock, NULL) != 0) {
+        (void)pthread_mutex_destroy(&w->alpn_lock);
         free(w);
         ichor_tls_api.ssl_ctx_free(ctx);
         return 0;
@@ -2866,12 +2932,14 @@ int64_t ichor_eco_tls_ctx_set_verify(uint64_t ctx_handle, int64_t verify_peer) {
     ichor_tls_ctx_t* w = NULL;
     if (!ichor_tls_ctx_acquire(ctx_handle, &ctx_idx, &w)) return -EINVAL;
     int flag = verify_peer ? 1 : 0;
+    ichor_tls_ctx_wrlock(w);
     ichor_tls_ctx_set_verify_peer(w, flag);
     ichor_tls_api.ssl_ctx_set_verify(
         w->ctx,
         flag ? ICHOR_SSL_VERIFY_PEER : ICHOR_SSL_VERIFY_NONE,
         NULL
     );
+    ichor_tls_ctx_wrunlock(w);
     ichor_tls_ctx_release_slot(ctx_idx);
     return 0;
 }
@@ -2887,7 +2955,9 @@ int64_t ichor_eco_tls_ctx_load_ca_file(uint64_t ctx_handle, uint64_t path_ptr, i
     char path_buf[4096];
     memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
     path_buf[path_len] = '\0';
+    ichor_tls_ctx_wrlock(w);
     int64_t rc = ichor_tls_api.ssl_ctx_load_verify_locations(w->ctx, path_buf, NULL) == 1 ? 0 : -1;
+    ichor_tls_ctx_wrunlock(w);
     ichor_tls_ctx_release_slot(ctx_idx);
     return rc;
 }
@@ -2904,13 +2974,16 @@ int64_t ichor_eco_tls_ctx_load_ca_pem(uint64_t ctx_handle, uint64_t pem_ptr, int
     uint32_t ctx_idx = 0;
     ichor_tls_ctx_t* w = NULL;
     if (!ichor_tls_ctx_acquire(ctx_handle, &ctx_idx, &w)) return -EINVAL;
+    ichor_tls_ctx_wrlock(w);
     ichor_ossl_x509_store* store = ichor_tls_api.ssl_ctx_get_cert_store(w->ctx);
     if (!store) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -1;
     }
     ichor_ossl_bio* bio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)pem_ptr, (int)pem_len);
     if (!bio) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -ENOMEM;
     }
@@ -2924,6 +2997,7 @@ int64_t ichor_eco_tls_ctx_load_ca_pem(uint64_t ctx_handle, uint64_t pem_ptr, int
         ichor_tls_api.x509_free(cert);
     }
     ichor_tls_api.bio_free(bio);
+    ichor_tls_ctx_wrunlock(w);
     ichor_tls_ctx_release_slot(ctx_idx);
     return added > 0 ? 0 : -1;
 }
@@ -2953,6 +3027,7 @@ int64_t ichor_eco_tls_ctx_load_cert_key_file(
     cert_buf[cert_len] = '\0';
     memcpy(key_buf, (const void*)(uintptr_t)key_ptr, (size_t)key_len);
     key_buf[key_len] = '\0';
+    ichor_tls_ctx_wrlock(w);
     int cert_rc = ichor_tls_api.ssl_ctx_use_cert_chain_file
         ? ichor_tls_api.ssl_ctx_use_cert_chain_file(w->ctx, cert_buf)
         : ichor_tls_api.ssl_ctx_use_cert_file(w->ctx, cert_buf, ICHOR_SSL_FILETYPE_PEM);
@@ -2964,6 +3039,7 @@ int64_t ichor_eco_tls_ctx_load_cert_key_file(
     } else if (ichor_tls_api.ssl_ctx_check_key && ichor_tls_api.ssl_ctx_check_key(w->ctx) != 1) {
         rc = -3;
     }
+    ichor_tls_ctx_wrunlock(w);
     ichor_tls_ctx_release_slot(ctx_idx);
     return rc;
 }
@@ -2989,14 +3065,17 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
     uint32_t ctx_idx = 0;
     ichor_tls_ctx_t* w = NULL;
     if (!ichor_tls_ctx_acquire(ctx_handle, &ctx_idx, &w)) return -EINVAL;
+    ichor_tls_ctx_wrlock(w);
     ichor_ossl_bio* cbio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)cert_ptr, (int)cert_len);
     if (!cbio) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -ENOMEM;
     }
     ichor_ossl_x509* cert = ichor_tls_api.pem_read_bio_x509(cbio, NULL, NULL, NULL);
     if (!cert) {
         ichor_tls_api.bio_free(cbio);
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -1;
     }
@@ -3004,6 +3083,7 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
     ichor_tls_api.x509_free(cert);
     if (crc != 1) {
         ichor_tls_api.bio_free(cbio);
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -1;
     }
@@ -3014,6 +3094,7 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
         if (ichor_tls_api.ssl_ctx_ctrl(w->ctx, ICHOR_SSL_CTRL_EXTRA_CHAIN_CERT, 0, ca) != 1) {
             ichor_tls_api.x509_free(ca);
             ichor_tls_api.bio_free(cbio);
+            ichor_tls_ctx_wrunlock(w);
             ichor_tls_ctx_release_slot(ctx_idx);
             return -1;
         }
@@ -3025,18 +3106,21 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
 
     ichor_ossl_bio* kbio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)key_ptr, (int)key_len);
     if (!kbio) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -ENOMEM;
     }
     ichor_ossl_evp_pkey* pkey = ichor_tls_api.pem_read_bio_pkey(kbio, NULL, NULL, NULL);
     ichor_tls_api.bio_free(kbio);
     if (!pkey) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -2;
     }
     int krc = ichor_tls_api.ssl_ctx_use_key(w->ctx, pkey);
     ichor_tls_api.evp_pkey_free(pkey);
     if (krc != 1) {
+        ichor_tls_ctx_wrunlock(w);
         ichor_tls_ctx_release_slot(ctx_idx);
         return -2;
     }
@@ -3045,6 +3129,7 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
     if (ichor_tls_api.ssl_ctx_check_key && ichor_tls_api.ssl_ctx_check_key(w->ctx) != 1) {
         rc = -3;
     }
+    ichor_tls_ctx_wrunlock(w);
     ichor_tls_ctx_release_slot(ctx_idx);
     return rc;
 }
@@ -3064,6 +3149,8 @@ int64_t ichor_eco_tls_ctx_set_alpn(uint64_t ctx_handle, uint64_t protos_ptr, int
         return (int64_t)rc;
     }
     int64_t out_rc = 0;
+    ichor_tls_alpn_buf_t* old_buf = NULL;
+    ichor_tls_ctx_wrlock(w);
     if (w->is_server) {
         if (!ichor_tls_api.ssl_ctx_set_alpn_select_cb) {
             free(wire);
@@ -3075,10 +3162,9 @@ int64_t ichor_eco_tls_ctx_set_alpn(uint64_t ctx_handle, uint64_t protos_ptr, int
                 out_rc = -ENOMEM;
             } else {
                 ichor_tls_ctx_alpn_lock(w);
-                ichor_tls_alpn_buf_t* old_buf = w->alpn_buf;
+                old_buf = w->alpn_buf;
                 w->alpn_buf = next_buf;
                 ichor_tls_ctx_alpn_unlock(w);
-                ichor_tls_alpn_buf_release(old_buf);
                 out_rc = 0;
             }
         }
@@ -3092,6 +3178,8 @@ int64_t ichor_eco_tls_ctx_set_alpn(uint64_t ctx_handle, uint64_t protos_ptr, int
             out_rc = prc == 0 ? 0 : -1;
         }
     }
+    ichor_tls_ctx_wrunlock(w);
+    ichor_tls_alpn_buf_release(old_buf);
     ichor_tls_ctx_release_slot(ctx_idx);
     return out_rc;
 }
@@ -3102,10 +3190,13 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
     ichor_tls_ctx_t* w = NULL;
     if (!ichor_tls_ctx_acquire(ctx_handle, &ctx_idx, &w)) return 0;
     ichor_tls_ctx_retain(w);
+    ichor_tls_ctx_rdlock(w);
     ichor_ossl_ssl* ssl = ichor_tls_api.ssl_new(w->ctx);
+    int verify_peer = is_server ? 0 : ichor_tls_ctx_get_verify_peer(w);
+    ichor_tls_ctx_rdunlock(w);
+    ichor_tls_ctx_release_slot(ctx_idx);
     if (!ssl) {
         ichor_tls_ctx_release(w);
-        ichor_tls_ctx_release_slot(ctx_idx);
         return 0;
     }
     const ichor_ossl_bio_method* bm = ichor_tls_api.bio_s_mem();
@@ -3116,7 +3207,6 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
         if (wbio) ichor_tls_api.bio_free(wbio);
         ichor_tls_api.ssl_free(ssl);
         ichor_tls_ctx_release(w);
-        ichor_tls_ctx_release_slot(ctx_idx);
         return 0;
     }
     /* Return -1 (retry/WANT_READ) when memory BIO is empty instead of EOF */
@@ -3128,19 +3218,16 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
         ichor_tls_api.ssl_set_accept_state(ssl);
     } else {
         ichor_tls_api.ssl_set_connect_state(ssl);
-        int verify_peer = ichor_tls_ctx_get_verify_peer(w);
         int has_name = (sni_ptr != 0 && sni_len > 0);
         if (verify_peer) {
             if (!has_name || sni_len > 255) {
                 ichor_tls_api.ssl_free(ssl);
                 ichor_tls_ctx_release(w);
-                ichor_tls_ctx_release_slot(ctx_idx);
                 return 0;
             }
         } else if (sni_len < 0 || sni_len > 255 || (sni_len > 0 && sni_ptr == 0)) {
             ichor_tls_api.ssl_free(ssl);
             ichor_tls_ctx_release(w);
-            ichor_tls_ctx_release_slot(ctx_idx);
             return 0;
         }
         if (has_name) {
@@ -3150,7 +3237,6 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
             if (memchr(sni_buf, '\0', (size_t)sni_len) != NULL) {
                 ichor_tls_api.ssl_free(ssl);
                 ichor_tls_ctx_release(w);
-                ichor_tls_ctx_release_slot(ctx_idx);
                 return 0;
             }
             const char* ip_str = NULL;
@@ -3171,14 +3257,12 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
                     if (!ichor_tls_api.ssl_get0_param || !ichor_tls_api.x509_verify_param_set1_ip_asc) {
                         ichor_tls_api.ssl_free(ssl);
                         ichor_tls_ctx_release(w);
-                        ichor_tls_ctx_release_slot(ctx_idx);
                         return 0;
                     }
                     ichor_ossl_x509_verify_param* param = ichor_tls_api.ssl_get0_param(ssl);
                     if (!param || ichor_tls_api.x509_verify_param_set1_ip_asc(param, ip_str) != 1) {
                         ichor_tls_api.ssl_free(ssl);
                         ichor_tls_ctx_release(w);
-                        ichor_tls_ctx_release_slot(ctx_idx);
                         return 0;
                     }
                 }
@@ -3191,7 +3275,6 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
                     ) != 1) {
                     ichor_tls_api.ssl_free(ssl);
                     ichor_tls_ctx_release(w);
-                    ichor_tls_ctx_release_slot(ctx_idx);
                     return 0;
                 }
                 if (verify_peer) {
@@ -3199,7 +3282,6 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
                         ichor_tls_api.ssl_set1_host(ssl, sni_buf) != 1) {
                         ichor_tls_api.ssl_free(ssl);
                         ichor_tls_ctx_release(w);
-                        ichor_tls_ctx_release_slot(ctx_idx);
                         return 0;
                     }
                 }
@@ -3207,14 +3289,22 @@ uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint6
         }
     }
 
-    ichor_tls_ctx_release_slot(ctx_idx);
-
     ichor_tls_session_t* s = (ichor_tls_session_t*)calloc(1, sizeof(ichor_tls_session_t));
     if (!s) {
         ichor_tls_api.ssl_free(ssl);
         ichor_tls_ctx_release(w);
         return 0;
     }
+#ifdef _WIN32
+    InitializeSRWLock(&s->op_lock);
+#else
+    if (pthread_mutex_init(&s->op_lock, NULL) != 0) {
+        free(s);
+        ichor_tls_api.ssl_free(ssl);
+        ichor_tls_ctx_release(w);
+        return 0;
+    }
+#endif
     s->ssl = ssl;
     s->rbio = rbio;
     s->wbio = wbio;
@@ -3266,6 +3356,7 @@ int64_t ichor_eco_tls_handshake(uint64_t sess_handle) {
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
+    ichor_tls_sess_op_lock(s);
     int rc = ichor_tls_api.ssl_do_handshake(s->ssl);
     int64_t out_rc = -3;
     if (rc == 1) {
@@ -3281,6 +3372,7 @@ int64_t ichor_eco_tls_handshake(uint64_t sess_handle) {
             if (vr != 0) out_rc = -2; /* X.509 certificate verification failed */
         }
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3291,6 +3383,7 @@ int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_c
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     int cap = dst_cap > 2147483647 ? 2147483647 : (int)dst_cap;
+    ichor_tls_sess_op_lock(s);
     int n = ichor_tls_api.ssl_read(s->ssl, (void*)(uintptr_t)dst_ptr, cap);
     int64_t out_rc = -5;
     if (n > 0) {
@@ -3301,6 +3394,7 @@ int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_c
         else if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = -11;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = -12;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3312,6 +3406,7 @@ int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     int len = src_len > 2147483647 ? 2147483647 : (int)src_len;
+    ichor_tls_sess_op_lock(s);
     int n = ichor_tls_api.ssl_write(s->ssl, (const void*)(uintptr_t)src_ptr, len);
     int64_t out_rc = -5;
     if (n > 0) {
@@ -3321,6 +3416,7 @@ int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_
         if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = -11;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = -12;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3330,6 +3426,7 @@ int64_t ichor_eco_tls_shutdown(uint64_t sess_handle) {
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
+    ichor_tls_sess_op_lock(s);
     int rc = ichor_tls_api.ssl_shutdown(s->ssl);
     int64_t out_rc = -5;
     if (rc >= 0) {
@@ -3339,6 +3436,7 @@ int64_t ichor_eco_tls_shutdown(uint64_t sess_handle) {
         if (err == ICHOR_SSL_ERROR_WANT_READ) out_rc = 1;
         else if (err == ICHOR_SSL_ERROR_WANT_WRITE) out_rc = 2;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3350,7 +3448,9 @@ int64_t ichor_eco_tls_feed_cipher(uint64_t sess_handle, uint64_t src_ptr, int64_
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     int len = src_len > 2147483647 ? 2147483647 : (int)src_len;
+    ichor_tls_sess_op_lock(s);
     int n = ichor_tls_api.bio_write(s->rbio, (const void*)(uintptr_t)src_ptr, len);
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return n >= 0 ? (int64_t)n : -5;
 }
@@ -3360,6 +3460,7 @@ int64_t ichor_eco_tls_drain_cipher(uint64_t sess_handle, uint64_t dst_ptr, int64
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
+    ichor_tls_sess_op_lock(s);
     long pending = ichor_tls_api.bio_ctrl(s->wbio, ICHOR_BIO_CTRL_PENDING, 0, NULL);
     int64_t out_rc = 0;
     if (pending > 0) {
@@ -3367,6 +3468,7 @@ int64_t ichor_eco_tls_drain_cipher(uint64_t sess_handle, uint64_t dst_ptr, int64
         int n = ichor_tls_api.bio_read(s->wbio, (void*)(uintptr_t)dst_ptr, cap);
         if (n > 0) out_rc = (int64_t)n;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3376,7 +3478,9 @@ int64_t ichor_eco_tls_pending_cipher(uint64_t sess_handle) {
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return 0;
+    ichor_tls_sess_op_lock(s);
     long pending = ichor_tls_api.bio_ctrl(s->wbio, ICHOR_BIO_CTRL_PENDING, 0, NULL);
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return pending > 0 ? (int64_t)pending : 0;
 }
@@ -3389,6 +3493,7 @@ int64_t ichor_eco_tls_alpn_selected(uint64_t sess_handle, uint64_t dst_ptr, int6
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
     const unsigned char* data = NULL;
     unsigned int len = 0;
+    ichor_tls_sess_op_lock(s);
     ichor_tls_api.ssl_get0_alpn_selected(s->ssl, &data, &len);
     int64_t out_rc = 0;
     if (data && len > 0) {
@@ -3397,6 +3502,7 @@ int64_t ichor_eco_tls_alpn_selected(uint64_t sess_handle, uint64_t dst_ptr, int6
         memcpy((void*)(uintptr_t)dst_ptr, data, (size_t)n);
         out_rc = n;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
@@ -3407,7 +3513,9 @@ int64_t ichor_eco_tls_protocol_version(uint64_t sess_handle) {
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
+    ichor_tls_sess_op_lock(s);
     int64_t ver = (int64_t)ichor_tls_api.ssl_version(s->ssl);
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return ver;
 }
@@ -3418,6 +3526,7 @@ int64_t ichor_eco_tls_peer_sni(uint64_t sess_handle, uint64_t dst_ptr, int64_t d
     uint32_t sess_idx = 0;
     ichor_tls_session_t* s = NULL;
     if (!ichor_tls_sess_acquire(sess_handle, &sess_idx, &s)) return -EINVAL;
+    ichor_tls_sess_op_lock(s);
     const char* name = ichor_tls_api.ssl_get_servername(s->ssl, ICHOR_TLSEXT_NAMETYPE_HOST_NAME);
     int64_t out_rc = 0;
     if (name) {
@@ -3427,6 +3536,7 @@ int64_t ichor_eco_tls_peer_sni(uint64_t sess_handle, uint64_t dst_ptr, int64_t d
         if (n > 0) memcpy((void*)(uintptr_t)dst_ptr, name, (size_t)n);
         out_rc = n;
     }
+    ichor_tls_sess_op_unlock(s);
     ichor_tls_sess_release_slot(sess_idx);
     return out_rc;
 }
