@@ -1919,4 +1919,806 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn apply_text_edits(src: &str, edits: &[TextEdit]) -> String {
+    let line_index = ichor_lsp::text::LineIndex::new(src);
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let start = line_index.position_to_offset(src, e.range.start);
+            let end = line_index.position_to_offset(src, e.range.end);
+            (start, end, e.new_text.as_str())
+        })
+        .collect();
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = src.to_string();
+    for (start, end, text) in byte_edits {
+        out.replace_range(start..end, text);
+    }
+    out
+}
+
+#[test]
+fn cross_module_colliding_symbols_do_not_leak_in_rename_references_definition_hover_and_signature_help()
+{
+    let dir = make_temp_dir("cross_module_collisions");
+    let alpha_path = dir.join("alpha.ichor");
+    let beta_path = dir.join("beta.ichor");
+    let main_path = dir.join("main.ichor");
+
+    let alpha_src = "\
+pub struct Config {
+    pub x: i64,
+}
+
+pub fn helper(a: i64) -> i64 {
+    return a + 1;
+}
+";
+    let beta_src = "\
+pub struct Config {
+    pub flag: bool,
+}
+
+pub fn helper(b: bool) -> bool {
+    return b;
+}
+";
+    let main_src = "\
+import alpha;
+import beta;
+
+fn main() {
+    let a_cfg: alpha::Config = alpha::Config { x: 1 };
+    let b_cfg: beta::Config = beta::Config { flag: true };
+    let v1 = alpha::helper(a_cfg.x);
+    let v2 = beta::helper(b_cfg.flag);
+    println_i64(v1);
+    if v2 {
+        println_i64(0);
+    }
+}
+";
+    std::fs::write(&alpha_path, alpha_src).unwrap();
+    std::fs::write(&beta_path, beta_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let alpha_uri = path_to_uri(&std::fs::canonicalize(&alpha_path).unwrap());
+    let beta_uri = path_to_uri(&std::fs::canonicalize(&beta_path).unwrap());
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    for (uri, text) in [
+        (&alpha_uri, alpha_src),
+        (&beta_uri, beta_src),
+        (&main_uri, main_src),
+    ] {
+        server.handle_message(notif(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ichor",
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        ));
+    }
+
+    // 1. References on `alpha::helper` (in alpha.ichor line 4, col 8) must NOT include beta.ichor or beta::helper
+    let refs_alpha_helper: Vec<Location> =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            2,
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": alpha_uri },
+                "position": { "line": 4, "character": 8 },
+                "context": { "includeDeclaration": true }
+            }),
+        ))))
+        .unwrap();
+    assert!(
+        refs_alpha_helper.iter().all(|l| l.uri != beta_uri),
+        "references to alpha::helper leaked into beta.ichor: {:?}",
+        refs_alpha_helper
+    );
+    assert!(
+        refs_alpha_helper.iter().any(|l| l.uri == alpha_uri && l.range.start.line == 4),
+        "expected alpha.ichor definition in refs: {:?}",
+        refs_alpha_helper
+    );
+    assert!(
+        refs_alpha_helper.iter().any(|l| l.uri == main_uri && l.range.start.line == 6),
+        "expected main.ichor alpha::helper call in refs: {:?}",
+        refs_alpha_helper
+    );
+    assert!(
+        !refs_alpha_helper.iter().any(|l| l.uri == main_uri && l.range.start.line == 7),
+        "beta::helper call on line 7 must not appear in alpha::helper refs: {:?}",
+        refs_alpha_helper
+    );
+
+    // 2. Rename `alpha::helper` -> `alpha_helper`: zero edits to beta.ichor, preserves `beta::helper`
+    let rename_helper: WorkspaceEdit =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            3,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": alpha_uri },
+                "position": { "line": 4, "character": 8 },
+                "newName": "alpha_helper"
+            }),
+        ))))
+        .unwrap();
+    let helper_changes = rename_helper.changes.unwrap();
+    assert!(
+        !helper_changes.contains_key(&beta_uri),
+        "rename of alpha::helper must emit zero edits for beta.ichor: {:?}",
+        helper_changes
+    );
+    let main_after_helper = apply_text_edits(main_src, helper_changes.get(&main_uri).unwrap());
+    assert!(
+        main_after_helper.contains("alpha::alpha_helper(a_cfg.x)"),
+        "expected alpha::alpha_helper in main.ichor, got:\n{}",
+        main_after_helper
+    );
+    assert!(
+        main_after_helper.contains("beta::helper(b_cfg.flag)"),
+        "beta::helper must remain untouched, got:\n{}",
+        main_after_helper
+    );
+
+    // 3. Rename `alpha::Config` -> `AlphaConfig`: zero edits to beta.ichor, preserves `alpha::` prefix
+    let rename_cfg: WorkspaceEdit =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            4,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": alpha_uri },
+                "position": { "line": 0, "character": 12 },
+                "newName": "AlphaConfig"
+            }),
+        ))))
+        .unwrap();
+    let cfg_changes = rename_cfg.changes.unwrap();
+    assert!(
+        !cfg_changes.contains_key(&beta_uri),
+        "rename of alpha::Config must emit zero edits for beta.ichor: {:?}",
+        cfg_changes
+    );
+    let main_after_cfg = apply_text_edits(main_src, cfg_changes.get(&main_uri).unwrap());
+    assert!(
+        main_after_cfg.contains("let a_cfg: alpha::AlphaConfig = alpha::AlphaConfig { x: 1 };"),
+        "expected alpha::AlphaConfig preserving module prefix, got:\n{}",
+        main_after_cfg
+    );
+    assert!(
+        main_after_cfg.contains("let b_cfg: beta::Config = beta::Config { flag: true };"),
+        "beta::Config must remain untouched, got:\n{}",
+        main_after_cfg
+    );
+
+    // 4. Definition on `beta::helper` (line 7, col 20) and `beta::Config` (line 5, col 21) -> beta.ichor
+    let def_beta_helper: Location =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            5,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 7, "character": 20 }
+            }),
+        ))))
+        .unwrap();
+    assert_eq!(def_beta_helper.uri, beta_uri);
+    assert_eq!(def_beta_helper.range.start.line, 4);
+
+    let def_beta_cfg: Location =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            6,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 5, "character": 21 }
+            }),
+        ))))
+        .unwrap();
+    assert_eq!(def_beta_cfg.uri, beta_uri);
+    assert_eq!(def_beta_cfg.range.start.line, 0);
+
+    // 5. Hover on `beta::helper` vs `alpha::helper` returns module-specific signatures
+    let hover_beta_helper: Hover =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            7,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 7, "character": 20 }
+            }),
+        ))))
+        .unwrap();
+    assert!(
+        hover_beta_helper.contents.value.contains("fn helper(b: bool) -> bool"),
+        "expected beta::helper signature, got: {}",
+        hover_beta_helper.contents.value
+    );
+
+    let hover_alpha_helper: Hover =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            8,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 6, "character": 22 }
+            }),
+        ))))
+        .unwrap();
+    assert!(
+        hover_alpha_helper.contents.value.contains("fn helper(a: i64) -> i64"),
+        "expected alpha::helper signature, got: {}",
+        hover_alpha_helper.contents.value
+    );
+
+    // 6. Signature help inside `beta::helper(b_cfg.flag)` and `alpha::helper(a_cfg.x)`
+    let sig_beta: SignatureHelp =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            9,
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 7, "character": 27 }
+            }),
+        ))))
+        .unwrap();
+    assert!(
+        sig_beta.signatures[0].label.contains("fn helper(b: bool) -> bool"),
+        "expected beta::helper signatureHelp, got: {:?}",
+        sig_beta
+    );
+
+    let sig_alpha: SignatureHelp =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            10,
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 6, "character": 28 }
+            }),
+        ))))
+        .unwrap();
+    assert!(
+        sig_alpha.signatures[0].label.contains("fn helper(a: i64) -> i64"),
+        "expected alpha::helper signatureHelp, got: {:?}",
+        sig_alpha
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_module_colliding_enums_variants_and_consts_are_module_qualified() {
+    let dir = make_temp_dir("cross_module_enum_const");
+    let alpha_path = dir.join("alpha.ichor");
+    let beta_path = dir.join("beta.ichor");
+    let main_path = dir.join("main.ichor");
+
+    let alpha_src = "\
+pub const LIMIT: i64 = 10;
+
+pub enum Status {
+    Ok,
+    Err,
+}
+";
+    let beta_src = "\
+pub const LIMIT: i64 = 99;
+
+pub enum Status {
+    Ok,
+    Err,
+}
+";
+    let main_src = "\
+import alpha;
+import beta;
+
+fn main() {
+    let a_lim = alpha::LIMIT;
+    let b_lim = beta::LIMIT;
+    let a_st: alpha::Status = alpha::Status::Ok;
+    let b_st: beta::Status = beta::Status::Ok;
+    println_i64(a_lim + b_lim);
+}
+";
+    std::fs::write(&alpha_path, alpha_src).unwrap();
+    std::fs::write(&beta_path, beta_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let alpha_uri = path_to_uri(&std::fs::canonicalize(&alpha_path).unwrap());
+    let beta_uri = path_to_uri(&std::fs::canonicalize(&beta_path).unwrap());
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    for (uri, text) in [
+        (&alpha_uri, alpha_src),
+        (&beta_uri, beta_src),
+        (&main_uri, main_src),
+    ] {
+        server.handle_message(notif(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ichor",
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        ));
+    }
+
+    // Definition on `beta::LIMIT` (line 5, col 23) -> beta.ichor line 0
+    let def_beta_const: Location =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            2,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 5, "character": 23 }
+            }),
+        ))))
+        .unwrap();
+    assert_eq!(def_beta_const.uri, beta_uri);
+    assert_eq!(def_beta_const.range.start.line, 0);
+
+    // Definition on `beta::Status::Ok` variant (line 7, col 44) -> beta.ichor line 3
+    let def_beta_var: Location =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            3,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 7, "character": 44 }
+            }),
+        ))))
+        .unwrap();
+    assert_eq!(def_beta_var.uri, beta_uri);
+    assert_eq!(def_beta_var.range.start.line, 3);
+
+    // Rename `alpha::LIMIT` -> `ALPHA_LIMIT`: zero edits in beta.ichor
+    let rename_const: WorkspaceEdit =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            4,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": alpha_uri },
+                "position": { "line": 0, "character": 12 },
+                "newName": "ALPHA_LIMIT"
+            }),
+        ))))
+        .unwrap();
+    let const_changes = rename_const.changes.unwrap();
+    assert!(!const_changes.contains_key(&beta_uri));
+    let main_after_const = apply_text_edits(main_src, const_changes.get(&main_uri).unwrap());
+    assert!(main_after_const.contains("alpha::ALPHA_LIMIT"));
+    assert!(main_after_const.contains("beta::LIMIT"));
+
+    // Rename `alpha::Status::Ok` -> `Success`: zero edits in beta.ichor
+    let rename_var: WorkspaceEdit =
+        serde_json::from_value(unwrap_ok(server.handle_message(req(
+            5,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": alpha_uri },
+                "position": { "line": 3, "character": 5 },
+                "newName": "Success"
+            }),
+        ))))
+        .unwrap();
+    let var_changes = rename_var.changes.unwrap();
+    assert!(!var_changes.contains_key(&beta_uri));
+    let main_after_var = apply_text_edits(main_src, var_changes.get(&main_uri).unwrap());
+    assert!(main_after_var.contains("alpha::Status::Success"));
+    assert!(main_after_var.contains("beta::Status::Ok"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_mod_colliding_symbols_isolated_within_same_file() {
+    let dir = make_temp_dir("inline_mod_collisions");
+    let main_path = dir.join("main.ichor");
+    let main_src = "\
+mod a {
+    pub fn run(x: i64) -> i64 {
+        return x + 1;
+    }
+}
+
+mod b {
+    pub fn run(flag: bool) -> bool {
+        return flag;
+    }
+}
+
+fn main() {
+    let v1 = a::run(1);
+    let v2 = b::run(true);
+    println_i64(v1);
+}
+";
+    std::fs::write(&main_path, main_src).unwrap();
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    ));
+
+    // Definition on `a::run` -> line 1; on `b::run` -> line 7
+    let def_a: Location = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 13, "character": 17 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(def_a.uri, main_uri);
+    assert_eq!(def_a.range.start.line, 1);
+
+    let def_b: Location = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 17 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(def_b.uri, main_uri);
+    assert_eq!(def_b.range.start.line, 7);
+
+    // Hover on `a::run` vs `b::run`
+    let hover_a: Hover = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 13, "character": 17 }
+        }),
+    ))))
+    .unwrap();
+    assert!(hover_a.contents.value.contains("fn run(x: i64) -> i64"));
+
+    let hover_b: Hover = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        5,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 17 }
+        }),
+    ))))
+    .unwrap();
+    assert!(hover_b.contents.value.contains("fn run(flag: bool) -> bool"));
+
+    // Rename `a::run` -> `run_a` must leave `b::run` untouched
+    let rename_a: WorkspaceEdit = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        6,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 1, "character": 12 },
+            "newName": "run_a"
+        }),
+    ))))
+    .unwrap();
+    let changes = rename_a.changes.unwrap();
+    let updated = apply_text_edits(main_src, changes.get(&main_uri).unwrap());
+    assert!(updated.contains("pub fn run_a(x: i64) -> i64"));
+    assert!(updated.contains("let v1 = a::run_a(1);"));
+    assert!(updated.contains("pub fn run(flag: bool) -> bool"));
+    assert!(updated.contains("let v2 = b::run(true);"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_forms_alias_glob_and_group_resolve_and_preserve_local_aliases_on_rename() {
+    let dir = make_temp_dir("import_forms_alias");
+    let alpha_path = dir.join("alpha.ichor");
+    let beta_path = dir.join("beta.ichor");
+    let alias_path = dir.join("alias_user.ichor");
+    let group_path = dir.join("group_user.ichor");
+    let glob_path = dir.join("glob_user.ichor");
+
+    let alpha_src = "\
+pub struct Config {
+    pub n: i64,
+}
+
+pub fn helper(x: i64) -> i64 {
+    return x + 1;
+}
+";
+    let beta_src = "\
+pub fn helper(b: bool) -> bool {
+    return b;
+}
+";
+    let alias_src = "\
+use alpha::helper as h;
+
+fn main() {
+    let v = h(1);
+    println_i64(v);
+}
+";
+    let group_src = "\
+use alpha::{helper, Config};
+
+fn main() {
+    let c: Config = Config { n: helper(2) };
+    println_i64(c.n);
+}
+";
+    let glob_src = "\
+use alpha::*;
+
+fn main() {
+    let v = helper(3);
+    println_i64(v);
+}
+";
+    std::fs::write(&alpha_path, alpha_src).unwrap();
+    std::fs::write(&beta_path, beta_src).unwrap();
+    std::fs::write(&alias_path, alias_src).unwrap();
+    std::fs::write(&group_path, group_src).unwrap();
+    std::fs::write(&glob_path, glob_src).unwrap();
+
+    let alpha_uri = path_to_uri(&std::fs::canonicalize(&alpha_path).unwrap());
+    let beta_uri = path_to_uri(&std::fs::canonicalize(&beta_path).unwrap());
+    let alias_uri = path_to_uri(&std::fs::canonicalize(&alias_path).unwrap());
+    let group_uri = path_to_uri(&std::fs::canonicalize(&group_path).unwrap());
+    let glob_uri = path_to_uri(&std::fs::canonicalize(&glob_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    for (uri, text) in [
+        (&alpha_uri, alpha_src),
+        (&beta_uri, beta_src),
+        (&alias_uri, alias_src),
+        (&group_uri, group_src),
+        (&glob_uri, glob_src),
+    ] {
+        server.handle_message(notif(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ichor",
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        ));
+    }
+
+    // Definition on aliased call `h(1)` -> alpha.ichor line 4
+    let def_alias: Location = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": alias_uri },
+            "position": { "line": 3, "character": 12 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(def_alias.uri, alpha_uri);
+    assert_eq!(def_alias.range.start.line, 4);
+
+    // Definition on group-imported `helper(2)` -> alpha.ichor line 4
+    let def_group: Location = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": group_uri },
+            "position": { "line": 3, "character": 34 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(def_group.uri, alpha_uri);
+    assert_eq!(def_group.range.start.line, 4);
+
+    // Definition on glob-imported `helper(3)` -> alpha.ichor line 4
+    let def_glob: Location = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": glob_uri },
+            "position": { "line": 3, "character": 14 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(def_glob.uri, alpha_uri);
+    assert_eq!(def_glob.range.start.line, 4);
+
+    // PrepareRename directly on local alias `h` must be rejected
+    let prep_alias_err = unwrap_err(server.handle_message(req(
+        5,
+        "textDocument/prepareRename",
+        json!({
+            "textDocument": { "uri": alias_uri },
+            "position": { "line": 3, "character": 12 }
+        }),
+    )));
+    assert!(
+        prep_alias_err.message.contains("alias"),
+        "expected prepareRename on local alias `h` to mention alias, got {:?}",
+        prep_alias_err
+    );
+
+    // Rename `alpha::helper` -> `alpha_helper`:
+    // - Updates alpha.ichor, group_user.ichor, glob_user.ichor
+    // - Updates `helper` in `use alpha::helper as h;` WITHOUT overwriting `h` at `as h` or `h(1)`
+    // - Emits ZERO edits for beta.ichor
+    let rename_res: WorkspaceEdit = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        6,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": alpha_uri },
+            "position": { "line": 4, "character": 8 },
+            "newName": "alpha_helper"
+        }),
+    ))))
+    .unwrap();
+    let changes = rename_res.changes.unwrap();
+    assert!(!changes.contains_key(&beta_uri));
+
+    let alias_after = apply_text_edits(alias_src, changes.get(&alias_uri).unwrap());
+    assert!(
+        alias_after.contains("use alpha::alpha_helper as h;"),
+        "expected import target renamed while preserving alias `h`, got:\n{}",
+        alias_after
+    );
+    assert!(
+        alias_after.contains("let v = h(1);"),
+        "local alias call site `h(1)` must NOT be overwritten, got:\n{}",
+        alias_after
+    );
+
+    let group_after = apply_text_edits(group_src, changes.get(&group_uri).unwrap());
+    assert!(
+        group_after.contains("use alpha::{alpha_helper, Config};")
+            && group_after.contains("n: alpha_helper(2)"),
+        "expected group import and call renamed, got:\n{}",
+        group_after
+    );
+
+    let glob_after = apply_text_edits(glob_src, changes.get(&glob_uri).unwrap());
+    assert!(
+        glob_after.contains("let v = alpha_helper(3);"),
+        "expected glob-imported call renamed, got:\n{}",
+        glob_after
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unresolved_symbols_in_incomplete_buffer_degrade_gracefully_without_cross_module_leaks() {
+    let dir = make_temp_dir("unresolved_graceful");
+    let alpha_path = dir.join("alpha.ichor");
+    let broken_path = dir.join("broken.ichor");
+
+    let alpha_src = "pub fn helper(x: i64) -> i64 {\n    return x + 1;\n}\n";
+    let broken_src = "fn main() {\n    let a = missing_mod::helper(1);\n    let b = helper(2\n";
+    std::fs::write(&alpha_path, alpha_src).unwrap();
+    std::fs::write(&broken_path, broken_src).unwrap();
+
+    let alpha_uri = path_to_uri(&std::fs::canonicalize(&alpha_path).unwrap());
+    let broken_uri = path_to_uri(&std::fs::canonicalize(&broken_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    for (uri, text) in [(&alpha_uri, alpha_src), (&broken_uri, broken_src)] {
+        server.handle_message(notif(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ichor",
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        ));
+    }
+
+    // Rename on unresolved `missing_mod::helper` must fail cleanly without touching alpha.ichor
+    let _rename_broken_err = unwrap_err(server.handle_message(req(
+        2,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": broken_uri },
+            "position": { "line": 1, "character": 26 },
+            "newName": "renamed_helper"
+        }),
+    )));
+
+    // References on `alpha::helper` must NOT include broken.ichor
+    let refs_alpha: Vec<Location> = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": alpha_uri },
+            "position": { "line": 0, "character": 8 },
+            "context": { "includeDeclaration": true }
+        }),
+    ))))
+    .unwrap();
+    assert!(
+        refs_alpha.iter().all(|l| l.uri == alpha_uri),
+        "expected references to alpha::helper to exclude unrelated broken.ichor: {:?}",
+        refs_alpha
+    );
+
+    // Hover and signatureHelp on broken buffer must not panic
+    let _ = server.handle_message(req(
+        4,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": broken_uri },
+            "position": { "line": 1, "character": 26 }
+        }),
+    ));
+    let _ = server.handle_message(req(
+        5,
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument": { "uri": broken_uri },
+            "position": { "line": 2, "character": 20 }
+        }),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
